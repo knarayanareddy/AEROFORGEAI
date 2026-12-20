@@ -37,12 +37,18 @@ const apiProxy: Record<string, ProxyOptions> = {
   },
 };
 
+const outDir = process.env.AEROFORGE_OUT_DIR || 'dist';
+
 // https://vite.dev/config/
 export default defineConfig({
   // Only the non-secret profile flag is exposed to the browser. Tokens remain
   // server-side in the local proxy and are never prefixed with VITE_.
   define: {
     'import.meta.env.AEROFORGE_PROFILE': JSON.stringify(process.env.AEROFORGE_PROFILE ?? 'demo'),
+  },
+  build: {
+    outDir,
+    emptyOutDir: true,
   },
   plugins: [react(), tailwindcss(), viteSingleFile()],
   resolve: {

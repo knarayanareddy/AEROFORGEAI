@@ -15,14 +15,17 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   check:
     name: Typecheck, lint, unit tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -50,12 +53,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.11'
           cache: pip
@@ -63,6 +66,8 @@ jobs:
       - run: npm ci
       - name: Enforce the narrow production scope
         run: npm run build:production
+      - name: Check static hosting headers and CSP hashes
+        run: npm run check:static-headers
       - name: Check unresolved runner lock is visibly incomplete
         run: npm run check:container-lock
       - name: Check production Kubernetes foundation
@@ -75,20 +80,19 @@ jobs:
           python3 -m py_compile scripts/check-container-lock.py scripts/check-production-config.py scripts/check-production-manifests.py
 
   browser-e2e:
-    name: Browser worker and fallback (extended demo build)
+    name: Browser worker and fallback (demo and production builds)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm run build
       - name: Install Playwright Chromium
-        run: npx playwright install --with-deps chromium
-      - name: Exercise the production build
+        run: npx --no-install playwright install --with-deps chromium
+      - name: Exercise the demo and production builds in Chromium
         run: |
           set +e
           npm run test:e2e 2>&1 | tee /tmp/aeroforge-e2e.log
@@ -110,8 +114,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.11'
           cache: pip
@@ -130,9 +134,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -150,8 +154,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
           cache: npm
@@ -164,20 +168,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
           cache: npm
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.11'
       - run: npm ci
       - name: Unit tests for the archive writer
-        run: npx vitest run src/lib/zip.test.ts src/lib/cepBundle.test.ts
+        run: npx --no-install vitest run src/lib/zip.test.ts src/lib/cepBundle.test.ts
       - name: Build a bundle and verify it with Python's zipfile
         run: |
-          npx tsx scripts/build-reference-bundle.ts
+          npx --no-install tsx scripts/build-reference-bundle.ts
           # 160x100 is deliberately coarse: it should report a FAIL verdict, and
           # the verifier asserts both that the flag agrees with the errors and
           # that the verdict is what we expect. A coarse grid quietly reporting
@@ -201,12 +205,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
           cache: npm
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.11'
       - run: npm ci
@@ -235,7 +239,7 @@ jobs:
 
       - name: Generate a case and mesh, then validate them
         run: |
-          npx tsx scripts/build-su2-case.ts
+          npx --no-install tsx scripts/build-su2-case.ts
           python oracle/su2_schema.py inlet.cfg inlet.su2
 
       - name: Reject a deliberately broken case
@@ -255,8 +259,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
           cache: npm
@@ -266,19 +270,19 @@ jobs:
         # These run against hand-written fixtures, not SU2 output. They check the
         # parser against the format specification in src/lib/su2Results.ts, which
         # cites v8.6.0 source lines. They do not check that SU2 emits that format.
-        run: npx vitest run src/lib/su2Results.test.ts
+        run: npx --no-install vitest run src/lib/su2Results.test.ts
 
       - name: End-to-end check against the synthetic fixtures
         # Proves the harness (parse -> consistency -> theory comparison) runs.
         # The script prints "MODE: SYNTHETIC" and refuses to claim a run.
         run: |
-          npx tsx scripts/check-su2-results.ts             --workdir fixtures/su2 --synthetic             --history fixtures/su2/history.synthetic.csv             --restart fixtures/su2/restart.synthetic.csv
+          npx --no-install tsx scripts/check-su2-results.ts             --workdir fixtures/su2 --synthetic             --history fixtures/su2/history.synthetic.csv             --restart fixtures/su2/restart.synthetic.csv
 
       - name: The synthetic path must not be mistakable for a real run
         # If someone makes the script default to synthetic, or drops the banner,
         # this fails. The whole value of the fixtures is that they cannot be cited.
         run: |
-          out=$(npx tsx scripts/check-su2-results.ts             --workdir fixtures/su2 --synthetic             --history fixtures/su2/history.synthetic.csv             --restart fixtures/su2/restart.synthetic.csv)
+          out=$(npx --no-install tsx scripts/check-su2-results.ts             --workdir fixtures/su2 --synthetic             --history fixtures/su2/history.synthetic.csv             --restart fixtures/su2/restart.synthetic.csv)
           echo "$out" | grep -q "SYNTHETIC" || { echo "banner missing"; exit 1; }
           echo "$out" | grep -q "no SU2 run has been verified" || { echo "disclaimer missing"; exit 1; }
           if echo "$out" | grep -qi "^RESULT: PASS"; then echo "synthetic run reported PASS"; exit 1; fi
@@ -303,17 +307,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
           cache: npm
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.11'
       - run: npm ci
       - name: Install the policy and crypto verifiers
-        run: pip install regopy pynacl kubernetes-validate pyyaml
+        run: pip install regopy==1.5.2 pynacl==1.6.2 kubernetes-validate==1.37.0 pyyaml==6.0.5
 
       - name: Evaluate the export policy with a real Rego engine
         # regopy is OPA's Rego runtime, not a simulation. Its output is what the
@@ -321,7 +325,7 @@ jobs:
         run: npm run policy:check
 
       - name: TypeScript mirror must agree with the Rego
-        run: npx vitest run src/lib/exportPolicy.conformance.test.ts
+        run: npx --no-install vitest run src/lib/exportPolicy.conformance.test.ts
 
       - name: Sign a bundle and verify it with PyNaCl
         # Three independent implementations: Node signs, PyNaCl verifies, and the
@@ -347,14 +351,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
 
       - name: Install numpy
-        run: pip install numpy
+        run: pip install numpy==2.5.5
 
       - name: Run the reference solver
         # A second, independent implementation (different wave-speed estimate and

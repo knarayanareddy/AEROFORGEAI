@@ -111,7 +111,7 @@ echo "Generating the case and mesh from the Phase 3 generators"
 # build-su2-case.ts writes inlet.cfg and inlet.su2 into the CWD, so it is run
 # from the workdir with an absolute script path.
 mkdir -p "$WORKDIR"
-( cd "$WORKDIR" && npx tsx "$BUILDER" ) || {
+( cd "$WORKDIR" && npx --no-install tsx "$BUILDER" ) || {
   echo "Case generation failed; nothing was run." >&2
   exit 2
 }
@@ -173,5 +173,5 @@ fi
 
 hr
 echo "Parsing actual inlet output and verifying restart order/topology (no shock-angle verdict here)."
-npx tsx "$CHECKER" --workdir "$WORKDIR" --mesh inlet.su2 --topology-only
+npx --no-install tsx "$CHECKER" --workdir "$WORKDIR" --mesh inlet.su2 --topology-only
 echo "Phase 2 first-order solver run and topology check passed; inlet shock accuracy remains ungraded."

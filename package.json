@@ -9,10 +9,11 @@
   },
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && vite build && node scripts/generate-static-headers.mjs",
     "check:production-profile": "node scripts/check-production-profile.mjs",
     "build:production": "node scripts/build-production.mjs",
     "check:production-bundle": "node scripts/check-production-bundle.mjs",
+    "check:static-headers": "node scripts/generate-static-headers.mjs --check",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
@@ -27,7 +28,7 @@
     "check:container-lock": "python3 scripts/check-container-lock.py integration/container/image-lock.example.json --allow-unresolved",
     "check:production-manifests": "python3 scripts/check-production-manifests.py --allow-placeholders",
     "check:production-config": "python3 scripts/check-production-config.py --allow-incomplete",
-    "sign:check": "npx tsx scripts/sign-bundle.ts && python3 oracle/verify_signature.py signed_bundle.zip signed_bundle.sig.json",
+    "sign:check": "npx --no-install tsx scripts/sign-bundle.ts && python3 oracle/verify_signature.py signed_bundle.zip signed_bundle.sig.json",
     "test:e2e": "playwright test"
   },
   "dependencies": {
@@ -51,9 +52,10 @@
     "eslint-plugin-react-hooks": "^5.2.0",
     "eslint-plugin-react-refresh": "^0.4.26",
     "tailwindcss": "^4.3.4",
+    "tsx": "4.23.16",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.74.0",
-    "vite": "^8.3.5",
+    "vite": "^8.4.4",
     "vite-plugin-singlefile": "^2.3.4",
     "vitest": "^5.1.0"
   }

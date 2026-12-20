@@ -40,7 +40,7 @@ mkdir -p "$TMP/refinement"
 builder_out=$(
   cd "$TMP/refinement" &&
   SU2_NX=18 SU2_NY=12 SU2_J_SPACING=uniform SU2_ITERATIONS=321 \
-    npx tsx "$REPO_ROOT/scripts/build-su2-case.ts"
+    npx --no-install tsx "$REPO_ROOT/scripts/build-su2-case.ts"
 )
 if grep -q '^NPOIN= 247$' "$TMP/refinement/inlet.su2" && \
    grep -q '^NELEM= 216$' "$TMP/refinement/inlet.su2" && \
@@ -83,7 +83,7 @@ cat > "$TMP/blank/restart.csv" <<'R'
 "PointID","x","y","Density","Momentum_x","Momentum_y","Energy","Pressure"
 0, 0, 0, 4.2e-01, 4.217463692939890e+00, 0, 2.3675e+01, 
 R
-npx tsx "$REPO_ROOT/scripts/check-su2-results.ts" --workdir "$TMP/blank" \
+npx --no-install tsx "$REPO_ROOT/scripts/check-su2-results.ts" --workdir "$TMP/blank" \
   --history "$TMP/blank/history.csv" --restart "$TMP/blank/restart.csv" \
   --mesh tiny.su2 >/dev/null 2>&1
 check "blank Pressure cell is rejected (exit 1)" '[[ $? -eq 1 ]]'
@@ -101,7 +101,7 @@ cat > "$TMP/diverged/restart.csv" <<'R'
 2, 0, 1, 1.0, 0, 0, 2.5, 1.0
 3, 1, 1, 1.0, 0, 0, 2.5, 1.0
 R
-out=$(npx tsx "$REPO_ROOT/scripts/check-su2-results.ts" --workdir "$TMP/diverged" \
+out=$(npx --no-install tsx "$REPO_ROOT/scripts/check-su2-results.ts" --workdir "$TMP/diverged" \
   --history "$TMP/diverged/history.csv" --restart "$TMP/diverged/restart.csv" \
   --mesh tiny.su2 --topology-only 2>&1)
 rc=$?
@@ -134,7 +134,7 @@ check "history.csv survives a solver failure" '[[ -f "$TMP/case/history.csv" ]]'
 check "su2.log survives a solver failure" '[[ -f "$TMP/case/su2.log" ]]'
 
 # ── 5. the synthetic path still cannot be mistaken for a run ────────────────
-out=$(npx tsx "$REPO_ROOT/scripts/check-su2-results.ts" \
+out=$(npx --no-install tsx "$REPO_ROOT/scripts/check-su2-results.ts" \
   --workdir fixtures/su2 --synthetic \
   --history fixtures/su2/history.synthetic.csv \
   --restart fixtures/su2/restart.synthetic.csv 2>&1)

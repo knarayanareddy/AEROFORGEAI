@@ -56,5 +56,5 @@ for file in history.csv restart.csv wedge.su2; do
 done
 echo "SU2 completed in $(( $(date +%s) - start ))s; grading actual solver output."
 cd "$REPO_ROOT"
-npx tsx "$REPO_ROOT/scripts/check-su2-results.ts" \
+npx --no-install tsx "$REPO_ROOT/scripts/check-su2-results.ts" \
   --workdir "$WORKDIR" --mesh wedge.su2 --mach 5.5 --theta 10
