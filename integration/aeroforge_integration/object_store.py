@@ -1,18 +1,23 @@
-"""Content-addressed artifact-store contract.
+"""Content-addressed artifact-store contract and implementations.
 
 The local implementation is useful for tests and operator dry runs. Production
-must use an encrypted, access-controlled S3-compatible store and keep only the
-object key/digest in PostgreSQL. The interface makes that replacement explicit
-without pretending a local directory is durable storage.
+uses an S3-compatible store and keeps only the object key/digest in PostgreSQL.
+Both implementations verify the digest on read so corrupted bytes fail closed.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
+import hmac
 import os
 from pathlib import Path
+import re
 import tempfile
-from typing import Protocol
+from typing import Any, Callable, Protocol
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlsplit
+import urllib.request
 
 
 @dataclass(frozen=True)
@@ -28,6 +33,12 @@ class ArtifactStore(Protocol):
     def delete(self, sha256: str) -> None: ...
 
 
+def _validate_digest(digest: str) -> str:
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("artifact digest must be lowercase SHA-256")
+    return digest
+
+
 class LocalContentAddressedStore:
     """Test-only store; not a production durability or access-control boundary."""
 
@@ -37,8 +48,7 @@ class LocalContentAddressedStore:
         os.chmod(self.root, 0o700)
 
     def _path(self, digest: str) -> Path:
-        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
-            raise ValueError("artifact digest must be lowercase SHA-256")
+        digest = _validate_digest(digest)
         path = (self.root / digest[:2] / digest).resolve()
         if self.root not in path.parents:
             raise ValueError("artifact path escapes the store root")
@@ -46,6 +56,8 @@ class LocalContentAddressedStore:
 
     def put(self, data: bytes, *, media_type: str) -> StoredArtifact:
         del media_type  # media type belongs in PostgreSQL metadata.
+        if not isinstance(data, bytes):
+            raise TypeError("artifact data must be bytes")
         digest = hashlib.sha256(data).hexdigest()
         destination = self._path(digest)
         destination.parent.mkdir(mode=0o700, exist_ok=True)
@@ -78,3 +90,235 @@ class LocalContentAddressedStore:
 
     def delete(self, sha256: str) -> None:
         self._path(sha256).unlink(missing_ok=True)
+
+
+_BUCKET_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,61}[A-Za-z0-9]$")
+_SAFE_KEY_SEGMENT = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+class S3ContentAddressedStore:
+    """S3-compatible content-addressed artifact store using AWS Signature V4.
+
+    The URL carries only the bucket and prefix (`s3://bucket/prefix`).
+    Credentials come from the caller/environment and are never placed in the
+    URL or stored in PostgreSQL. Requests use path-style addressing so the same
+    implementation works with AWS S3 and S3-compatible services (for example
+    MinIO). Non-local endpoints must use HTTPS.
+    """
+
+    def __init__(
+        self,
+        *,
+        bucket: str,
+        prefix: str = "",
+        endpoint: str | None = None,
+        region: str = "us-east-1",
+        access_key: str,
+        secret_key: str,
+        session_token: str | None = None,
+        timeout_seconds: float = 30.0,
+        urlopen: Callable[..., Any] | None = None,
+    ):
+        if not isinstance(bucket, str) or not _BUCKET_PATTERN.fullmatch(bucket):
+            raise ValueError("S3 bucket name is invalid")
+        normalized_prefix = prefix.strip("/")
+        if normalized_prefix:
+            segments = normalized_prefix.split("/")
+            if any(
+                segment in {".", ".."} or not _SAFE_KEY_SEGMENT.fullmatch(segment)
+                for segment in segments
+            ):
+                raise ValueError("S3 prefix contains an unsafe path segment")
+        self.bucket = bucket
+        self.prefix = normalized_prefix
+        if not isinstance(region, str) or not region or not re.fullmatch(r"[A-Za-z0-9-]+", region):
+            raise ValueError("S3 region is invalid")
+        self.region = region
+        if not isinstance(access_key, str) or not access_key or any(c.isspace() for c in access_key):
+            raise ValueError("S3 access key is required")
+        if not isinstance(secret_key, str) or not secret_key or any(c.isspace() for c in secret_key):
+            raise ValueError("S3 secret key is required")
+        if session_token is not None and (not isinstance(session_token, str) or not session_token):
+            raise ValueError("S3 session token must be non-empty when supplied")
+        self.access_key = access_key
+        self.secret_key = secret_key
+        self.session_token = session_token
+        if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or timeout_seconds <= 0:
+            raise ValueError("S3 timeout must be positive")
+        self.timeout_seconds = float(timeout_seconds)
+
+        endpoint = endpoint or f"https://s3.{region}.amazonaws.com"
+        parsed = urlsplit(endpoint)
+        if parsed.scheme not in {"https", "http"} or not parsed.hostname:
+            raise ValueError("S3 endpoint must be an HTTP(S) URL")
+        if parsed.username or parsed.password:
+            raise ValueError("S3 endpoint must not contain credentials")
+        if parsed.query or parsed.fragment:
+            raise ValueError("S3 endpoint must not contain a query or fragment")
+        host = parsed.hostname.lower()
+        if parsed.scheme == "http" and host not in {"localhost", "127.0.0.1", "::1"}:
+            raise ValueError("S3 endpoint must use HTTPS except for localhost")
+        endpoint_segments = [segment for segment in parsed.path.split("/") if segment]
+        if any(segment in {".", ".."} for segment in endpoint_segments):
+            raise ValueError("S3 endpoint path contains an unsafe path segment")
+        port = f":{parsed.port}" if parsed.port is not None else ""
+        self._scheme = parsed.scheme
+        self._host = f"{host}{port}"
+        self._endpoint_path = parsed.path.rstrip("/")
+        self._urlopen = urlopen or urllib.request.urlopen
+
+    @classmethod
+    def from_url(
+        cls,
+        url: str,
+        *,
+        access_key: str,
+        secret_key: str,
+        endpoint: str | None = None,
+        region: str = "us-east-1",
+        session_token: str | None = None,
+        timeout_seconds: float = 30.0,
+        urlopen: Callable[..., Any] | None = None,
+    ) -> "S3ContentAddressedStore":
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme != "s3"
+            or not parsed.netloc
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("S3 artifact store URL must be s3://bucket/prefix")
+        return cls(
+            bucket=parsed.netloc,
+            prefix=parsed.path.strip("/"),
+            endpoint=endpoint,
+            region=region,
+            access_key=access_key,
+            secret_key=secret_key,
+            session_token=session_token,
+            timeout_seconds=timeout_seconds,
+            urlopen=urlopen,
+        )
+
+    def _object_key(self, digest: str) -> str:
+        digest = _validate_digest(digest)
+        suffix = f"sha256/{digest[:2]}/{digest}"
+        return f"{self.prefix}/{suffix}" if self.prefix else suffix
+
+    def _canonical_path(self, key: str) -> str:
+        raw = f"{self._endpoint_path}/{self.bucket}/{key}"
+        return quote(raw, safe="/-_.~")
+
+    def _sign(
+        self,
+        method: str,
+        path: str,
+        payload_hash: str,
+        amz_date: str,
+        date_stamp: str,
+    ) -> dict[str, str]:
+        canonical_headers_map = {
+            "host": self._host,
+            "x-amz-content-sha256": payload_hash,
+            "x-amz-date": amz_date,
+        }
+        if self.session_token:
+            canonical_headers_map["x-amz-security-token"] = self.session_token
+        signed_names = sorted(canonical_headers_map)
+        canonical_headers = "".join(
+            f"{name}:{canonical_headers_map[name]}\n" for name in signed_names
+        )
+        signed_headers = ";".join(signed_names)
+        canonical_request = "\n".join(
+            [
+                method,
+                path,
+                "",
+                canonical_headers,
+                signed_headers,
+                payload_hash,
+            ]
+        )
+        scope = f"{date_stamp}/{self.region}/s3/aws4_request"
+        string_to_sign = "\n".join(
+            [
+                "AWS4-HMAC-SHA256",
+                amz_date,
+                scope,
+                hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+            ]
+        )
+
+        def sign(key: bytes, message: str) -> bytes:
+            return hmac.new(key, message.encode("utf-8"), hashlib.sha256).digest()
+
+        signing_key = sign(
+            sign(sign(sign(("AWS4" + self.secret_key).encode("utf-8"), date_stamp), self.region), "s3"),
+            "aws4_request",
+        )
+        signature = hmac.new(signing_key, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+        authorization = (
+            f"AWS4-HMAC-SHA256 Credential={self.access_key}/{scope}, "
+            f"SignedHeaders={signed_headers}, Signature={signature}"
+        )
+        headers = {
+            "Authorization": authorization,
+            "x-amz-content-sha256": payload_hash,
+            "x-amz-date": amz_date,
+        }
+        if self.session_token:
+            headers["x-amz-security-token"] = self.session_token
+        return headers
+
+    def _request(self, method: str, key: str, body: bytes | None = None) -> bytes:
+        path = self._canonical_path(key)
+        url = f"{self._scheme}://{self._host}{path}"
+        payload = b"" if body is None else body
+        payload_hash = hashlib.sha256(payload).hexdigest()
+        now = datetime.now(timezone.utc)
+        amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+        date_stamp = now.strftime("%Y%m%d")
+        headers = self._sign(method, path, payload_hash, amz_date, date_stamp)
+        request = urllib.request.Request(
+            url,
+            data=None if body is None else payload,
+            headers=headers,
+            method=method,
+        )
+        try:
+            with self._urlopen(request, timeout=self.timeout_seconds) as response:
+                status = getattr(response, "status", 200)
+                if not 200 <= int(status) < 300:
+                    raise OSError(f"S3 {method} failed with status {status}")
+                return response.read() if method == "GET" else b""
+        except HTTPError as exc:
+            if exc.code == 404:
+                raise FileNotFoundError("S3 object not found") from exc
+            raise OSError(f"S3 {method} failed with status {exc.code}") from exc
+        except URLError as exc:
+            raise OSError(f"S3 {method} request failed") from exc
+
+    def put(self, data: bytes, *, media_type: str) -> StoredArtifact:
+        del media_type  # media type belongs in PostgreSQL metadata.
+        if not isinstance(data, bytes):
+            raise TypeError("artifact data must be bytes")
+        digest = hashlib.sha256(data).hexdigest()
+        key = self._object_key(digest)
+        self._request("PUT", key, body=data)
+        return StoredArtifact(digest, len(data), key)
+
+    def get(self, sha256: str) -> bytes:
+        digest = _validate_digest(sha256)
+        data = self._request("GET", self._object_key(digest))
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise IOError("artifact digest mismatch; refusing corrupted object")
+        return data
+
+    def delete(self, sha256: str) -> None:
+        digest = _validate_digest(sha256)
+        try:
+            self._request("DELETE", self._object_key(digest))
+        except FileNotFoundError:
+            pass
