@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from aeroforge_integration.postgres_store import (
     CONTRACT_EVENTS,
+    JobCapacityExceeded,
     PostgresJobStore,
 )
 
@@ -112,6 +113,8 @@ class PostgresJobStoreTests(unittest.TestCase):
         receipt = self.submit_job(idempotency_key=key)
         replay = self.submit_job(idempotency_key=key)
         self.assertEqual(replay.id, receipt.id)
+        self.assertFalse(receipt.replayed)
+        self.assertTrue(replay.replayed)
         self.assertEqual(receipt.status, "queued")
         self.assertEqual(receipt.events_url, f"/v1/jobs/{receipt.id}/events")
         with self.assertRaises(ValueError):
@@ -144,6 +147,38 @@ class PostgresJobStoreTests(unittest.TestCase):
         self.assertEqual(events[0]["data"], {})
         self.assertIsInstance(events[0]["created"], float)
         self.assertEqual(self.store.count_active_jobs(self.tenant_id), 1)
+
+    def test_submit_capacity_limit_is_enforced_and_released(self):
+        first = self.submit_job()
+        with self.assertRaises(JobCapacityExceeded):
+            self.store.submit(
+                tenant_id=self.tenant_id,
+                project_id=self.project_id,
+                user_id=self.engineer_id,
+                engine="su2-wedge",
+                request=WEDGE_REQUEST,
+                idempotency_key=hashlib.sha256(b"capacity-second").hexdigest(),
+                request_sha256=hashlib.sha256(b"capacity-second-request").hexdigest(),
+                max_active_jobs=1,
+            )
+        self.assertEqual(self.store.count_active_jobs(self.tenant_id), 1)
+        self.assertEqual(
+            self.store.request_cancel(
+                tenant_id=self.tenant_id, project_id=self.project_id, job_id=first.id, user_id=self.engineer_id,
+            ),
+            {"id": str(first.id), "status": "cancelled"},
+        )
+        second = self.store.submit(
+            tenant_id=self.tenant_id,
+            project_id=self.project_id,
+            user_id=self.engineer_id,
+            engine="su2-wedge",
+            request=WEDGE_REQUEST,
+            idempotency_key=hashlib.sha256(b"capacity-third").hexdigest(),
+            request_sha256=hashlib.sha256(b"capacity-third-request").hexdigest(),
+            max_active_jobs=1,
+        )
+        self.assertNotEqual(second.id, first.id)
 
     def test_cross_tenant_and_role_checks(self):
         receipt = self.submit_job()

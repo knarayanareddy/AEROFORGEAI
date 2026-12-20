@@ -1,0 +1,732 @@
+"""Durable production API routes for PostgresJobStore and OIDC principals.
+
+This is the route layer for the PostgreSQL-backed service. `production_app.py`
+is not wired to it yet; that entrypoint must stay fail-closed until the durable
+adapter, object store, and worker are enabled together after review.
+
+Identity mapping is explicit and fail-closed:
+
+- the OIDC `tenant_id`/`tid` claim is `tenants.external_subject`;
+- the OIDC `sub` claim is `users.subject` inside that tenant;
+- the OIDC `project_ids` claim lists PostgreSQL project UUID strings, and every
+  request must pass both the token project scope, the token role, and the
+  `project_members` row checked by `PostgresJobStore`.
+
+`POST /v1/jobs` has no project field in the v1 contract, so its token must name
+exactly one project. A token with zero or several projects is refused instead of
+guessing a project.
+"""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import json
+import re
+from typing import Any, Literal
+from uuid import UUID
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from .config import Settings, readiness_report
+from .http_security import (
+    FixedWindowRateLimiter,
+    RateLimitMiddleware,
+    RequestSizeLimitMiddleware,
+    SecurityHeadersMiddleware,
+)
+from .object_store import ArtifactStore
+from .oidc import OidcAuthenticator, Principal, authorize_project
+from .postgres_store import (
+    ARTIFACT_NAMES,
+    TERMINAL_STATUSES,
+    IdempotencyConflict,
+    JobCapacityExceeded,
+    PostgresJobStore,
+)
+
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+_ZIP_NAME = "aeroforge-run.zip"
+_ZIP_SIDECAR = "aeroforge-run.zip.sha256"
+
+
+class WedgeJobRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["wedge"]
+    mach: float = Field(gt=1.0, le=10.0, allow_inf_nan=False)
+    theta_deg: float = Field(gt=0.0, le=20.0, allow_inf_nan=False)
+    target_mesh_size_m: float = Field(ge=0.005, le=0.25, allow_inf_nan=False)
+
+
+def _project_ids(principal: Principal) -> frozenset[UUID]:
+    projects: set[UUID] = set()
+    for raw in principal.project_ids:
+        try:
+            projects.add(UUID(raw))
+        except (ValueError, AttributeError, TypeError):
+            continue
+    return frozenset(projects)
+
+
+def _require_project_scope(principal: Principal, project_id: UUID, required_role: str | None = None) -> None:
+    normalized = Principal(
+        principal.subject,
+        principal.tenant_id,
+        principal.roles,
+        principal.issuer,
+        frozenset(str(value) for value in _project_ids(principal)),
+    )
+    authorize_project(
+        normalized,
+        tenant_id=principal.tenant_id,
+        project_id=str(project_id),
+        required_role=required_role,
+    )
+
+
+def _parse_job_id(raw: str) -> UUID:
+    try:
+        return UUID(raw)
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise HTTPException(status_code=404, detail="job not found") from exc
+
+
+def _resolve_identity(store: PostgresJobStore, principal: Principal) -> tuple[UUID, UUID]:
+    resolved = store.resolve_principal(tenant_external_subject=principal.tenant_id, subject=principal.subject)
+    if resolved is None:
+        raise HTTPException(status_code=403, detail="OIDC principal is not provisioned for this tenant")
+    return resolved["tenant_id"], resolved["user_id"]
+
+
+def _authorized_job_project(
+    store: PostgresJobStore,
+    principal: Principal,
+    *,
+    tenant_id: UUID,
+    user_id: UUID,
+    job_id: UUID,
+) -> UUID | None:
+    project_id = store.job_project_id(tenant_id=tenant_id, job_id=job_id, user_id=user_id)
+    if project_id is None:
+        return None
+    if project_id not in _project_ids(principal):
+        return None
+    return project_id
+
+
+def _audit(
+    store: PostgresJobStore,
+    *,
+    tenant_id: UUID,
+    principal: Principal,
+    action: str,
+    outcome: str,
+    subject: str,
+    detail: dict[str, Any] | None = None,
+) -> None:
+    store.write_audit_event(
+        tenant_id=tenant_id,
+        actor_subject=principal.subject,
+        action=action,
+        outcome=outcome,
+        subject=subject,
+        detail=detail,
+    )
+
+
+def _load_artifact_bytes(
+    *,
+    store: PostgresJobStore,
+    artifact_store: ArtifactStore,
+    tenant_id: UUID,
+    project_id: UUID,
+    job_id: UUID,
+    name: str,
+) -> tuple[dict[str, Any], bytes]:
+    metadata = store.get_artifact(
+        tenant_id=tenant_id,
+        project_id=project_id,
+        job_id=job_id,
+        name=name,
+    )
+    if metadata is None:
+        raise LookupError("artifact metadata not found")
+    expires_at = metadata.get("expires_at")
+    if isinstance(expires_at, datetime):
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if expires_at <= datetime.now(timezone.utc):
+            raise LookupError("artifact metadata has expired")
+    try:
+        data = artifact_store.get(str(metadata["sha256"]))
+    except (FileNotFoundError, KeyError) as exc:
+        raise LookupError("artifact bytes are missing") from exc
+    except (OSError, ValueError) as exc:
+        raise ValueError("artifact bytes failed integrity verification") from exc
+    digest = hashlib.sha256(data).hexdigest()
+    if not hmac.compare_digest(digest, str(metadata["sha256"])) or len(data) != int(metadata["bytes"]):
+        raise ValueError("artifact bytes failed integrity verification")
+    return metadata, data
+
+
+def create_production_api_app(
+    *,
+    settings: Settings,
+    store: PostgresJobStore,
+    authenticator: OidcAuthenticator,
+    artifact_store: ArtifactStore,
+) -> FastAPI:
+    if not isinstance(settings, Settings):
+        raise TypeError("settings must be a Settings instance")
+    if settings.max_concurrent_jobs < 1:
+        raise ValueError("max_concurrent_jobs must be positive")
+    if not isinstance(store, PostgresJobStore):
+        raise TypeError("store must be a PostgresJobStore")
+    if not isinstance(authenticator, OidcAuthenticator):
+        raise TypeError("authenticator must be an OidcAuthenticator")
+    if artifact_store is None or not callable(getattr(artifact_store, "get", None)):
+        raise TypeError("artifact_store must implement ArtifactStore")
+
+    app = FastAPI(
+        title="AeroForge durable production API",
+        version="1.0.0",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    app.state.settings = settings
+    app.state.store = store
+    app.state.authenticator = authenticator
+    app.state.artifact_store = artifact_store
+    app.add_middleware(SecurityHeadersMiddleware)
+    app.add_middleware(RequestSizeLimitMiddleware, max_bytes=settings.request_max_bytes)
+    app.add_middleware(
+        RateLimitMiddleware,
+        limiter=FixedWindowRateLimiter(limit=settings.rate_limit_per_minute, window_seconds=60),
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[settings.public_origin] if settings.public_origin.startswith("https://") else [],
+        allow_credentials=False,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "Last-Event-ID"],
+    )
+
+    def authenticate(request: Request) -> Principal:
+        header = request.headers.get("authorization")
+        if not header:
+            raise HTTPException(
+                status_code=401,
+                detail="missing bearer token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        scheme, _, token = header.partition(" ")
+        if scheme.lower() != "bearer" or not token or token != token.strip():
+            raise HTTPException(
+                status_code=401,
+                detail="invalid bearer token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        try:
+            return authenticator.authenticate(token)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=401,
+                detail="invalid bearer token",
+                headers={"WWW-Authenticate": "Bearer"},
+            ) from exc
+
+    @app.get("/health/live")
+    def live() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/health/ready")
+    def ready() -> JSONResponse:
+        report = readiness_report(settings)
+        if not report["ready"]:
+            return JSONResponse(status_code=503, content=report)
+        try:
+            with store.connection() as conn, conn.cursor() as cur:
+                cur.execute("SELECT 1")
+        except Exception:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    **report,
+                    "ready": False,
+                    "findings": ["PostgreSQL metadata store is not reachable"],
+                },
+            )
+        return JSONResponse(status_code=200, content=report)
+
+    @app.post("/v1/jobs", status_code=202, response_model=None)
+    def submit_job(
+        payload: WedgeJobRequest,
+        principal: Principal = Depends(authenticate),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> JSONResponse:
+        tenant_id, user_id = _resolve_identity(store, principal)
+        if not idempotency_key or not _SHA256_HEX.fullmatch(idempotency_key):
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="job.submit",
+                outcome="deny",
+                subject=str(tenant_id),
+                detail={"reason": "invalid_idempotency_key"},
+            )
+            raise HTTPException(
+                status_code=400,
+                detail="Idempotency-Key must be a lowercase SHA-256 hex digest",
+            )
+        projects = _project_ids(principal)
+        if len(projects) != 1:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="job.submit",
+                outcome="deny",
+                subject=str(tenant_id),
+                detail={"reason": "project_scope"},
+            )
+            raise HTTPException(
+                status_code=403,
+                detail="token must name exactly one project for job submission",
+            )
+        project_id = next(iter(projects))
+        try:
+            _require_project_scope(principal, project_id, required_role="engineer")
+        except PermissionError as exc:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="job.submit",
+                outcome="deny",
+                subject=str(project_id),
+                detail={"reason": "role"},
+            )
+            raise HTTPException(status_code=403, detail="role authorization failed") from exc
+        request_payload = payload.model_dump()
+        canonical = json.dumps(request_payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        request_sha256 = hashlib.sha256(canonical).hexdigest()
+        try:
+            receipt = store.submit(
+                tenant_id=tenant_id,
+                project_id=project_id,
+                user_id=user_id,
+                engine="su2-wedge",
+                request=request_payload,
+                idempotency_key=idempotency_key,
+                request_sha256=request_sha256,
+                max_active_jobs=settings.max_concurrent_jobs,
+            )
+        except IdempotencyConflict as exc:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="job.submit",
+                outcome="deny",
+                subject=str(project_id),
+                detail={"reason": "idempotency_conflict"},
+            )
+            raise HTTPException(
+                status_code=409,
+                detail="Idempotency-Key was reused for a different request",
+            ) from exc
+        except ValueError as exc:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="job.submit",
+                outcome="deny",
+                subject=str(project_id),
+                detail={"reason": "invalid_request"},
+            )
+            raise HTTPException(status_code=400, detail="invalid job submission") from exc
+        except PermissionError as exc:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="job.submit",
+                outcome="deny",
+                subject=str(project_id),
+                detail={"reason": "membership"},
+            )
+            raise HTTPException(
+                status_code=403,
+                detail="user is not an engineer/admin member of the project",
+            ) from exc
+        except JobCapacityExceeded as exc:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="job.submit",
+                outcome="deny",
+                subject=str(project_id),
+                detail={"reason": "capacity"},
+            )
+            raise HTTPException(status_code=429, detail="tenant concurrency quota exceeded") from exc
+        _audit(
+            store,
+            tenant_id=tenant_id,
+            principal=principal,
+            action="job.submit",
+            outcome="allow",
+            subject=str(receipt.id),
+            detail={"project_id": str(project_id), "replayed": receipt.replayed},
+        )
+        content = {"id": str(receipt.id), "status": receipt.status, "events_url": receipt.events_url}
+        if receipt.replayed:
+            return JSONResponse(status_code=200, content=content, headers={"Idempotency-Replayed": "true"})
+        return JSONResponse(status_code=202, content=content)
+
+    @app.get("/v1/jobs/{job_id}")
+    def get_job(job_id: str, principal: Principal = Depends(authenticate)) -> dict[str, Any]:
+        tenant_id, user_id = _resolve_identity(store, principal)
+        parsed_job_id = _parse_job_id(job_id)
+        project_id = _authorized_job_project(
+            store, principal, tenant_id=tenant_id, user_id=user_id, job_id=parsed_job_id
+        )
+        if project_id is None:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="job.read",
+                outcome="deny",
+                subject=str(parsed_job_id),
+            )
+            raise HTTPException(status_code=404, detail="job not found")
+        state = store.get_authorized(
+            tenant_id=tenant_id,
+            project_id=project_id,
+            job_id=parsed_job_id,
+            user_id=user_id,
+        )
+        if state is None:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="job.read",
+                outcome="deny",
+                subject=str(parsed_job_id),
+            )
+            raise HTTPException(status_code=404, detail="job not found")
+        _audit(
+            store,
+            tenant_id=tenant_id,
+            principal=principal,
+            action="job.read",
+            outcome="allow",
+            subject=str(parsed_job_id),
+            detail={"project_id": str(project_id)},
+        )
+        return state
+
+    @app.post("/v1/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str, principal: Principal = Depends(authenticate)) -> dict[str, str]:
+        tenant_id, user_id = _resolve_identity(store, principal)
+        parsed_job_id = _parse_job_id(job_id)
+        project_id = _authorized_job_project(
+            store, principal, tenant_id=tenant_id, user_id=user_id, job_id=parsed_job_id
+        )
+        if project_id is None:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="job.cancel",
+                outcome="deny",
+                subject=str(parsed_job_id),
+            )
+            raise HTTPException(status_code=404, detail="job not found")
+        try:
+            _require_project_scope(principal, project_id, required_role="engineer")
+        except PermissionError as exc:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="job.cancel",
+                outcome="deny",
+                subject=str(parsed_job_id),
+                detail={"reason": "role"},
+            )
+            raise HTTPException(status_code=403, detail="role authorization failed") from exc
+        receipt = store.request_cancel(
+            tenant_id=tenant_id,
+            project_id=project_id,
+            job_id=parsed_job_id,
+            user_id=user_id,
+        )
+        if receipt is None:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="job.cancel",
+                outcome="deny",
+                subject=str(parsed_job_id),
+                detail={"reason": "membership"},
+            )
+            raise HTTPException(status_code=403, detail="job cancellation is not authorized")
+        _audit(
+            store,
+            tenant_id=tenant_id,
+            principal=principal,
+            action="job.cancel",
+            outcome="allow",
+            subject=str(parsed_job_id),
+            detail={"project_id": str(project_id), "status": receipt["status"]},
+        )
+        return {"id": str(receipt["id"]), "status": str(receipt["status"])}
+
+    @app.get("/v1/jobs/{job_id}/events")
+    async def job_events(
+        job_id: str,
+        request: Request,
+        principal: Principal = Depends(authenticate),
+        last_event_id: int = 0,
+        last_event_id_header: str | None = Header(default=None, alias="Last-Event-ID"),
+    ) -> StreamingResponse:
+        tenant_id, user_id = _resolve_identity(store, principal)
+        parsed_job_id = _parse_job_id(job_id)
+        project_id = _authorized_job_project(
+            store, principal, tenant_id=tenant_id, user_id=user_id, job_id=parsed_job_id
+        )
+        if project_id is None:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="job.events",
+                outcome="deny",
+                subject=str(parsed_job_id),
+            )
+            raise HTTPException(status_code=404, detail="job not found")
+        if last_event_id < 0:
+            raise HTTPException(status_code=400, detail="last_event_id must be non-negative")
+        cursor = last_event_id
+        if last_event_id_header is not None:
+            if not last_event_id_header.isdigit():
+                raise HTTPException(status_code=400, detail="Last-Event-ID must be a non-negative integer")
+            cursor = max(cursor, int(last_event_id_header))
+        state = store.get_authorized(
+            tenant_id=tenant_id,
+            project_id=project_id,
+            job_id=parsed_job_id,
+            user_id=user_id,
+        )
+        if state is None:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="job.events",
+                outcome="deny",
+                subject=str(parsed_job_id),
+            )
+            raise HTTPException(status_code=404, detail="job not found")
+        _audit(
+            store,
+            tenant_id=tenant_id,
+            principal=principal,
+            action="job.events",
+            outcome="allow",
+            subject=str(parsed_job_id),
+            detail={"project_id": str(project_id)},
+        )
+
+        async def stream():
+            nonlocal cursor
+            while True:
+                if await request.is_disconnected():
+                    break
+                records = store.events_since(
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                    job_id=parsed_job_id,
+                    user_id=user_id,
+                    after_sequence=cursor,
+                    limit=1000,
+                )
+                for record in records:
+                    cursor = int(record["id"])
+                    encoded = json.dumps(record["data"], separators=(",", ":"), allow_nan=False)
+                    yield f"id: {cursor}\nevent: {record['event']}\ndata: {encoded}\n\n"
+                current = store.get_authorized(
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                    job_id=parsed_job_id,
+                    user_id=user_id,
+                )
+                if current is None:
+                    break
+                if current["status"] in TERMINAL_STATUSES and not records:
+                    break
+                if not records:
+                    yield ": keep-alive\n\n"
+                    await asyncio.sleep(0.5)
+
+        return StreamingResponse(
+            stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.get("/v1/jobs/{job_id}/artifacts/{name}")
+    def download_artifact(
+        job_id: str,
+        name: str,
+        principal: Principal = Depends(authenticate),
+    ) -> Response:
+        if name not in ARTIFACT_NAMES:
+            raise HTTPException(status_code=404, detail="artifact not found")
+        tenant_id, user_id = _resolve_identity(store, principal)
+        parsed_job_id = _parse_job_id(job_id)
+        project_id = _authorized_job_project(
+            store, principal, tenant_id=tenant_id, user_id=user_id, job_id=parsed_job_id
+        )
+        if project_id is None:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="artifact.download",
+                outcome="deny",
+                subject=str(parsed_job_id),
+                detail={"name": name, "reason": "job_access"},
+            )
+            raise HTTPException(status_code=404, detail="job not found")
+        state = store.get_authorized(
+            tenant_id=tenant_id,
+            project_id=project_id,
+            job_id=parsed_job_id,
+            user_id=user_id,
+        )
+        if state is None or state["status"] != "succeeded":
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="artifact.download",
+                outcome="deny",
+                subject=str(parsed_job_id),
+                detail={"name": name, "reason": "job_not_succeeded"},
+            )
+            raise HTTPException(status_code=404, detail="job artifact not available")
+        try:
+            metadata, data = _load_artifact_bytes(
+                store=store,
+                artifact_store=artifact_store,
+                tenant_id=tenant_id,
+                project_id=project_id,
+                job_id=parsed_job_id,
+                name=name,
+            )
+        except LookupError as exc:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="artifact.download",
+                outcome="deny",
+                subject=str(parsed_job_id),
+                detail={"name": name, "reason": "not_found_or_expired"},
+            )
+            raise HTTPException(status_code=404, detail="artifact not found") from exc
+        except ValueError as exc:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="artifact.download",
+                outcome="deny",
+                subject=str(parsed_job_id),
+                detail={"name": name, "reason": "integrity"},
+            )
+            raise HTTPException(status_code=409, detail="artifact bytes failed integrity verification") from exc
+        if name == _ZIP_NAME:
+            try:
+                _, sidecar = _load_artifact_bytes(
+                    store=store,
+                    artifact_store=artifact_store,
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                    job_id=parsed_job_id,
+                    name=_ZIP_SIDECAR,
+                )
+            except LookupError as exc:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action="artifact.download",
+                    outcome="deny",
+                    subject=str(parsed_job_id),
+                    detail={"name": name, "reason": "checksum_sidecar_missing"},
+                )
+                raise HTTPException(status_code=409, detail="bundle checksum sidecar is missing") from exc
+            except ValueError as exc:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action="artifact.download",
+                    outcome="deny",
+                    subject=str(parsed_job_id),
+                    detail={"name": name, "reason": "checksum_sidecar_integrity"},
+                )
+                raise HTTPException(
+                    status_code=409, detail="bundle checksum sidecar failed integrity verification"
+                ) from exc
+            try:
+                parts = sidecar.decode("ascii").split()
+            except UnicodeDecodeError:
+                parts = []
+            expected = parts[0] if parts else ""
+            actual = hashlib.sha256(data).hexdigest()
+            if not _SHA256_HEX.fullmatch(expected) or not hmac.compare_digest(expected, actual):
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action="artifact.download",
+                    outcome="deny",
+                    subject=str(parsed_job_id),
+                    detail={"name": name, "reason": "checksum_mismatch"},
+                )
+                raise HTTPException(status_code=409, detail="bundle hash does not match checksum sidecar")
+        sha256 = str(metadata["sha256"])
+        _audit(
+            store,
+            tenant_id=tenant_id,
+            principal=principal,
+            action="artifact.download",
+            outcome="allow",
+            subject=str(parsed_job_id),
+            detail={"name": name, "sha256": sha256},
+        )
+        return Response(
+            content=data,
+            media_type=str(metadata["media_type"]),
+            headers={
+                "ETag": f'"{sha256}"',
+                "X-Artifact-SHA256": sha256,
+                "Content-Disposition": f'attachment; filename="{name}"',
+            },
+        )
+
+    return app

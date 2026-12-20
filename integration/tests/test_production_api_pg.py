@@ -1,0 +1,562 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from uuid import UUID, uuid4
+
+import jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi.testclient import TestClient
+
+from aeroforge_integration.config import Settings
+from aeroforge_integration.object_store import LocalContentAddressedStore
+from aeroforge_integration.oidc import OidcAuthenticator
+from aeroforge_integration.postgres_store import PostgresJobStore
+from aeroforge_integration.production_api import create_production_api_app
+
+DSN = os.getenv("AEROFORGE_TEST_POSTGRES_DSN", "")
+if os.getenv("CI") and not DSN:
+    raise RuntimeError("AEROFORGE_TEST_POSTGRES_DSN must be set in CI")
+MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
+ISSUER = "https://issuer.example.test"
+AUDIENCE = "aeroforge"
+PAYLOAD = {"kind": "wedge", "mach": 5.5, "theta_deg": 10.0, "target_mesh_size_m": 0.04}
+
+
+@unittest.skipUnless(DSN, "set AEROFORGE_TEST_POSTGRES_DSN to run real PostgreSQL API tests")
+class ProductionApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.store = PostgresJobStore(DSN)
+        with cls.store.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute("DROP SCHEMA public CASCADE")
+                    cur.execute("CREATE SCHEMA public")
+        for name in ("001_initial.sql", "002_contract_alignment.sql"):
+            cls.store.migrate(MIGRATIONS / name)
+        cls.private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        public_jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(cls.private_key.public_key()))
+        public_jwk["kid"] = "api-test-key"
+        public_jwk["alg"] = "RS256"
+        cls._jwks_dir = tempfile.TemporaryDirectory()
+        jwks = Path(cls._jwks_dir.name) / "jwks.json"
+        jwks.write_text(json.dumps({"keys": [public_jwk]}), encoding="utf-8")
+        cls.authenticator = OidcAuthenticator(issuer=ISSUER, audience=AUDIENCE, jwks_file=jwks)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._jwks_dir.cleanup()
+
+    def setUp(self):
+        with self.store.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "TRUNCATE audit_events, artifacts, job_events, idempotency_keys, jobs, "
+                        "project_members, projects, users, tenants RESTART IDENTITY CASCADE"
+                    )
+        self.tenant_id = uuid4()
+        self.other_tenant_id = uuid4()
+        self.project_id = uuid4()
+        self.other_project_id = uuid4()
+        self.engineer_id = uuid4()
+        self.viewer_id = uuid4()
+        self.outsider_id = uuid4()
+        with self.store.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    for tenant_id, external_subject, name in (
+                        (self.tenant_id, "tenant-a", "tenant-a"),
+                        (self.other_tenant_id, "tenant-b", "tenant-b"),
+                    ):
+                        cur.execute(
+                            "INSERT INTO tenants(id, external_subject, name) VALUES (%s,%s,%s)",
+                            (tenant_id, external_subject, name),
+                        )
+                    for user_id, tenant_id, subject, roles in (
+                        (self.engineer_id, self.tenant_id, "eng-sub", ["engineer"]),
+                        (self.viewer_id, self.tenant_id, "view-sub", ["viewer"]),
+                        (self.outsider_id, self.other_tenant_id, "out-sub", ["engineer"]),
+                    ):
+                        cur.execute(
+                            "INSERT INTO users(id, tenant_id, subject, roles) VALUES (%s,%s,%s,%s)",
+                            (user_id, tenant_id, subject, roles),
+                        )
+                    cur.execute(
+                        "INSERT INTO projects(id, tenant_id, name, created_by) VALUES (%s,%s,%s,%s)",
+                        (self.project_id, self.tenant_id, "project-a", self.engineer_id),
+                    )
+                    cur.execute(
+                        "INSERT INTO projects(id, tenant_id, name, created_by) VALUES (%s,%s,%s,%s)",
+                        (self.other_project_id, self.other_tenant_id, "project-b", self.outsider_id),
+                    )
+                    cur.execute(
+                        "INSERT INTO project_members(tenant_id, project_id, user_id, role) VALUES (%s,%s,%s,'engineer')",
+                        (self.tenant_id, self.project_id, self.engineer_id),
+                    )
+                    cur.execute(
+                        "INSERT INTO project_members(tenant_id, project_id, user_id, role) VALUES (%s,%s,%s,'viewer')",
+                        (self.tenant_id, self.project_id, self.viewer_id),
+                    )
+                    cur.execute(
+                        "INSERT INTO project_members(tenant_id, project_id, user_id, role) VALUES (%s,%s,%s,'engineer')",
+                        (self.other_tenant_id, self.other_project_id, self.outsider_id),
+                    )
+        artifact_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(artifact_dir.cleanup)
+        self.artifact_store = LocalContentAddressedStore(Path(artifact_dir.name))
+        self.settings = Settings(
+            profile="production",
+            public_origin="https://app.example.test",
+            max_concurrent_jobs=10,
+            rate_limit_per_minute=10_000,
+        )
+        self.app = create_production_api_app(
+            settings=self.settings,
+            store=self.store,
+            authenticator=self.authenticator,
+            artifact_store=self.artifact_store,
+        )
+        self.client = TestClient(self.app)
+        self.engineer_token = self.make_token()
+        self.viewer_token = self.make_token(subject="view-sub", roles=("viewer",))
+        self.outsider_token = self.make_token(
+            subject="out-sub", tenant="tenant-b", projects=[self.other_project_id]
+        )
+
+    def make_token(self, *, subject="eng-sub", tenant="tenant-a", roles=("engineer",), projects=None, **overrides):
+        issued = int(time.time())
+        project_list = [self.project_id] if projects is None else projects
+        claims = {
+            "iss": ISSUER,
+            "aud": AUDIENCE,
+            "sub": subject,
+            "tenant_id": tenant,
+            "roles": list(roles),
+            "project_ids": [str(item) for item in project_list],
+            "iat": issued,
+            "exp": issued + 600,
+        }
+        claims.update(overrides)
+        return jwt.encode(claims, self.private_key, algorithm="RS256", headers={"kid": "api-test-key"})
+
+    def headers(self, token=None, idempotency_key=None):
+        result = {"Authorization": f"Bearer {token or self.engineer_token}"}
+        if idempotency_key is not None:
+            result["Idempotency-Key"] = idempotency_key
+        return result
+
+    @staticmethod
+    def new_key():
+        return uuid4().hex * 2
+
+    def submit(self, *, token=None, payload=None, key=None, client=None):
+        body = PAYLOAD if payload is None else payload
+        return (client or self.client).post(
+            "/v1/jobs",
+            json=body,
+            headers=self.headers(token, self.new_key() if key is None else key),
+        )
+
+    def cancel(self, job_id, *, token=None, client=None):
+        return (client or self.client).post(
+            f"/v1/jobs/{job_id}/cancel",
+            headers=self.headers(token),
+        )
+
+    def events(self, job_id, *, token=None, headers=None, client=None):
+        merged = self.headers(token)
+        if headers:
+            merged.update(headers)
+        return (client or self.client).get(
+            f"/v1/jobs/{job_id}/events",
+            headers=merged,
+        )
+
+    def audit_rows(self):
+        with self.store.connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT actor_subject, action, outcome, subject, detail FROM audit_events ORDER BY sequence")
+            return [dict(row) for row in cur.fetchall()]
+
+    def register_artifact(self, job_id, name, data, media_type, *, expires_at=None):
+        stored = self.artifact_store.put(data, media_type=media_type)
+        metadata = self.store.register_artifact(
+            tenant_id=self.tenant_id,
+            project_id=self.project_id,
+            job_id=job_id,
+            name=name,
+            object_key=stored.object_key,
+            sha256=stored.sha256,
+            bytes=stored.bytes,
+            media_type=media_type,
+            manifest_json={"path": name},
+            expires_at=expires_at,
+        )
+        return stored, metadata
+
+    def test_authentication_and_provisioning_fail_closed(self):
+        self.assertEqual(self.client.get("/health/live").status_code, 200)
+        self.assertEqual(self.client.get("/health/ready").status_code, 503)
+        response = self.client.post(
+            "/v1/jobs",
+            json=PAYLOAD,
+            headers={"Idempotency-Key": self.new_key()},
+        )
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.headers.get("www-authenticate"), "Bearer")
+        response = self.client.post(
+            "/v1/jobs",
+            json=PAYLOAD,
+            headers={"Authorization": "Bearer not.a.jwt", "Idempotency-Key": self.new_key()},
+        )
+        self.assertEqual(response.status_code, 401)
+        wrong_audience = self.make_token(aud="another-audience")
+        self.assertEqual(self.submit(token=wrong_audience).status_code, 401)
+        unknown_tenant = self.make_token(tenant="tenant-missing")
+        self.assertEqual(self.submit(token=unknown_tenant).status_code, 403)
+        unknown_user = self.make_token(subject="nobody")
+        self.assertEqual(self.submit(token=unknown_user).status_code, 403)
+        self.assertEqual(self.submit(token=self.viewer_token).status_code, 403)
+        viewer_as_engineer = self.make_token(subject="view-sub", roles=("engineer",))
+        self.assertEqual(self.submit(token=viewer_as_engineer).status_code, 403)
+        self.assertTrue(any(
+            row["action"] == "job.submit"
+            and row["outcome"] == "deny"
+            and row["detail"].get("reason") == "membership"
+            for row in self.audit_rows()
+        ))
+        no_project = self.make_token(projects=[])
+        self.assertEqual(self.submit(token=no_project).status_code, 403)
+        two_projects = self.make_token(projects=[self.project_id, uuid4()])
+        self.assertEqual(self.submit(token=two_projects).status_code, 403)
+        self.assertEqual(
+            self.client.get("/v1/jobs/not-a-uuid", headers=self.headers()).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.get(f"/v1/jobs/{uuid4()}", headers=self.headers()).status_code,
+            404,
+        )
+        with self.store.connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT count(*) AS count FROM jobs")
+            self.assertEqual(cur.fetchone()["count"], 0)
+
+    def test_submit_replay_conflict_and_audit(self):
+        key = self.new_key()
+        first = self.submit(key=key)
+        self.assertEqual(first.status_code, 202)
+        receipt = first.json()
+        self.assertEqual(set(receipt), {"id", "status", "events_url"})
+        self.assertEqual(receipt["status"], "queued")
+        self.assertEqual(receipt["events_url"], f"/v1/jobs/{receipt['id']}/events")
+        job_id = UUID(receipt["id"])
+        with self.store.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT engine, status, request_json, submitted_by, project_id FROM jobs WHERE id=%s",
+                (job_id,),
+            )
+            row = dict(cur.fetchone())
+        self.assertEqual(row["engine"], "su2-wedge")
+        self.assertEqual(row["status"], "queued")
+        self.assertEqual(row["request_json"], PAYLOAD)
+        self.assertEqual(row["submitted_by"], self.engineer_id)
+        self.assertEqual(row["project_id"], self.project_id)
+
+        replay = self.submit(key=key)
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.headers.get("idempotency-replayed"), "true")
+        self.assertEqual(replay.json()["id"], receipt["id"])
+        self.assertEqual(self.submit(key=key, payload={**PAYLOAD, "mach": 6.0}).status_code, 409)
+        self.assertEqual(self.submit(key="not-a-hash").status_code, 400)
+        self.assertEqual(self.submit(payload={**PAYLOAD, "extra": 1}).status_code, 422)
+        self.assertEqual(self.submit(payload={**PAYLOAD, "theta_deg": 0}).status_code, 422)
+        self.assertEqual(
+            self.submit(payload={"kind": "wedge", "mach": 5.5, "theta_deg": 10.0}).status_code,
+            422,
+        )
+        with self.store.connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT count(*) AS count FROM jobs")
+            self.assertEqual(cur.fetchone()["count"], 1)
+
+        rows = [row for row in self.audit_rows() if row["action"] == "job.submit"]
+        self.assertTrue(all(row["actor_subject"] == "eng-sub" for row in rows))
+        allows = [row for row in rows if row["outcome"] == "allow"]
+        self.assertEqual([row["subject"] for row in allows], [receipt["id"], receipt["id"]])
+        self.assertFalse(allows[0]["detail"]["replayed"])
+        self.assertTrue(allows[1]["detail"]["replayed"])
+        denies = [row for row in rows if row["outcome"] == "deny"]
+        self.assertIn("idempotency_conflict", [row["detail"].get("reason") for row in denies])
+
+    def test_capacity_and_queued_cancel(self):
+        capacity_app = create_production_api_app(
+            settings=Settings(
+                profile="production",
+                public_origin="https://app.example.test",
+                max_concurrent_jobs=1,
+                rate_limit_per_minute=10_000,
+            ),
+            store=self.store,
+            authenticator=self.authenticator,
+            artifact_store=self.artifact_store,
+        )
+        client = TestClient(capacity_app)
+        first = self.submit(client=client)
+        self.assertEqual(first.status_code, 202)
+        job_id = first.json()["id"]
+        second = self.submit(client=client)
+        self.assertEqual(second.status_code, 429)
+        denies = [row for row in self.audit_rows() if row["action"] == "job.submit" and row["outcome"] == "deny"]
+        self.assertIn("capacity", [row["detail"].get("reason") for row in denies])
+
+        cancelled = self.cancel(job_id, client=client)
+        self.assertEqual(cancelled.status_code, 200)
+        self.assertEqual(cancelled.json(), {"id": job_id, "status": "cancelled"})
+        state = client.get(f"/v1/jobs/{job_id}", headers=self.headers())
+        self.assertEqual(state.status_code, 200)
+        self.assertEqual(state.json()["status"], "cancelled")
+        self.assertIsNone(state.json()["error"])
+        events = self.events(job_id, client=client)
+        self.assertEqual(events.status_code, 200)
+        self.assertIn("event: queued", events.text)
+        self.assertIn("event: cancelled", events.text)
+        self.assertEqual(self.submit(client=client).status_code, 202)
+
+    def test_get_job_authorization_and_contract_state(self):
+        receipt = self.submit().json()
+        job_id = receipt["id"]
+        state = self.client.get(f"/v1/jobs/{job_id}", headers=self.headers())
+        self.assertEqual(state.status_code, 200)
+        body = state.json()
+        self.assertEqual(set(body), {"id", "status", "request", "created", "updated", "error"})
+        self.assertEqual(body["id"], job_id)
+        self.assertEqual(body["status"], "queued")
+        self.assertEqual(body["request"], PAYLOAD)
+        self.assertIsInstance(body["created"], float)
+        self.assertIsInstance(body["updated"], float)
+        self.assertIsNone(body["error"])
+
+        viewer_state = self.client.get(f"/v1/jobs/{job_id}", headers=self.headers(self.viewer_token))
+        self.assertEqual(viewer_state.status_code, 200)
+        self.assertEqual(viewer_state.json(), body)
+
+        other_project_token = self.make_token(projects=[uuid4()])
+        denied = self.client.get(f"/v1/jobs/{job_id}", headers=self.headers(other_project_token))
+        self.assertEqual(denied.status_code, 404)
+        cross_tenant = self.client.get(f"/v1/jobs/{job_id}", headers=self.headers(self.outsider_token))
+        self.assertEqual(cross_tenant.status_code, 404)
+        rows = self.audit_rows()
+        self.assertTrue(any(row["action"] == "job.read" and row["outcome"] == "allow" for row in rows))
+        self.assertEqual(
+            sum(1 for row in rows if row["action"] == "job.read" and row["outcome"] == "deny"),
+            2,
+        )
+
+    def test_cancel_running_and_terminal_rules(self):
+        receipt = self.submit().json()
+        job_id = UUID(receipt["id"])
+        claimed = self.store.claim_next("worker-a")
+        self.assertEqual(claimed["id"], job_id)
+        self.assertEqual(claimed["status"], "running")
+
+        viewer_cancel = self.cancel(receipt["id"], token=self.viewer_token)
+        self.assertEqual(viewer_cancel.status_code, 403)
+        viewer_as_engineer = self.make_token(subject="view-sub", roles=("engineer",))
+        membership_cancel = self.cancel(receipt["id"], token=viewer_as_engineer)
+        self.assertEqual(membership_cancel.status_code, 403)
+        wrong_scope = self.cancel(receipt["id"], token=self.make_token(projects=[uuid4()]))
+        self.assertEqual(wrong_scope.status_code, 404)
+
+        running_cancel = self.cancel(receipt["id"])
+        self.assertEqual(running_cancel.status_code, 200)
+        self.assertEqual(running_cancel.json(), {"id": receipt["id"], "status": "cancelling"})
+        self.assertTrue(self.store.is_cancel_requested(job_id, "worker-a"))
+        self.assertTrue(self.store.transition(job_id, "worker-a", "cancelled"))
+        terminal_cancel = self.cancel(receipt["id"])
+        self.assertEqual(terminal_cancel.status_code, 200)
+        self.assertEqual(terminal_cancel.json(), {"id": receipt["id"], "status": "cancelled"})
+        self.assertEqual(
+            self.client.get(f"/v1/jobs/{receipt['id']}", headers=self.headers()).json()["status"],
+            "cancelled",
+        )
+        self.assertEqual(self.cancel(str(uuid4())).status_code, 404)
+        rows = self.audit_rows()
+        cancel_rows = [row for row in rows if row["action"] == "job.cancel"]
+        self.assertTrue(any(row["outcome"] == "allow" and row["detail"].get("status") == "cancelling" for row in cancel_rows))
+        self.assertTrue(any(row["outcome"] == "deny" and row["detail"].get("reason") == "role" for row in cancel_rows))
+        self.assertTrue(any(row["outcome"] == "deny" and row["detail"].get("reason") == "membership" for row in cancel_rows))
+
+    def test_sse_replay_and_resume(self):
+        receipt = self.submit().json()
+        job_id = receipt["id"]
+        self.assertEqual(self.cancel(job_id).status_code, 200)
+        full = self.events(job_id)
+        self.assertEqual(full.status_code, 200)
+        self.assertTrue(full.headers["content-type"].startswith("text/event-stream"))
+        queued_frame = "id: 1\nevent: queued\ndata: {}\n\n"
+        cancelled_frame = 'id: 2\nevent: cancelled\ndata: {"status":"cancelled"}\n\n'
+        self.assertIn(queued_frame, full.text)
+        self.assertIn(cancelled_frame, full.text)
+        self.assertLess(full.text.index(queued_frame), full.text.index(cancelled_frame))
+
+        resumed_header = self.events(job_id, headers={"Last-Event-ID": "1"})
+        self.assertEqual(resumed_header.status_code, 200)
+        self.assertNotIn("event: queued", resumed_header.text)
+        self.assertIn(cancelled_frame, resumed_header.text)
+        resumed_query = self.client.get(
+            f"/v1/jobs/{job_id}/events?last_event_id=1",
+            headers=self.headers(),
+        )
+        self.assertEqual(resumed_query.status_code, 200)
+        self.assertNotIn("event: queued", resumed_query.text)
+        self.assertIn(cancelled_frame, resumed_query.text)
+        self.assertEqual(self.events(job_id, headers={"Last-Event-ID": "abc"}).status_code, 400)
+        self.assertEqual(
+            self.client.get(f"/v1/jobs/{job_id}/events?last_event_id=-1", headers=self.headers()).status_code,
+            400,
+        )
+        self.assertEqual(self.events(job_id, token=self.viewer_token).status_code, 200)
+        outsider = self.events(job_id, token=self.outsider_token)
+        self.assertEqual(outsider.status_code, 404)
+        rows = self.audit_rows()
+        self.assertTrue(any(row["action"] == "job.events" and row["outcome"] == "deny" for row in rows))
+
+    def test_artifact_download_and_verification(self):
+        receipt = self.submit().json()
+        job_id = UUID(receipt["id"])
+        self.store.claim_next("worker-a")
+        manifest = b'{"case":"wedge"}'
+        zip_bytes = b"PK\x03\x04bundle"
+        zip_sha = hashlib.sha256(zip_bytes).hexdigest()
+        sidecar = f"{zip_sha}  aeroforge-run.zip\n".encode("ascii")
+        log_bytes = b"log line\n"
+        manifest_meta, _ = self.register_artifact(job_id, "manifest.json", manifest, "application/json")
+        self.register_artifact(job_id, "aeroforge-run.zip", zip_bytes, "application/zip")
+        self.register_artifact(job_id, "aeroforge-run.zip.sha256", sidecar, "text/plain")
+        self.register_artifact(job_id, "api-runner.log", log_bytes, "text/plain")
+        self.store.append_event(
+            job_id,
+            "artifacts",
+            {"manifest": "manifest.json", "bundle": "aeroforge-run.zip", "bundle_sha256": zip_sha},
+        )
+        self.assertTrue(self.store.transition(job_id, "worker-a", "succeeded"))
+
+        manifest_response = self.client.get(
+            f"/v1/jobs/{receipt['id']}/artifacts/manifest.json",
+            headers=self.headers(self.viewer_token),
+        )
+        self.assertEqual(manifest_response.status_code, 200)
+        self.assertEqual(manifest_response.content, manifest)
+        self.assertEqual(manifest_response.headers.get("x-artifact-sha256"), manifest_meta.sha256)
+        self.assertIn(manifest_meta.sha256, manifest_response.headers.get("etag", ""))
+        self.assertIn("manifest.json", manifest_response.headers.get("content-disposition", ""))
+        self.assertTrue(manifest_response.headers["content-type"].startswith("application/json"))
+
+        zip_response = self.client.get(
+            f"/v1/jobs/{receipt['id']}/artifacts/aeroforge-run.zip",
+            headers=self.headers(),
+        )
+        self.assertEqual(zip_response.status_code, 200)
+        self.assertEqual(zip_response.content, zip_bytes)
+        self.assertEqual(zip_response.headers.get("x-artifact-sha256"), zip_sha)
+        log_response = self.client.get(
+            f"/v1/jobs/{receipt['id']}/artifacts/api-runner.log",
+            headers=self.headers(),
+        )
+        self.assertEqual(log_response.status_code, 200)
+        self.assertEqual(log_response.content, log_bytes)
+
+        self.assertEqual(
+            self.client.get(
+                f"/v1/jobs/{receipt['id']}/artifacts/secret.txt",
+                headers=self.headers(),
+            ).status_code,
+            404,
+        )
+        traversal = self.client.get(
+            f"/v1/jobs/{receipt['id']}/artifacts/..%2F..%2Fetc%2Fpasswd",
+            headers=self.headers(),
+        )
+        self.assertIn(traversal.status_code, (404, 422))
+        self.assertEqual(
+            self.client.get(
+                f"/v1/jobs/{receipt['id']}/artifacts/manifest.json",
+                headers=self.headers(self.outsider_token),
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.get(
+                f"/v1/jobs/{receipt['id']}/artifacts/manifest.json",
+                headers=self.headers(self.make_token(projects=[uuid4()])),
+            ).status_code,
+            404,
+        )
+
+        events = self.events(receipt["id"])
+        self.assertEqual(events.status_code, 200)
+        self.assertIn("event: artifacts", events.text)
+        self.assertIn(f'"bundle_sha256":"{zip_sha}"', events.text)
+        self.assertIn("event: succeeded", events.text)
+
+        queued_receipt = self.submit().json()
+        self.assertEqual(
+            self.client.get(
+                f"/v1/jobs/{queued_receipt['id']}/artifacts/manifest.json",
+                headers=self.headers(),
+            ).status_code,
+            404,
+        )
+        self.assertEqual(self.cancel(queued_receipt["id"]).status_code, 200)
+
+        second_receipt = self.submit().json()
+        second_id = UUID(second_receipt["id"])
+        self.store.claim_next("worker-a")
+        second_zip = b"PK\x03\x04second"
+        self.register_artifact(second_id, "aeroforge-run.zip", second_zip, "application/zip")
+        self.assertTrue(self.store.transition(second_id, "worker-a", "succeeded"))
+        missing_sidecar = self.client.get(
+            f"/v1/jobs/{second_receipt['id']}/artifacts/aeroforge-run.zip",
+            headers=self.headers(),
+        )
+        self.assertEqual(missing_sidecar.status_code, 409)
+        wrong_sidecar = f"{hashlib.sha256(b'other').hexdigest()}  aeroforge-run.zip\n".encode("ascii")
+        self.register_artifact(second_id, "aeroforge-run.zip.sha256", wrong_sidecar, "text/plain")
+        mismatch = self.client.get(
+            f"/v1/jobs/{second_receipt['id']}/artifacts/aeroforge-run.zip",
+            headers=self.headers(),
+        )
+        self.assertEqual(mismatch.status_code, 409)
+
+        third_receipt = self.submit().json()
+        third_id = UUID(third_receipt["id"])
+        self.store.claim_next("worker-a")
+        self.register_artifact(
+            third_id,
+            "manifest.json",
+            b"expired",
+            "application/json",
+            expires_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+        )
+        self.assertTrue(self.store.transition(third_id, "worker-a", "succeeded"))
+        self.assertEqual(
+            self.client.get(
+                f"/v1/jobs/{third_receipt['id']}/artifacts/manifest.json",
+                headers=self.headers(),
+            ).status_code,
+            404,
+        )
+        artifact_denies = [
+            row for row in self.audit_rows() if row["action"] == "artifact.download" and row["outcome"] == "deny"
+        ]
+        self.assertTrue(any(row["detail"].get("reason") == "checksum_sidecar_missing" for row in artifact_denies))
+        self.assertTrue(any(row["detail"].get("reason") == "checksum_mismatch" for row in artifact_denies))
+        self.assertTrue(any(row["detail"].get("reason") == "not_found_or_expired" for row in artifact_denies))
+
+
+if __name__ == "__main__":
+    unittest.main()

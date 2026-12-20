@@ -37,6 +37,15 @@ class DurableJobReceipt:
     id: UUID
     status: str
     events_url: str
+    replayed: bool = False
+
+
+class JobCapacityExceeded(RuntimeError):
+    """Raised when a tenant already has the allowed number of active jobs."""
+
+
+class IdempotencyConflict(ValueError):
+    """Raised when an idempotency key is reused for different request bytes."""
 
 
 def _epoch(value: Any) -> float:
@@ -137,6 +146,7 @@ class PostgresJobStore:
         request: dict[str, Any],
         idempotency_key: str,
         request_sha256: str,
+        max_active_jobs: int | None = None,
     ) -> DurableJobReceipt:
         if not _SHA256_HEX.fullmatch(idempotency_key) or not _SHA256_HEX.fullmatch(request_sha256):
             raise ValueError("idempotency and request hashes must be lowercase SHA-256 hex")
@@ -144,6 +154,10 @@ class PostgresJobStore:
             raise ValueError("unsupported durable engine")
         if not isinstance(request, dict):
             raise ValueError("job request must be a JSON object")
+        if max_active_jobs is not None and (
+            isinstance(max_active_jobs, bool) or not isinstance(max_active_jobs, int) or max_active_jobs < 1
+        ):
+            raise ValueError("max_active_jobs must be a positive integer")
         encoded_request = json.dumps(request, allow_nan=False, separators=(",", ":"))
         if len(encoded_request.encode("utf-8")) > 1_048_576:
             raise ValueError("job request exceeds 1 MiB")
@@ -166,11 +180,13 @@ class PostgresJobStore:
                     if existing is not None:
                         stored_hash = existing["request_sha256"] if isinstance(existing, dict) else existing[0]
                         if stored_hash != request_sha256:
-                            raise ValueError("idempotency key was reused for different request bytes")
+                            raise IdempotencyConflict("idempotency key was reused for different request bytes")
                         response = existing["response_json"] if isinstance(existing, dict) else existing[1]
                         if isinstance(response, str):
                             response = json.loads(response)
-                        return DurableJobReceipt(UUID(str(response["id"])), response["status"], response["events_url"])
+                        return DurableJobReceipt(
+                            UUID(str(response["id"])), response["status"], response["events_url"], replayed=True
+                        )
                     cur.execute(
                         """
                         SELECT 1
@@ -183,6 +199,20 @@ class PostgresJobStore:
                     )
                     if cur.fetchone() is None:
                         raise PermissionError("user is not an engineer/admin member of the project")
+                    if max_active_jobs is not None:
+                        # Lock the tenant row so concurrent submissions for the
+                        # same tenant cannot both pass the quota check.
+                        cur.execute("SELECT id FROM tenants WHERE id=%s FOR UPDATE", (tenant_id,))
+                        if cur.fetchone() is None:
+                            raise PermissionError("tenant does not exist")
+                        cur.execute(
+                            "SELECT count(*) AS active FROM jobs WHERE tenant_id=%s AND status IN ('queued','running')",
+                            (tenant_id,),
+                        )
+                        row = cur.fetchone()
+                        active = int(row["active"] if isinstance(row, dict) else row[0])
+                        if active >= max_active_jobs:
+                            raise JobCapacityExceeded("tenant active job limit reached")
                     cur.execute(
                         "INSERT INTO jobs(id, tenant_id, project_id, submitted_by, engine, request_json, status) VALUES (%s,%s,%s,%s,%s,%s::jsonb,'queued')",
                         (job_id, tenant_id, project_id, user_id, engine, encoded_request),
@@ -246,6 +276,60 @@ class PostgresJobStore:
                 """,
                 (user_id, job_id, tenant_id),
             )
+
+    def resolve_principal(
+        self,
+        *,
+        tenant_external_subject: str,
+        subject: str,
+    ) -> dict[str, UUID] | None:
+        """Map an OIDC tenant/subject pair to durable tenant and user UUIDs."""
+        if not isinstance(tenant_external_subject, str) or not tenant_external_subject:
+            raise ValueError("tenant external subject is required")
+        if not isinstance(subject, str) or not subject:
+            raise ValueError("user subject is required")
+        with self.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT t.id AS tenant_id, u.id AS user_id
+                FROM tenants t
+                JOIN users u ON u.tenant_id=t.id
+                WHERE t.external_subject=%s AND u.subject=%s
+                """,
+                (tenant_external_subject, subject),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            data = dict(row)
+            return {
+                "tenant_id": data["tenant_id"] if isinstance(data["tenant_id"], UUID) else UUID(str(data["tenant_id"])),
+                "user_id": data["user_id"] if isinstance(data["user_id"], UUID) else UUID(str(data["user_id"])),
+            }
+
+    def job_project_id(
+        self,
+        *,
+        tenant_id: UUID,
+        job_id: UUID,
+        user_id: UUID,
+    ) -> UUID | None:
+        """Return the job's project when the tenant member may read the job."""
+        with self.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT j.project_id
+                FROM jobs j
+                JOIN project_members pm ON pm.tenant_id=j.tenant_id AND pm.project_id=j.project_id AND pm.user_id=%s
+                WHERE j.id=%s AND j.tenant_id=%s
+                """,
+                (user_id, job_id, tenant_id),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            value = row["project_id"] if isinstance(row, dict) else row[0]
+            return value if isinstance(value, UUID) else UUID(str(value))
 
     def events_since(
         self,
