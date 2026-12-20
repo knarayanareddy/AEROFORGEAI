@@ -1,9 +1,20 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { JOB_CONTRACT_VERSION } from './jobContract';
+import {
+  JOB_AUTH_HEADER,
+  JOB_CONTRACT_VERSION,
+  PROJECT_SCOPE_HEADER,
+} from './jobContract';
 import { SseTransport, WorkerTransport } from './jobTransports';
 import type { JobEventV1 } from './jobContract';
 
 const sha = 'b'.repeat(64);
+const projectId = '11111111-1111-4111-8111-111111111111';
+const openapi = readFileSync(
+  resolve(import.meta.dirname, '..', '..', 'openapi', 'aeroforge-v1.yaml'),
+  'utf8',
+);
 const receipt = { id: 'job123456', status: 'queued', events_url: '/v1/jobs/job123456/events' };
 const su2Request = {
   schema: JOB_CONTRACT_VERSION as typeof JOB_CONTRACT_VERSION,
@@ -70,6 +81,190 @@ describe('SseTransport', () => {
     expect(calls[0].init?.body).not.toContain('localhost');
   });
 
+  it('sends OIDC bearer auth and explicit project scope on production requests', async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const token = vi.fn(async () => 'header.payload.signature');
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      if (url.endsWith('/jobs')) return jsonResponse(receipt, 202);
+      if (url.endsWith('/cancel')) return jsonResponse({ id: 'job123456', status: 'cancelled' });
+      if (url.endsWith('/jobs/job123456')) {
+        return jsonResponse({
+          id: 'job123456', status: 'queued', request: {}, created: 1, updated: 2, error: null,
+        });
+      }
+      return new Response('artifact bytes', { status: 200 });
+    });
+    const transport = new SseTransport('/v1', {
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      token,
+      projectId,
+    });
+    await transport.submit(su2Request);
+    await transport.status('job123456');
+    await transport.cancel('job123456');
+    await transport.artifact('job123456', 'manifest.json');
+    expect(token).toHaveBeenCalledTimes(4);
+    for (const call of calls) {
+      const headers = call.init?.headers as Record<string, string>;
+      expect(headers[JOB_AUTH_HEADER]).toBe('Bearer header.payload.signature');
+      expect(headers[PROJECT_SCOPE_HEADER]).toBe(projectId);
+    }
+  });
+
+  it('fails closed when production auth scope is incomplete or malformed', () => {
+    expect(() => new SseTransport('/v1', { token: 'abc' }))
+      .toThrow('requires token and projectId together');
+    expect(() => new SseTransport('/v1', { projectId }))
+      .toThrow('requires token and projectId together');
+    expect(() => new SseTransport('/v1', { token: 'abc', projectId: 'not-a-uuid' }))
+      .toThrow('projectId must be a UUID');
+    expect(() => new SseTransport('/v1', { token: 'bad token', projectId }))
+      .toThrow('bearer token is empty or malformed');
+  });
+
+  it('refuses an empty token from a provider before sending', async () => {
+    const fetchImpl = vi.fn();
+    const transport = new SseTransport('/v1', {
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      token: () => '',
+      projectId,
+    });
+    await expect(transport.status('job123456')).rejects.toThrow('bearer token is empty or malformed');
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('streams production events with fetch auth headers', async () => {
+    let seen: RequestInit | undefined;
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      seen = init;
+      return new Response(
+        'id: 7\nevent: running\ndata: {"stage":"solve"}\n\n' +
+        'id: 8\nevent: future-event\ndata: {}\n\n',
+        { status: 200 },
+      );
+    });
+    const transport = new SseTransport('/v1', {
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      token: 'header.payload.signature',
+      projectId,
+    });
+    const received: JobEventV1[] = [];
+    let stop: (() => void) | undefined;
+    const first = new Promise<void>((resolve, reject) => {
+      stop = transport.subscribe('job123456', 6, (record) => {
+        received.push(record);
+        if (record.event === 'running') resolve();
+      });
+      setTimeout(() => reject(new Error('stream timeout')), 500);
+    });
+    await first;
+    stop?.();
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({ id: 7, event: 'running', data: { stage: 'solve' } });
+    const headers = seen?.headers as Record<string, string>;
+    expect(headers[JOB_AUTH_HEADER]).toBe('Bearer header.payload.signature');
+    expect(headers[PROJECT_SCOPE_HEADER]).toBe(projectId);
+    expect(fetchImpl).toHaveBeenCalledWith(
+      '/v1/jobs/job123456/events?last_event_id=6',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+  });
+
+  it('reconnects a dropped production stream from the last event id', async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      if (calls.length === 1) {
+        return new Response('id: 7\nevent: running\ndata: {"stage":"solve"}\n\n', { status: 200 });
+      }
+      return new Response(
+        'id: 7\nevent: running\ndata: {"stage":"solve"}\n\n' +
+        'id: 8\nevent: succeeded\ndata: {}\n\n',
+        { status: 200 },
+      );
+    });
+    const transport = new SseTransport('/v1', {
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      token: 'header.payload.signature',
+      projectId,
+      reconnectDelayMs: 1,
+    });
+    const received: JobEventV1[] = [];
+    let stop: (() => void) | undefined;
+    await new Promise<void>((resolve, reject) => {
+      stop = transport.subscribe('job123456', 6, (record) => {
+        received.push(record);
+        if (record.event === 'succeeded') resolve();
+      });
+      setTimeout(() => reject(new Error('stream timeout')), 500);
+    });
+    stop?.();
+    expect(calls.map((call) => call.url)).toEqual([
+      '/v1/jobs/job123456/events?last_event_id=6',
+      '/v1/jobs/job123456/events?last_event_id=7',
+    ]);
+    expect(received.map((record) => record.id)).toEqual([7, 8]);
+    for (const call of calls) {
+      const headers = call.init?.headers as Record<string, string>;
+      expect(headers[JOB_AUTH_HEADER]).toBe('Bearer header.payload.signature');
+      expect(headers[PROJECT_SCOPE_HEADER]).toBe(projectId);
+    }
+  });
+
+  it('retries a failed production stream fetch from the last event id', async () => {
+    const calls: string[] = [];
+    const fetchImpl = vi.fn(async (url: string) => {
+      calls.push(url);
+      if (calls.length === 1) throw new TypeError('network down');
+      return new Response('id: 9\nevent: succeeded\ndata: {}\n\n', { status: 200 });
+    });
+    const transport = new SseTransport('/v1', {
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      token: 'header.payload.signature',
+      projectId,
+      reconnectDelayMs: 1,
+    });
+    let stop: (() => void) | undefined;
+    await new Promise<void>((resolve, reject) => {
+      stop = transport.subscribe('job123456', 8, (record) => {
+        if (record.id === 9) resolve();
+      });
+      setTimeout(() => reject(new Error('stream timeout')), 500);
+    });
+    stop?.();
+    expect(calls).toEqual([
+      '/v1/jobs/job123456/events?last_event_id=8',
+      '/v1/jobs/job123456/events?last_event_id=8',
+    ]);
+  });
+
+  it('does not reconnect a production stream after an auth rejection', async () => {
+    let firstCalled!: () => void;
+    const called = new Promise<void>((resolve) => { firstCalled = resolve; });
+    const fetchImpl = vi.fn(async () => {
+      firstCalled();
+      return jsonResponse({ detail: 'forbidden' }, 403);
+    });
+    const transport = new SseTransport('/v1', {
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      token: 'header.payload.signature',
+      projectId,
+      reconnectDelayMs: 1,
+    });
+    const stop = transport.subscribe('job123456', 0, () => {});
+    await called;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
+  it('keeps transport auth constants aligned with the OpenAPI contract', () => {
+    expect(openapi).toContain('Authorization: Bearer <token>');
+    expect(openapi).toContain(`name: ${PROJECT_SCOPE_HEADER}`);
+    expect(openapi).toContain('exactly one project');
+  });
+
   it('normalises server errors instead of trusting prose fields', async () => {
     const transport = new SseTransport('/v1', {
       fetchImpl: (async () => jsonResponse({ error: { status: 'runner_unconfigured', detail: 'no token' } }, 503)) as unknown as typeof fetch,
@@ -123,7 +318,9 @@ describe('SseTransport', () => {
   });
 
   it('reads the artifact descriptor from the replayed event log', async () => {
-    const fetchImpl = vi.fn(async (url: string) => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init });
       if (url.endsWith('/jobs/job123456')) return jsonResponse({
         id: 'job123456', status: 'succeeded', request: {}, created: 1, updated: 2, error: null,
       });
@@ -138,11 +335,20 @@ describe('SseTransport', () => {
       return jsonResponse({}, 404);
     });
     const transport = new SseTransport('/v1', {
-      fetchImpl: fetchImpl as unknown as typeof fetch, timeoutMs: 100,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      timeoutMs: 100,
+      token: 'header.payload.signature',
+      projectId,
     });
     await expect(transport.result('job123456')).resolves.toEqual({
       manifest: 'manifest.json', bundle: 'aeroforge-run.zip', bundle_sha256: sha,
     });
+    expect(calls).toHaveLength(2);
+    for (const call of calls) {
+      const headers = call.init?.headers as Record<string, string>;
+      expect(headers[JOB_AUTH_HEADER]).toBe('Bearer header.payload.signature');
+      expect(headers[PROJECT_SCOPE_HEADER]).toBe(projectId);
+    }
   });
 });
 

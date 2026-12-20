@@ -92,6 +92,20 @@ class ProductionFoundationTests(unittest.TestCase):
             self.assertEqual(delete_candidates(candidates, confirm=True), 1)
             self.assertFalse(old.exists())
 
+    def test_production_app_remains_fail_closed(self):
+        from fastapi.testclient import TestClient
+        from aeroforge_integration.production_app import app
+
+        client = TestClient(app)
+        self.assertEqual(client.get("/health/ready").status_code, 503)
+        response = client.post(
+            "/v1/jobs",
+            json={"kind": "wedge", "mach": 5.5, "theta_deg": 10.0, "target_mesh_size_m": 0.04},
+            headers={"Authorization": "Bearer placeholder", "Idempotency-Key": "a" * 64},
+        )
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["detail"]["code"], "production_adapter_not_enabled")
+
     def test_postgres_store_rejects_local_backend_and_malformed_submission_inputs(self):
         with self.assertRaises(ValueError):
             PostgresJobStore("sqlite:///not-production")
