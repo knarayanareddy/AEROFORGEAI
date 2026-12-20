@@ -3,6 +3,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Absolute path so the checker resolves from any workdir, without fetching tsx.
+TSX_BIN="${REPO_ROOT}/node_modules/.bin/tsx"
 SU2_BIN="${SU2_BIN:-$(command -v SU2_CFD || true)}"
 WORKDIR="build/su2-wedge"
 
@@ -25,9 +27,8 @@ if [[ "$SU2_BIN" != /* ]]; then
   SU2_BIN="$(cd "$(dirname "$SU2_BIN")" && pwd)/$(basename "$SU2_BIN")"
 fi
 if [[ "$WORKDIR" != /* ]]; then WORKDIR="$REPO_ROOT/$WORKDIR"; fi
-for tool in python3 npx; do
-  command -v "$tool" >/dev/null 2>&1 || { echo "MISSING $tool" >&2; exit 2; }
-done
+command -v python3 >/dev/null 2>&1 || { echo "MISSING python3" >&2; exit 2; }
+[[ -x "$TSX_BIN" ]] || { echo "MISSING $TSX_BIN (run npm ci)" >&2; exit 2; }
 
 # SU2_CFD prints a release banner with --help; v8.6.0 does not implement
 # --version.
@@ -56,5 +57,5 @@ for file in history.csv restart.csv wedge.su2; do
 done
 echo "SU2 completed in $(( $(date +%s) - start ))s; grading actual solver output."
 cd "$REPO_ROOT"
-npx --no-install tsx "$REPO_ROOT/scripts/check-su2-results.ts" \
+"$TSX_BIN" "$REPO_ROOT/scripts/check-su2-results.ts" \
   --workdir "$WORKDIR" --mesh wedge.su2 --mach 5.5 --theta 10

@@ -26,6 +26,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILDER="${REPO_ROOT}/scripts/build-su2-case.ts"
 CHECKER="${REPO_ROOT}/scripts/check-su2-results.ts"
+# Absolute path so the tools resolve from any workdir, without fetching tsx.
+TSX_BIN="${REPO_ROOT}/node_modules/.bin/tsx"
 
 SU2_BIN="${SU2_BIN:-$(command -v SU2_CFD || true)}"
 # SU2_CFD needs the SU2_RUN path set to find its config templates and the
@@ -68,9 +70,12 @@ else
   esac
 fi
 
-for tool in npx; do
-  if command -v "$tool" >/dev/null 2>&1; then echo "ok       $tool"; else echo "MISSING  $tool"; fail=1; fi
-done
+if [[ -x "$TSX_BIN" ]]; then
+  echo "ok       node_modules/.bin/tsx"
+else
+  echo "MISSING  $TSX_BIN (run npm ci)"
+  fail=1
+fi
 
 # Check the scripts the harness depends on, by absolute path. Failing here with
 # a clear message beats failing after SU2 has already run.
@@ -111,7 +116,7 @@ echo "Generating the case and mesh from the Phase 3 generators"
 # build-su2-case.ts writes inlet.cfg and inlet.su2 into the CWD, so it is run
 # from the workdir with an absolute script path.
 mkdir -p "$WORKDIR"
-( cd "$WORKDIR" && npx --no-install tsx "$BUILDER" ) || {
+( cd "$WORKDIR" && "$TSX_BIN" "$BUILDER" ) || {
   echo "Case generation failed; nothing was run." >&2
   exit 2
 }
@@ -173,5 +178,5 @@ fi
 
 hr
 echo "Parsing actual inlet output and verifying restart order/topology (no shock-angle verdict here)."
-npx --no-install tsx "$CHECKER" --workdir "$WORKDIR" --mesh inlet.su2 --topology-only
+"$TSX_BIN" "$CHECKER" --workdir "$WORKDIR" --mesh inlet.su2 --topology-only
 echo "Phase 2 first-order solver run and topology check passed; inlet shock accuracy remains ungraded."

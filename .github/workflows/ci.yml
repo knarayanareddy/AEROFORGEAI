@@ -358,7 +358,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install numpy
-        run: pip install numpy==2.5.5
+        run: pip install numpy==2.4.3
 
       - name: Run the reference solver
         # A second, independent implementation (different wave-speed estimate and
