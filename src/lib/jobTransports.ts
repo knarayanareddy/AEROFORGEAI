@@ -1,15 +1,20 @@
 // Two transports behind one typed job contract.
 //
 // WorkerTransport keeps the offline in-browser solve, including the inline
-// fallback when a Worker cannot start. SseTransport talks only to the local
-// loopback harness through relative same-origin paths. No hostname, command,
-// executable path, environment or bearer token is ever read from a request or
-// stored in browser code: the dev proxy injects the token server-side.
+// fallback when a Worker cannot start. SseTransport talks only through relative
+// same-origin paths. Without auth options it relies on the local dev proxy,
+// which injects the token server-side. With `token` and `projectId` it sends the
+// OIDC bearer token and explicit project scope headers the production API
+// requires. Its fetch stream reconnects after a drop and resumes from the last
+// delivered event id. No hostname, command, executable path, or token is read
+// from a request URL.
 //
 // Neither transport turns a job status into a physics verdict.
 
 import {
+  JOB_AUTH_HEADER,
   JOB_CONTRACT_VERSION,
+  PROJECT_SCOPE_HEADER,
   SERVER_JOB_EVENTS,
   isBrowserWedgeJobV1,
   isJobEventV1,
@@ -356,24 +361,86 @@ export class WorkerTransport implements JobTransport {
   }
 }
 
-// ── Local loopback SSE transport ──────────────────────────────────────────────
+// ── Server SSE transport ─────────────────────────────────────────────────────
 
 type EventSourceFactory = (url: string) => EventSource;
+export type SseToken = string | (() => string | Promise<string>);
+
+export interface SseTransportOptions {
+  fetchImpl?: typeof fetch;
+  eventSource?: EventSourceFactory;
+  timeoutMs?: number;
+  /** OIDC access token. Must be supplied together with `projectId`. */
+  token?: SseToken;
+  /** Explicit project scope header. Must be a UUID and supplied with `token`. */
+  projectId?: string;
+  /** First delay before the production fetch stream reconnects. */
+  reconnectDelayMs?: number;
+  /** Maximum delay between production fetch stream reconnect attempts. */
+  maxReconnectDelayMs?: number;
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function parseSseFrame(block: string): JobEventV1 | null {
+  const lines = block.split(/\r?\n/);
+  const eventLine = lines.find((line) => line.startsWith('event: '));
+  const idLine = lines.find((line) => line.startsWith('id: '));
+  const dataLines = lines.filter((line) => line.startsWith('data: '));
+  if (!eventLine || !idLine || dataLines.length === 0) return null;
+  try {
+    return parseServerEvent({
+      id: idLine.slice(4).trim(),
+      event: eventLine.slice(7).trim(),
+      data: JSON.parse(dataLines.map((line) => line.slice(6)).join('\n')),
+    });
+  } catch {
+    // Malformed frames are dropped, never guessed.
+    return null;
+  }
+}
 
 export class SseTransport implements JobTransport {
   readonly kind = 'su2-wedge' as const;
 
   constructor(
     private readonly base = '/v1',
-    private readonly options: {
-      fetchImpl?: typeof fetch;
-      eventSource?: EventSourceFactory;
-      timeoutMs?: number;
-    } = {},
-  ) {}
+    private readonly options: SseTransportOptions = {},
+  ) {
+    const hasToken = options.token !== undefined;
+    const hasProject = options.projectId !== undefined;
+    if (hasToken !== hasProject) {
+      throw new Error('SseTransport requires token and projectId together');
+    }
+    if (hasProject) {
+      if (typeof options.projectId !== 'string' || !UUID_PATTERN.test(options.projectId)) {
+        throw new Error('SseTransport projectId must be a UUID');
+      }
+      if (typeof options.token === 'string') this.validateToken(options.token);
+    }
+  }
 
   private get timeoutMs(): number {
     return this.options.timeoutMs ?? 30_000;
+  }
+
+  private validateToken(token: string): string {
+    if (typeof token !== 'string' || !/^\S+$/.test(token)) {
+      throw new Error('SseTransport bearer token is empty or malformed');
+    }
+    return token;
+  }
+
+  private async authHeaders(): Promise<Record<string, string>> {
+    if (this.options.token === undefined) return {};
+    const value = typeof this.options.token === 'function'
+      ? await this.options.token()
+      : this.options.token;
+    const token = this.validateToken(value);
+    return {
+      [JOB_AUTH_HEADER]: `Bearer ${token}`,
+      [PROJECT_SCOPE_HEADER]: this.options.projectId as string,
+    };
   }
 
   async submit(request: JobRequestV1, signal?: AbortSignal): Promise<SubmitReceiptV1> {
@@ -390,6 +457,7 @@ export class SseTransport implements JobTransport {
       {
         method: 'POST',
         headers: {
+          ...(await this.authHeaders()),
           'Content-Type': 'application/json',
           'Idempotency-Key': key,
         },
@@ -408,7 +476,7 @@ export class SseTransport implements JobTransport {
   async status(id: string, signal?: AbortSignal): Promise<JobStateV1> {
     const response = await fetchWithTimeout(
       `${this.base}/jobs/${encodeURIComponent(id)}`,
-      {}, this.timeoutMs, signal, this.options.fetchImpl ?? fetch,
+      { headers: await this.authHeaders() }, this.timeoutMs, signal, this.options.fetchImpl ?? fetch,
     );
     await assertOk(response);
     const state = parseJobState(await readJson(response));
@@ -419,12 +487,14 @@ export class SseTransport implements JobTransport {
   async cancel(id: string, signal?: AbortSignal): Promise<void> {
     const response = await fetchWithTimeout(
       `${this.base}/jobs/${encodeURIComponent(id)}/cancel`,
-      { method: 'POST' }, this.timeoutMs, signal, this.options.fetchImpl ?? fetch,
+      { method: 'POST', headers: await this.authHeaders() },
+      this.timeoutMs, signal, this.options.fetchImpl ?? fetch,
     );
     await assertOk(response);
   }
 
   subscribe(id: string, after: number, onEvent: (record: JobEventV1) => void): () => void {
+    if (this.options.token !== undefined) return this.subscribeWithFetch(id, after, onEvent);
     const factory = this.options.eventSource ?? ((url: string) => new EventSource(url));
     const source = factory(
       `${this.base}/jobs/${encodeURIComponent(id)}/events?last_event_id=${after}`,
@@ -442,6 +512,103 @@ export class SseTransport implements JobTransport {
     return () => {
       for (const name of SERVER_JOB_EVENTS) source.removeEventListener(name, handler as EventListener);
       source.close();
+    };
+  }
+
+  private subscribeWithFetch(
+    id: string,
+    after: number,
+    onEvent: (record: JobEventV1) => void,
+  ): () => void {
+    const controller = new AbortController();
+    const fetchImpl = this.options.fetchImpl ?? fetch;
+    const baseDelay = Math.max(0, this.options.reconnectDelayMs ?? 500);
+    const maxDelay = Math.max(baseDelay, this.options.maxReconnectDelayMs ?? 5_000);
+    let stopped = false;
+    let lastEventId = after;
+
+    const sleep = (ms: number) => new Promise<void>((resolve) => {
+      if (stopped || controller.signal.aborted) {
+        resolve();
+        return;
+      }
+      const finish = () => {
+        clearTimeout(timer);
+        controller.signal.removeEventListener('abort', finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, ms);
+      controller.signal.addEventListener('abort', finish, { once: true });
+    });
+
+    const connectOnce = async (): Promise<'retry' | 'done'> => {
+      const headers = await this.authHeaders();
+      if (stopped) return 'done';
+      const response = await fetchImpl(
+        `${this.base}/jobs/${encodeURIComponent(id)}/events?last_event_id=${lastEventId}`,
+        {
+          headers: { ...headers, Accept: 'text/event-stream' },
+          signal: controller.signal,
+        },
+      );
+      if (!response.ok) {
+        const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
+        return retryable ? 'retry' : 'done';
+      }
+      if (!response.body) return 'retry';
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let terminal = false;
+      try {
+        while (!stopped && !terminal) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let boundary = buffer.indexOf('\n\n');
+          while (boundary !== -1) {
+            const frame = buffer.slice(0, boundary);
+            buffer = buffer.slice(boundary + 2);
+            const record = parseSseFrame(frame);
+            if (record && record.id > lastEventId) {
+              lastEventId = record.id;
+              onEvent(record);
+              if (
+                record.event === 'succeeded' ||
+                record.event === 'failed' ||
+                record.event === 'cancelled'
+              ) {
+                terminal = true;
+                break;
+              }
+            }
+            boundary = buffer.indexOf('\n\n');
+          }
+        }
+      } finally {
+        await reader.cancel().catch(() => {});
+      }
+      return terminal ? 'done' : 'retry';
+    };
+
+    void (async () => {
+      let delay = baseDelay;
+      while (!stopped) {
+        let outcome: 'retry' | 'done' = 'retry';
+        try {
+          outcome = await connectOnce();
+        } catch {
+          outcome = stopped ? 'done' : 'retry';
+        }
+        if (stopped || outcome === 'done') break;
+        await sleep(delay);
+        delay = baseDelay === 0 ? 0 : Math.min(delay * 2, maxDelay);
+      }
+    })();
+
+    return () => {
+      stopped = true;
+      controller.abort();
     };
   }
 
@@ -470,24 +637,18 @@ export class SseTransport implements JobTransport {
     // A one-shot replay is read with fetch so the caller can parse every frame
     // even when the long-lived SSE stream has already ended.
     const response = await fetchWithTimeout(
-      url, {}, this.timeoutMs, undefined, this.options.fetchImpl ?? fetch,
+      url,
+      { headers: await this.authHeaders() },
+      this.timeoutMs,
+      undefined,
+      this.options.fetchImpl ?? fetch,
     );
     await assertOk(response);
     const text = await response.text();
     const out: JobEventV1[] = [];
     for (const block of text.split('\n\n')) {
-      const eventLine = block.split('\n').find((l) => l.startsWith('event: '));
-      const idLine = block.split('\n').find((l) => l.startsWith('id: '));
-      const dataLine = block.split('\n').find((l) => l.startsWith('data: '));
-      if (!eventLine || !idLine || !dataLine) continue;
-      try {
-        const record = parseServerEvent({
-          id: idLine.slice(4).trim(),
-          event: eventLine.slice(7).trim(),
-          data: JSON.parse(dataLine.slice(6)),
-        });
-        if (record) out.push(record);
-      } catch { /* malformed frames are dropped, never guessed */ }
+      const record = parseSseFrame(block);
+      if (record) out.push(record);
     }
     return out;
   }
@@ -503,7 +664,10 @@ export class SseTransport implements JobTransport {
     }
     const response = await fetchWithTimeout(
       `${this.base}/jobs/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(name)}`,
-      {}, this.timeoutMs, signal, this.options.fetchImpl ?? fetch,
+      { headers: await this.authHeaders() },
+      this.timeoutMs,
+      signal,
+      this.options.fetchImpl ?? fetch,
     );
     await assertOk(response);
     const blob = await response.blob();

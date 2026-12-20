@@ -52,6 +52,7 @@ from .postgres_store import (
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _ZIP_NAME = "aeroforge-run.zip"
 _ZIP_SIDECAR = "aeroforge-run.zip.sha256"
+PROJECT_HEADER = "X-Project-ID"
 
 
 class WedgeJobRequest(BaseModel):
@@ -95,6 +96,16 @@ def _parse_job_id(raw: str) -> UUID:
         raise HTTPException(status_code=404, detail="job not found") from exc
 
 
+def _parse_project_header(request: Request) -> UUID | None:
+    raw = request.headers.get(PROJECT_HEADER)
+    if raw is None:
+        return None
+    try:
+        return UUID(raw)
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
 def _resolve_identity(store: PostgresJobStore, principal: Principal) -> tuple[UUID, UUID]:
     resolved = store.resolve_principal(tenant_external_subject=principal.tenant_id, subject=principal.subject)
     if resolved is None:
@@ -109,11 +120,14 @@ def _authorized_job_project(
     tenant_id: UUID,
     user_id: UUID,
     job_id: UUID,
+    expected_project_id: UUID,
 ) -> UUID | None:
     project_id = store.job_project_id(tenant_id=tenant_id, job_id=job_id, user_id=user_id)
     if project_id is None:
         return None
     if project_id not in _project_ids(principal):
+        return None
+    if project_id != expected_project_id:
         return None
     return project_id
 
@@ -213,7 +227,7 @@ def create_production_api_app(
         allow_origins=[settings.public_origin] if settings.public_origin.startswith("https://") else [],
         allow_credentials=False,
         allow_methods=["GET", "POST"],
-        allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "Last-Event-ID"],
+        allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "Last-Event-ID", PROJECT_HEADER],
     )
 
     def authenticate(request: Request) -> Principal:
@@ -266,10 +280,26 @@ def create_production_api_app(
     @app.post("/v1/jobs", status_code=202, response_model=None)
     def submit_job(
         payload: WedgeJobRequest,
+        request: Request,
         principal: Principal = Depends(authenticate),
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> JSONResponse:
         tenant_id, user_id = _resolve_identity(store, principal)
+        project_header = _parse_project_header(request)
+        if project_header is None:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="job.submit",
+                outcome="deny",
+                subject=str(tenant_id),
+                detail={"reason": "project_header"},
+            )
+            raise HTTPException(
+                status_code=400,
+                detail=f"{PROJECT_HEADER} must be a project UUID",
+            )
         if not idempotency_key or not _SHA256_HEX.fullmatch(idempotency_key):
             _audit(
                 store,
@@ -300,6 +330,20 @@ def create_production_api_app(
                 detail="token must name exactly one project for job submission",
             )
         project_id = next(iter(projects))
+        if project_header != project_id:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="job.submit",
+                outcome="deny",
+                subject=str(project_id),
+                detail={"reason": "project_header_mismatch"},
+            )
+            raise HTTPException(
+                status_code=403,
+                detail=f"{PROJECT_HEADER} does not match the token project scope",
+            )
         try:
             _require_project_scope(principal, project_id, required_role="engineer")
         except PermissionError as exc:
@@ -392,11 +436,32 @@ def create_production_api_app(
         return JSONResponse(status_code=202, content=content)
 
     @app.get("/v1/jobs/{job_id}")
-    def get_job(job_id: str, principal: Principal = Depends(authenticate)) -> dict[str, Any]:
+    def get_job(
+        job_id: str,
+        request: Request,
+        principal: Principal = Depends(authenticate),
+    ) -> dict[str, Any]:
         tenant_id, user_id = _resolve_identity(store, principal)
         parsed_job_id = _parse_job_id(job_id)
+        expected_project = _parse_project_header(request)
+        if expected_project is None:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="job.read",
+                outcome="deny",
+                subject=str(parsed_job_id),
+                detail={"reason": "project_header"},
+            )
+            raise HTTPException(status_code=400, detail=f"{PROJECT_HEADER} must be a project UUID")
         project_id = _authorized_job_project(
-            store, principal, tenant_id=tenant_id, user_id=user_id, job_id=parsed_job_id
+            store,
+            principal,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            job_id=parsed_job_id,
+            expected_project_id=expected_project,
         )
         if project_id is None:
             _audit(
@@ -436,11 +501,32 @@ def create_production_api_app(
         return state
 
     @app.post("/v1/jobs/{job_id}/cancel")
-    def cancel_job(job_id: str, principal: Principal = Depends(authenticate)) -> dict[str, str]:
+    def cancel_job(
+        job_id: str,
+        request: Request,
+        principal: Principal = Depends(authenticate),
+    ) -> dict[str, str]:
         tenant_id, user_id = _resolve_identity(store, principal)
         parsed_job_id = _parse_job_id(job_id)
+        expected_project = _parse_project_header(request)
+        if expected_project is None:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="job.cancel",
+                outcome="deny",
+                subject=str(parsed_job_id),
+                detail={"reason": "project_header"},
+            )
+            raise HTTPException(status_code=400, detail=f"{PROJECT_HEADER} must be a project UUID")
         project_id = _authorized_job_project(
-            store, principal, tenant_id=tenant_id, user_id=user_id, job_id=parsed_job_id
+            store,
+            principal,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            job_id=parsed_job_id,
+            expected_project_id=expected_project,
         )
         if project_id is None:
             _audit(
@@ -503,8 +589,25 @@ def create_production_api_app(
     ) -> StreamingResponse:
         tenant_id, user_id = _resolve_identity(store, principal)
         parsed_job_id = _parse_job_id(job_id)
+        expected_project = _parse_project_header(request)
+        if expected_project is None:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="job.events",
+                outcome="deny",
+                subject=str(parsed_job_id),
+                detail={"reason": "project_header"},
+            )
+            raise HTTPException(status_code=400, detail=f"{PROJECT_HEADER} must be a project UUID")
         project_id = _authorized_job_project(
-            store, principal, tenant_id=tenant_id, user_id=user_id, job_id=parsed_job_id
+            store,
+            principal,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            job_id=parsed_job_id,
+            expected_project_id=expected_project,
         )
         if project_id is None:
             _audit(
@@ -590,14 +693,32 @@ def create_production_api_app(
     def download_artifact(
         job_id: str,
         name: str,
+        request: Request,
         principal: Principal = Depends(authenticate),
     ) -> Response:
         if name not in ARTIFACT_NAMES:
             raise HTTPException(status_code=404, detail="artifact not found")
         tenant_id, user_id = _resolve_identity(store, principal)
         parsed_job_id = _parse_job_id(job_id)
+        expected_project = _parse_project_header(request)
+        if expected_project is None:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="artifact.download",
+                outcome="deny",
+                subject=str(parsed_job_id),
+                detail={"name": name, "reason": "project_header"},
+            )
+            raise HTTPException(status_code=400, detail=f"{PROJECT_HEADER} must be a project UUID")
         project_id = _authorized_job_project(
-            store, principal, tenant_id=tenant_id, user_id=user_id, job_id=parsed_job_id
+            store,
+            principal,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            job_id=parsed_job_id,
+            expected_project_id=expected_project,
         )
         if project_id is None:
             _audit(

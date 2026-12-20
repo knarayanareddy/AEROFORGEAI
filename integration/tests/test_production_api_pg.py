@@ -16,7 +16,7 @@ from aeroforge_integration.config import Settings
 from aeroforge_integration.object_store import LocalContentAddressedStore
 from aeroforge_integration.oidc import OidcAuthenticator
 from aeroforge_integration.postgres_store import PostgresJobStore
-from aeroforge_integration.production_api import create_production_api_app
+from aeroforge_integration.production_api import PROJECT_HEADER, create_production_api_app
 
 DSN = os.getenv("AEROFORGE_TEST_POSTGRES_DSN", "")
 if os.getenv("CI") and not DSN:
@@ -123,6 +123,7 @@ class ProductionApiTests(unittest.TestCase):
             artifact_store=self.artifact_store,
         )
         self.client = TestClient(self.app)
+        self._token_projects: dict[str, UUID | None] = {}
         self.engineer_token = self.make_token()
         self.viewer_token = self.make_token(subject="view-sub", roles=("viewer",))
         self.outsider_token = self.make_token(
@@ -143,10 +144,17 @@ class ProductionApiTests(unittest.TestCase):
             "exp": issued + 600,
         }
         claims.update(overrides)
-        return jwt.encode(claims, self.private_key, algorithm="RS256", headers={"kid": "api-test-key"})
+        token = jwt.encode(claims, self.private_key, algorithm="RS256", headers={"kid": "api-test-key"})
+        self._token_projects[token] = project_list[0] if len(project_list) == 1 else None
+        return token
 
-    def headers(self, token=None, idempotency_key=None):
-        result = {"Authorization": f"Bearer {token or self.engineer_token}"}
+    def headers(self, token=None, idempotency_key=None, project_id=None):
+        selected = token or self.engineer_token
+        scope = project_id or self._token_projects.get(selected) or self.project_id
+        result = {
+            "Authorization": f"Bearer {selected}",
+            PROJECT_HEADER: str(scope),
+        }
         if idempotency_key is not None:
             result["Idempotency-Key"] = idempotency_key
         return result
@@ -155,12 +163,12 @@ class ProductionApiTests(unittest.TestCase):
     def new_key():
         return uuid4().hex * 2
 
-    def submit(self, *, token=None, payload=None, key=None, client=None):
+    def submit(self, *, token=None, payload=None, key=None, client=None, project_id=None):
         body = PAYLOAD if payload is None else payload
         return (client or self.client).post(
             "/v1/jobs",
             json=body,
-            headers=self.headers(token, self.new_key() if key is None else key),
+            headers=self.headers(token, self.new_key() if key is None else key, project_id),
         )
 
     def cancel(self, job_id, *, token=None, client=None):
@@ -224,16 +232,30 @@ class ProductionApiTests(unittest.TestCase):
         self.assertEqual(self.submit(token=self.viewer_token).status_code, 403)
         viewer_as_engineer = self.make_token(subject="view-sub", roles=("engineer",))
         self.assertEqual(self.submit(token=viewer_as_engineer).status_code, 403)
-        self.assertTrue(any(
-            row["action"] == "job.submit"
-            and row["outcome"] == "deny"
-            and row["detail"].get("reason") == "membership"
-            for row in self.audit_rows()
-        ))
+        missing_scope = self.client.post(
+            "/v1/jobs",
+            json=PAYLOAD,
+            headers={"Authorization": f"Bearer {self.engineer_token}", "Idempotency-Key": self.new_key()},
+        )
+        self.assertEqual(missing_scope.status_code, 400)
+        self.assertIn(PROJECT_HEADER, missing_scope.json()["detail"])
+        malformed_scope = self.submit(project_id="not-a-uuid")
+        self.assertEqual(malformed_scope.status_code, 400)
+        mismatched_scope = self.submit(project_id=self.other_project_id)
+        self.assertEqual(mismatched_scope.status_code, 403)
         no_project = self.make_token(projects=[])
         self.assertEqual(self.submit(token=no_project).status_code, 403)
         two_projects = self.make_token(projects=[self.project_id, uuid4()])
         self.assertEqual(self.submit(token=two_projects).status_code, 403)
+        submit_deny_reasons = [
+            row["detail"].get("reason")
+            for row in self.audit_rows()
+            if row["action"] == "job.submit" and row["outcome"] == "deny"
+        ]
+        self.assertIn("membership", submit_deny_reasons)
+        self.assertIn("project_header", submit_deny_reasons)
+        self.assertIn("project_header_mismatch", submit_deny_reasons)
+        self.assertIn("project_scope", submit_deny_reasons)
         self.assertEqual(
             self.client.get("/v1/jobs/not-a-uuid", headers=self.headers()).status_code,
             404,
@@ -349,11 +371,25 @@ class ProductionApiTests(unittest.TestCase):
         self.assertEqual(denied.status_code, 404)
         cross_tenant = self.client.get(f"/v1/jobs/{job_id}", headers=self.headers(self.outsider_token))
         self.assertEqual(cross_tenant.status_code, 404)
+        wrong_scope = self.client.get(
+            f"/v1/jobs/{job_id}",
+            headers=self.headers(project_id=self.other_project_id),
+        )
+        self.assertEqual(wrong_scope.status_code, 404)
+        missing_scope = self.client.get(
+            f"/v1/jobs/{job_id}",
+            headers={"Authorization": f"Bearer {self.engineer_token}"},
+        )
+        self.assertEqual(missing_scope.status_code, 400)
         rows = self.audit_rows()
         self.assertTrue(any(row["action"] == "job.read" and row["outcome"] == "allow" for row in rows))
         self.assertEqual(
             sum(1 for row in rows if row["action"] == "job.read" and row["outcome"] == "deny"),
-            2,
+            4,
+        )
+        self.assertIn(
+            "project_header",
+            [row["detail"].get("reason") for row in rows if row["action"] == "job.read" and row["outcome"] == "deny"],
         )
 
     def test_cancel_running_and_terminal_rules(self):

@@ -4,13 +4,14 @@ info:
   version: 1.0.0
   description: |
     Versioned job contract for the browser transport and durable production
-    service. The current FastAPI implementation is local-only; this document is
-    the compatibility target for the PostgreSQL/object-store service.
+    service. The production API uses OIDC bearer tokens and an explicit
+    `X-Project-ID` project scope header. `production_app.py` stays fail-closed
+    until the durable adapters and worker are wired after review.
 servers:
   - url: https://api.example.invalid
     description: Operator must replace with the reviewed staging/production origin.
 security:
-  - oidc: []
+  - oidcBearer: []
 tags:
   - name: jobs
   - name: artifacts
@@ -19,8 +20,14 @@ paths:
     post:
       operationId: submitJob
       tags: [jobs]
+      description: |
+        Submit one wedge job. The OIDC bearer token must name exactly one
+        project in its `project_ids` claim, and the required `X-Project-ID`
+        header must equal that project. Zero projects, several projects, or a
+        mismatched header are refused with 403.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/ProjectScope'
       requestBody:
         required: true
         content:
@@ -36,8 +43,18 @@ paths:
                 $ref: '#/components/schemas/JobReceipt'
         '200':
           description: Idempotent replay of the original receipt.
+          headers:
+            Idempotency-Replayed:
+              schema: { type: string, const: 'true' }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobReceipt'
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
         '429': { $ref: '#/components/responses/Capacity' }
   /v1/jobs/{jobId}:
     parameters:
@@ -45,6 +62,11 @@ paths:
     get:
       operationId: getJob
       tags: [jobs]
+      description: |
+        Read a job state scoped to the OIDC token's tenant, token project
+        scope, database membership, and the explicit `X-Project-ID` header.
+      parameters:
+        - $ref: '#/components/parameters/ProjectScope'
       responses:
         '200':
           description: Tenant/project-authorized job state.
@@ -52,6 +74,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Job'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
   /v1/jobs/{jobId}/cancel:
     post:
@@ -59,6 +83,7 @@ paths:
       tags: [jobs]
       parameters:
         - $ref: '#/components/parameters/JobId'
+        - $ref: '#/components/parameters/ProjectScope'
       responses:
         '200':
           description: Cancellation requested or terminal state returned.
@@ -66,14 +91,26 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CancelReceipt'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /v1/jobs/{jobId}/events:
     get:
       operationId: streamJobEvents
       tags: [jobs]
+      description: |
+        Resume server-sent events from the requested cursor. The production API
+        requires the OIDC bearer token and `X-Project-ID` headers.
       parameters:
         - $ref: '#/components/parameters/JobId'
+        - $ref: '#/components/parameters/ProjectScope'
         - name: Last-Event-ID
           in: header
+          required: false
+          schema: { type: integer, minimum: 0 }
+        - name: last_event_id
+          in: query
           required: false
           schema: { type: integer, minimum: 0 }
       responses:
@@ -82,12 +119,16 @@ paths:
           content:
             text/event-stream:
               schema: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /v1/jobs/{jobId}/artifacts/{name}:
     get:
       operationId: downloadArtifact
       tags: [artifacts]
       parameters:
         - $ref: '#/components/parameters/JobId'
+        - $ref: '#/components/parameters/ProjectScope'
         - name: name
           in: path
           required: true
@@ -102,12 +143,26 @@ paths:
               schema: { type: string }
             X-Artifact-SHA256:
               schema: { type: string, pattern: '^[0-9a-f]{64}$' }
+            Content-Disposition:
+              schema: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
 components:
   securitySchemes:
-    oidc:
-      type: openIdConnect
-      openIdConnectUrl: https://issuer.example.invalid/.well-known/openid-configuration
+    oidcBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        OIDC access token sent in the `Authorization: Bearer <token>` header.
+        The server verifies the token issuer, audience, expiry, and key id
+        against the deployment-supplied JWKS. Required claims are `sub`,
+        `tenant_id` or `tid`, `roles`, and `project_ids`. `project_ids` is the
+        explicit project scope and lists PostgreSQL project UUID strings. For
+        `POST /v1/jobs` the token must name exactly one project; zero or
+        several projects are refused with 403.
   parameters:
     JobId:
       name: jobId
@@ -118,16 +173,39 @@ components:
       name: Idempotency-Key
       in: header
       required: true
+      description: Lowercase SHA-256 hex digest (64 characters).
       schema: { type: string, pattern: '^[0-9a-f]{64}$' }
+    ProjectScope:
+      name: X-Project-ID
+      in: header
+      required: true
+      description: |
+        Explicit project scope as a PostgreSQL project UUID. It must match one
+        project in the OIDC token `project_ids` claim. For job submission the
+        token must name exactly this single project, and the header must match
+        it.
+      schema: { type: string, format: uuid }
   responses:
+    BadRequest:
+      description: Missing or invalid Idempotency-Key, X-Project-ID, or request value.
     Unauthorized:
-      description: Authentication failed.
+      description: Missing, expired, or invalid OIDC bearer token.
+      headers:
+        WWW-Authenticate:
+          description: Bearer authentication challenge.
+          schema: { type: string, const: Bearer }
+    Forbidden:
+      description: |
+        OIDC principal is not provisioned, lacks the required role, or the
+        submit token does not name exactly one project matching X-Project-ID.
     Conflict:
-      description: Idempotency or request conflict.
+      description: Idempotency key conflict, or artifact integrity/checksum conflict.
     Capacity:
       description: Tenant or platform concurrency quota exceeded.
     NotFound:
       description: Resource not found or not authorized for this principal.
+    ValidationError:
+      description: Request body failed schema validation.
   schemas:
     WedgeJob:
       type: object
