@@ -68,6 +68,10 @@ jobs:
         run: npm run build:production
       - name: Check static hosting headers and CSP hashes
         run: npm run check:static-headers
+      - name: Stage the static release and verify checksums
+        run: |
+          npm run release:stage
+          (cd release/validated-wedge-euler-v1 && sha256sum -c SHA256SUMS)
       - name: Check unresolved runner lock is visibly incomplete
         run: npm run check:container-lock
       - name: Check production Kubernetes foundation

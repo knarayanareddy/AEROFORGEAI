@@ -14,6 +14,7 @@
     "build:production": "node scripts/build-production.mjs",
     "check:production-bundle": "node scripts/check-production-bundle.mjs",
     "check:static-headers": "node scripts/generate-static-headers.mjs --check",
+    "release:stage": "npm run build:production && node scripts/package-release.mjs",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
