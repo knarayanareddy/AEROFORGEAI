@@ -4,10 +4,14 @@ The local FastAPI harness intentionally keeps its SQLite store. This adapter is
 the production-facing foundation and is only instantiated with an explicit
 PostgreSQL DSN. It scopes every read/write by tenant and project membership and
 uses the migration's SKIP LOCKED claim function for workers.
+
+`job_state` and `event_record` map PostgreSQL rows to the v1 job contract used
+by `openapi/aeroforge-v1.yaml` and `src/lib/jobContract.ts`.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
@@ -21,12 +25,87 @@ except ImportError:  # pragma: no cover - local installs may omit the durable ex
     psycopg = None
     dict_row = None
 
+CONTRACT_EVENTS = frozenset({"queued", "running", "succeeded", "failed", "cancelled", "artifacts"})
+JOB_STATUSES = frozenset({"queued", "running", "succeeded", "failed", "cancelled"})
+TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
+ARTIFACT_NAMES = frozenset({"manifest.json", "aeroforge-run.zip", "aeroforge-run.zip.sha256", "api-runner.log"})
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
 
 @dataclass(frozen=True)
 class DurableJobReceipt:
     id: UUID
     status: str
     events_url: str
+
+
+def _epoch(value: Any) -> float:
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.timestamp()
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("contract timestamp must be a datetime or a number")
+    return float(value)
+
+
+def job_state(row: dict[str, Any]) -> dict[str, Any]:
+    """Map a `jobs` row to the v1 Job schema."""
+    if not isinstance(row, dict):
+        raise ValueError("job row must be a mapping")
+    status = row.get("status")
+    if status not in JOB_STATUSES:
+        raise ValueError("job row has an unsupported status")
+    job_id = row.get("id")
+    if job_id is None or str(job_id) == "":
+        raise ValueError("job row has no id")
+    request = row.get("request_json", row.get("request"))
+    if isinstance(request, str):
+        request = json.loads(request)
+    if not isinstance(request, dict):
+        raise ValueError("job request must be a JSON object")
+    created_at = row.get("created_at") if row.get("created_at") is not None else row.get("created")
+    updated_at = row.get("updated_at")
+    if updated_at is None:
+        updated_at = next(
+            (row[key] for key in ("finished_at", "heartbeat_at", "started_at") if row.get(key) is not None),
+            created_at,
+        )
+    error = row.get("error_detail") or row.get("error_code") or row.get("error") or None
+    return {
+        "id": str(job_id),
+        "status": status,
+        "request": request,
+        "created": _epoch(created_at),
+        "updated": _epoch(updated_at),
+        "error": error,
+    }
+
+
+def event_record(row: dict[str, Any]) -> dict[str, Any]:
+    """Map a `job_events` row to the SSE event shape used by the browser client."""
+    if not isinstance(row, dict):
+        raise ValueError("event row must be a mapping")
+    event = row.get("event")
+    if event not in CONTRACT_EVENTS:
+        raise ValueError(f"event {event!r} is not part of the v1 job contract")
+    payload = row.get("payload", row.get("data", {}))
+    if isinstance(payload, str):
+        payload = json.loads(payload)
+    if not isinstance(payload, dict):
+        raise ValueError("event payload must be a JSON object")
+    sequence = row.get("sequence", row.get("id"))
+    if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
+        raise ValueError("event sequence must be a non-negative integer")
+    created_at = row.get("created_at") if row.get("created_at") is not None else row.get("created")
+    return {"id": sequence, "event": event, "data": payload, "created": _epoch(created_at)}
+
+
+def _next_sequence(cur: Any, job_id: UUID) -> int:
+    cur.execute("SELECT COALESCE(MAX(sequence),0)+1 AS next FROM job_events WHERE job_id=%s", (job_id,))
+    row = cur.fetchone()
+    value = row["next"] if isinstance(row, dict) else row[0]
+    return int(value)
 
 
 class PostgresJobStore:
@@ -59,10 +138,12 @@ class PostgresJobStore:
         idempotency_key: str,
         request_sha256: str,
     ) -> DurableJobReceipt:
-        if not re.fullmatch(r"[0-9a-f]{64}", idempotency_key) or not re.fullmatch(r"[0-9a-f]{64}", request_sha256):
+        if not _SHA256_HEX.fullmatch(idempotency_key) or not _SHA256_HEX.fullmatch(request_sha256):
             raise ValueError("idempotency and request hashes must be lowercase SHA-256 hex")
         if engine not in {"browser-euler", "su2-wedge"}:
             raise ValueError("unsupported durable engine")
+        if not isinstance(request, dict):
+            raise ValueError("job request must be a JSON object")
         encoded_request = json.dumps(request, allow_nan=False, separators=(",", ":"))
         if len(encoded_request.encode("utf-8")) > 1_048_576:
             raise ValueError("job request exceeds 1 MiB")
@@ -103,7 +184,7 @@ class PostgresJobStore:
                     if cur.fetchone() is None:
                         raise PermissionError("user is not an engineer/admin member of the project")
                     cur.execute(
-                        "INSERT INTO jobs(id, tenant_id, project_id, submitted_by, engine, request_json, status) VALUES (%s,%s,%s,%s,%s,%s,'queued')",
+                        "INSERT INTO jobs(id, tenant_id, project_id, submitted_by, engine, request_json, status) VALUES (%s,%s,%s,%s,%s,%s::jsonb,'queued')",
                         (job_id, tenant_id, project_id, user_id, engine, encoded_request),
                     )
                     cur.execute(
@@ -112,25 +193,59 @@ class PostgresJobStore:
                     )
                     receipt = {"id": str(job_id), "status": "queued", "events_url": f"/v1/jobs/{job_id}/events"}
                     cur.execute(
-                        "INSERT INTO idempotency_keys(tenant_id,key_sha256,request_sha256,job_id,response_json) VALUES (%s,%s,%s,%s,%s)",
+                        "INSERT INTO idempotency_keys(tenant_id,key_sha256,request_sha256,job_id,response_json) VALUES (%s,%s,%s,%s,%s::jsonb)",
                         (tenant_id, idempotency_key, request_sha256, job_id, json.dumps(receipt)),
                     )
         return DurableJobReceipt(job_id, "queued", receipt["events_url"])
 
-    def get_authorized(self, *, tenant_id: UUID, project_id: UUID, job_id: UUID, user_id: UUID) -> dict[str, Any] | None:
+    def _authorized_state(self, cur: Any, query: str, params: tuple[Any, ...]) -> dict[str, Any] | None:
+        cur.execute(query, params)
+        row = cur.fetchone()
+        if row is None:
+            return None
+        return job_state(dict(row))
+
+    def get_authorized(
+        self,
+        *,
+        tenant_id: UUID,
+        project_id: UUID,
+        job_id: UUID,
+        user_id: UUID,
+    ) -> dict[str, Any] | None:
         with self.connection() as conn, conn.cursor() as cur:
-            cur.execute(
+            return self._authorized_state(
+                cur,
                 """
-                SELECT j.id, j.status, j.cancel_requested, j.request_json, j.created_at, j.started_at,
-                       j.finished_at, j.error_code, j.error_detail
+                SELECT j.id, j.status, j.request_json, j.created_at, j.updated_at,
+                       j.error_code, j.error_detail
                 FROM jobs j
                 JOIN project_members pm ON pm.tenant_id=j.tenant_id AND pm.project_id=j.project_id AND pm.user_id=%s
                 WHERE j.id=%s AND j.tenant_id=%s AND j.project_id=%s
                 """,
                 (user_id, job_id, tenant_id, project_id),
             )
-            row = cur.fetchone()
-            return dict(row) if row is not None else None
+
+    def get_authorized_job(
+        self,
+        *,
+        tenant_id: UUID,
+        job_id: UUID,
+        user_id: UUID,
+    ) -> dict[str, Any] | None:
+        """Authorize a job by tenant membership on the job's own project."""
+        with self.connection() as conn, conn.cursor() as cur:
+            return self._authorized_state(
+                cur,
+                """
+                SELECT j.id, j.status, j.request_json, j.created_at, j.updated_at,
+                       j.error_code, j.error_detail
+                FROM jobs j
+                JOIN project_members pm ON pm.tenant_id=j.tenant_id AND pm.project_id=j.project_id AND pm.user_id=%s
+                WHERE j.id=%s AND j.tenant_id=%s
+                """,
+                (user_id, job_id, tenant_id),
+            )
 
     def events_since(
         self,
@@ -157,7 +272,7 @@ class PostgresJobStore:
                 """,
                 (tenant_id, project_id, user_id, job_id, after_sequence, limit),
             )
-            return [dict(row) for row in cur.fetchall()]
+            return [event_record(dict(row)) for row in cur.fetchall()]
 
     def request_cancel(
         self,
@@ -187,7 +302,7 @@ class PostgresJobStore:
                         return None
                     current = row["status"] if isinstance(row, dict) else row[0]
                     cancel_requested = row["cancel_requested"] if isinstance(row, dict) else row[1]
-                    if current in {"succeeded", "failed", "cancelled"}:
+                    if current in TERMINAL_STATUSES:
                         return {"id": str(job_id), "status": current}
                     if cancel_requested:
                         return {"id": str(job_id), "status": "cancelling"}
@@ -197,20 +312,21 @@ class PostgresJobStore:
                         UPDATE jobs
                         SET cancel_requested=true,
                             status=%s,
+                            updated_at=now(),
                             finished_at=CASE WHEN %s='cancelled' THEN now() ELSE finished_at END
                         WHERE id=%s AND tenant_id=%s AND project_id=%s
                         RETURNING status
                         """,
                         (next_status, next_status, job_id, tenant_id, project_id),
                     )
-                    cur.execute("SELECT COALESCE(MAX(sequence),0)+1 AS next FROM job_events WHERE job_id=%s", (job_id,))
-                    sequence_row = cur.fetchone()
-                    sequence = int(sequence_row["next"] if isinstance(sequence_row, dict) else sequence_row[0])
-                    cur.execute(
-                        "INSERT INTO job_events(job_id,sequence,event,payload) VALUES (%s,%s,'cancel_requested',%s)",
-                        (job_id, sequence, json.dumps({"status": next_status})),
-                    )
-                    return {"id": str(job_id), "status": "cancelled" if next_status == "cancelled" else "cancelling"}
+                    if next_status == "cancelled":
+                        sequence = _next_sequence(cur, job_id)
+                        cur.execute(
+                            "INSERT INTO job_events(job_id,sequence,event,payload) VALUES (%s,%s,'cancelled',%s::jsonb)",
+                            (job_id, sequence, json.dumps({"status": "cancelled"})),
+                        )
+                        return {"id": str(job_id), "status": "cancelled"}
+                    return {"id": str(job_id), "status": "cancelling"}
 
     def claim_next(self, worker_id: str) -> dict[str, Any] | None:
         with self.connection() as conn, conn.cursor() as cur:
@@ -221,14 +337,27 @@ class PostgresJobStore:
     def heartbeat(self, job_id: UUID, worker_id: str) -> bool:
         with self.connection() as conn, conn.cursor() as cur:
             cur.execute(
-                "UPDATE jobs SET heartbeat_at=now() WHERE id=%s AND worker_id=%s AND status='running' AND cancel_requested=false",
+                "UPDATE jobs SET heartbeat_at=now(), updated_at=now() WHERE id=%s AND worker_id=%s AND status='running' AND cancel_requested=false",
                 (job_id, worker_id),
             )
             return cur.rowcount == 1
 
+    def is_cancel_requested(self, job_id: UUID, worker_id: str) -> bool:
+        with self.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT cancel_requested FROM jobs WHERE id=%s AND worker_id=%s AND status='running'",
+                (job_id, worker_id),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return False
+            return bool(row["cancel_requested"] if isinstance(row, dict) else row[0])
+
     def append_event(self, job_id: UUID, event: str, payload: dict[str, Any]) -> int:
-        if not event or len(event) > 64:
-            raise ValueError("event name must be 1..64 characters")
+        if event not in CONTRACT_EVENTS:
+            raise ValueError(f"event {event!r} is not part of the v1 job contract")
+        if not isinstance(payload, dict):
+            raise ValueError("event payload must be a JSON object")
         encoded_payload = json.dumps(payload, separators=(",", ":"), allow_nan=False)
         if len(encoded_payload.encode("utf-8")) > 1_048_576:
             raise ValueError("event payload exceeds 1 MiB")
@@ -238,13 +367,12 @@ class PostgresJobStore:
                     cur.execute("SELECT id FROM jobs WHERE id=%s FOR UPDATE", (job_id,))
                     if cur.fetchone() is None:
                         raise KeyError(str(job_id))
-                    cur.execute("SELECT COALESCE(MAX(sequence),0)+1 AS next FROM job_events WHERE job_id=%s", (job_id,))
-                    sequence_row = cur.fetchone()
-                    sequence = int(sequence_row["next"] if isinstance(sequence_row, dict) else sequence_row[0])
+                    sequence = _next_sequence(cur, job_id)
                     cur.execute(
-                        "INSERT INTO job_events(job_id,sequence,event,payload) VALUES (%s,%s,%s,%s)",
+                        "INSERT INTO job_events(job_id,sequence,event,payload) VALUES (%s,%s,%s,%s::jsonb)",
                         (job_id, sequence, event, encoded_payload),
                     )
+                    cur.execute("UPDATE jobs SET updated_at=now() WHERE id=%s", (job_id,))
                     return sequence
 
     def transition(self, job_id: UUID, worker_id: str, status: str, *, error_code: str | None = None, error_detail: str | None = None) -> bool:
@@ -261,7 +389,7 @@ class PostgresJobStore:
                         """
                         UPDATE jobs SET status=%s, error_code=%s, error_detail=%s,
                           finished_at=CASE WHEN %s IN ('succeeded','failed','cancelled') THEN now() ELSE finished_at END,
-                          heartbeat_at=now()
+                          heartbeat_at=now(), updated_at=now()
                         WHERE id=%s AND worker_id=%s AND status IN ('queued','running')
                           AND (NOT cancel_requested OR %s <> 'succeeded')
                         RETURNING id
@@ -271,11 +399,131 @@ class PostgresJobStore:
                     updated = cur.fetchone()
                     if updated is None:
                         return False
-                    cur.execute("SELECT COALESCE(MAX(sequence),0)+1 AS next FROM job_events WHERE job_id=%s", (job_id,))
-                    sequence_row = cur.fetchone()
-                    sequence = int(sequence_row["next"] if isinstance(sequence_row, dict) else sequence_row[0])
+                    sequence = _next_sequence(cur, job_id)
                     cur.execute(
-                        "INSERT INTO job_events(job_id,sequence,event,payload) VALUES (%s,%s,%s,%s)",
-                        (job_id, sequence, f"status_{status}", json.dumps({"status": status, "error_code": error_code})),
+                        "INSERT INTO job_events(job_id,sequence,event,payload) VALUES (%s,%s,%s,%s::jsonb)",
+                        (job_id, sequence, status, json.dumps({"status": status, "error_code": error_code})),
                     )
                     return True
+
+    def count_active_jobs(self, tenant_id: UUID) -> int:
+        with self.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT count(*) AS active FROM jobs WHERE tenant_id=%s AND status IN ('queued','running')",
+                (tenant_id,),
+            )
+            row = cur.fetchone()
+            value = row["active"] if isinstance(row, dict) else row[0]
+            return int(value)
+
+    def recover_stale(self, heartbeat_before: datetime) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM fail_stale_running_jobs(%s)", (heartbeat_before,))
+                    return [job_state(dict(row)) for row in cur.fetchall()]
+
+    def register_artifact(
+        self,
+        *,
+        tenant_id: UUID,
+        project_id: UUID,
+        job_id: UUID,
+        name: str,
+        object_key: str,
+        sha256: str,
+        bytes: int,
+        media_type: str,
+        manifest_json: dict[str, Any] | None = None,
+        expires_at: datetime | None = None,
+    ) -> dict[str, Any]:
+        if name not in ARTIFACT_NAMES:
+            raise ValueError("artifact name is not allowlisted")
+        if not isinstance(sha256, str) or not _SHA256_HEX.fullmatch(sha256):
+            raise ValueError("artifact digest must be lowercase SHA-256 hex")
+        if isinstance(bytes, bool) or not isinstance(bytes, int) or bytes < 0:
+            raise ValueError("artifact size must be a non-negative integer")
+        if not isinstance(object_key, str) or not object_key:
+            raise ValueError("artifact object key is required")
+        if not isinstance(media_type, str) or not media_type:
+            raise ValueError("artifact media type is required")
+        manifest = {} if manifest_json is None else manifest_json
+        if not isinstance(manifest, dict):
+            raise ValueError("artifact manifest must be a JSON object")
+        encoded_manifest = json.dumps(manifest, separators=(",", ":"), allow_nan=False)
+        artifact_id = uuid4()
+        with self.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO artifacts(id, tenant_id, project_id, job_id, name, object_key, sha256, bytes, media_type, manifest_json, expires_at)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s)
+                        RETURNING id, name, object_key, sha256, bytes, media_type
+                        """,
+                        (artifact_id, tenant_id, project_id, job_id, name, object_key, sha256, bytes, media_type, encoded_manifest, expires_at),
+                    )
+                    row = cur.fetchone()
+                    result = dict(row)
+                    result["id"] = str(result["id"])
+                    return result
+
+    def get_artifact(
+        self,
+        *,
+        tenant_id: UUID,
+        project_id: UUID,
+        job_id: UUID,
+        name: str,
+    ) -> dict[str, Any] | None:
+        if name not in ARTIFACT_NAMES:
+            return None
+        with self.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT a.id, a.name, a.object_key, a.sha256, a.bytes, a.media_type,
+                       a.manifest_json, a.created_at, a.expires_at
+                FROM artifacts a
+                JOIN jobs j ON j.id=a.job_id AND j.tenant_id=a.tenant_id AND j.project_id=a.project_id
+                WHERE a.tenant_id=%s AND a.project_id=%s AND a.job_id=%s AND a.name=%s
+                """,
+                (tenant_id, project_id, job_id, name),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            result = dict(row)
+            result["id"] = str(result["id"])
+            return result
+
+    def write_audit_event(
+        self,
+        *,
+        tenant_id: UUID,
+        actor_subject: str,
+        action: str,
+        outcome: str,
+        subject: str,
+        detail: dict[str, Any] | None = None,
+    ) -> int:
+        if outcome not in {"allow", "deny"}:
+            raise ValueError("audit outcome must be allow or deny")
+        if not isinstance(actor_subject, str) or not actor_subject:
+            raise ValueError("audit actor is required")
+        if not isinstance(action, str) or not action:
+            raise ValueError("audit action is required")
+        if not isinstance(subject, str) or not subject:
+            raise ValueError("audit subject is required")
+        if detail is not None and not isinstance(detail, dict):
+            raise ValueError("audit detail must be a JSON object")
+        encoded_detail = json.dumps({} if detail is None else detail, separators=(",", ":"), allow_nan=False)
+        with self.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO audit_events(tenant_id, actor_subject, action, outcome, subject, detail) VALUES (%s,%s,%s,%s,%s,%s::jsonb) RETURNING sequence",
+                        (tenant_id, actor_subject, action, outcome, subject, encoded_detail),
+                    )
+                    row = cur.fetchone()
+                    value = row["sequence"] if isinstance(row, dict) else row[0]
+                    return int(value)
