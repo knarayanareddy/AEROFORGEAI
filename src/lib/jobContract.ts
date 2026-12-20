@@ -14,6 +14,8 @@ import type { PipelineEventType } from './phase1Pipeline';
 
 export const JOB_CONTRACT_VERSION = 1 as const;
 export const JOB_EVENT_SCHEMA_VERSION = 1 as const;
+export const JOB_AUTH_HEADER = 'Authorization';
+export const PROJECT_SCOPE_HEADER = 'X-Project-ID';
 
 export type JobEngine = 'browser-euler' | 'su2-wedge';
 
