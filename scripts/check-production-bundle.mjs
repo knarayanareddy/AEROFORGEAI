@@ -4,7 +4,8 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '..');
-const html = await readFile(resolve(root, 'dist/index.html'), 'utf8');
+const outDir = process.env.AEROFORGE_OUT_DIR || 'dist';
+const html = await readFile(resolve(root, outDir, 'index.html'), 'utf8');
 const failures = [];
 
 for (const [pattern, label] of [
