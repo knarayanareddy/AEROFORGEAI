@@ -43,6 +43,30 @@ built HTML contains demo/scaffold panels or unsupported capability labels. The
 browser worker remains inline and the demo-profile CI browser test exercises both
 normal execution and fallback when a worker fails.
 
+## Static release (`validated-wedge-euler-v1`)
+
+The first release is a static single-file browser app. Its scope is limited to
+Mission Control and Wedge Verification; it has no backend, accounts, data
+storage, or external engine. Read
+[`docs/adr-001-initial-production-scope.md`](docs/adr-001-initial-production-scope.md)
+for the full boundary.
+
+Stage the release artifact and checksums:
+
+```bash
+npm run release:stage
+(cd release/validated-wedge-euler-v1 && sha256sum -c SHA256SUMS)
+```
+
+`release/validated-wedge-euler-v1/` contains `index.html`, the generated
+`_headers` and `vercel.json` security headers (including the build-specific CSP
+hashes), and `SHA256SUMS`. Host the folder on a static host over HTTPS that
+applies `_headers` (Netlify, Cloudflare Pages) or `vercel.json` (Vercel). The
+CSP hashes belong to the exact `index.html`; rebuild and restage after a change.
+Follow [`docs/release-checklist.md`](docs/release-checklist.md) before tagging
+or publishing. A public release is blocked until the owner adds a `LICENSE`
+file.
+
 ## Quality checks
 
 ```bash
