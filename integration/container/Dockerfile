@@ -21,7 +21,7 @@ ARG SU2_URL=https://github.com/su2code/SU2/releases/download/v8.6.0/SU2_v8.6.0_l
 ARG SU2_SHA256=b306dcb7e76caec54e376542916aae14a32abd6c2f6fa8b871ec10ffe80b41ac
 
 LABEL org.opencontainers.image.title="aeroforge-cad-mesh-runner" \
-      org.opencontainers.image.source="https://github.com/knarayanareddy/AEROFORGEAI-" \
+      org.opencontainers.image.source="https://github.com/knarayanareddy/AEROFORGEAI" \
       org.opencontainers.image.description="Pinned CadQuery 2.5.2 + Gmsh 4.13.1 + SU2 v8.6.0 (OpenMP) runner for the AeroForge CAD/CFD gates. Base digest is supplied by the release image lock." \
       org.opencontainers.image.version="1"
 
