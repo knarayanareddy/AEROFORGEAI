@@ -3,8 +3,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 import unittest
 
+from aeroforge_integration.artifact_contract import is_valid_artifact_name
 from aeroforge_integration.postgres_store import (
-    ARTIFACT_NAMES,
     CONTRACT_EVENTS,
     event_record,
     job_state,
@@ -20,6 +20,7 @@ class DurableContractTests(unittest.TestCase):
         row = {
             "id": expected["id"],
             "status": expected["status"],
+            "engine": expected["engine"],
             "request_json": json.dumps(expected["request"]),
             "created_at": CREATED,
             "updated_at": CREATED,
@@ -40,9 +41,13 @@ class DurableContractTests(unittest.TestCase):
 
     def test_mappers_fail_closed(self):
         with self.assertRaises(ValueError):
-            job_state({"id": "x", "status": "exploded", "request_json": "{}", "created_at": CREATED})
+            job_state({"id": "x", "status": "exploded", "engine": "su2-wedge", "request_json": "{}", "created_at": CREATED})
         with self.assertRaises(ValueError):
-            job_state({"id": "x", "status": "queued", "request_json": "[]", "created_at": CREATED})
+            job_state({"id": "x", "status": "queued", "engine": "su2-wedge", "request_json": "[]", "created_at": CREATED})
+        with self.assertRaises(ValueError):
+            job_state({"id": "x", "status": "queued", "engine": "Bad Engine", "request_json": "{}", "created_at": CREATED})
+        with self.assertRaises(ValueError):
+            job_state({"id": "x", "status": "queued", "request_json": "{}", "created_at": CREATED})
         with self.assertRaises(ValueError):
             event_record({"sequence": 1, "event": "cancel_requested", "payload": "{}", "created_at": CREATED})
         with self.assertRaises(ValueError):
@@ -50,9 +55,18 @@ class DurableContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             event_record({"sequence": 1, "event": "queued", "payload": "[]", "created_at": CREATED})
 
-    def test_contract_vocabulary_is_exact(self):
+    def test_contract_vocabulary_is_exact_and_artifacts_are_not_allowlisted(self):
         self.assertEqual(CONTRACT_EVENTS, {"queued", "running", "succeeded", "failed", "cancelled", "artifacts"})
-        self.assertEqual(ARTIFACT_NAMES, {"manifest.json", "aeroforge-run.zip", "aeroforge-run.zip.sha256", "api-runner.log"})
+        for name in (
+            "manifest.json",
+            "aeroforge-run.zip",
+            "model.step",
+            "report.json",
+            "optional.log",
+        ):
+            self.assertTrue(is_valid_artifact_name(name))
+        for name in ("../escape", "dir/file", "", ".hidden", "name with space", "x" * 129):
+            self.assertFalse(is_valid_artifact_name(name))
 
 
 if __name__ == "__main__":

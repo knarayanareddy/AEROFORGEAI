@@ -26,6 +26,8 @@ export const EngineJobPanel: React.FC = () => {
     .reverse()
     .map((e) => (e.event === 'artifacts' ? parseArtifactDescriptor(e.data) : null))
     .find((d): d is NonNullable<typeof d> => d !== null);
+  const bundle = descriptor?.artifacts.find((item) => item.name === 'aeroforge-run.zip')
+    ?? descriptor?.artifacts.find((item) => item.media_type === 'application/zip');
 
   const submit = () => {
     setNote(null);
@@ -42,9 +44,9 @@ export const EngineJobPanel: React.FC = () => {
   };
 
   const download = async () => {
-    if (!descriptor) return;
+    if (!bundle) return;
     try {
-      const artifact = await job.downloadArtifact(descriptor.bundle, descriptor.bundle_sha256);
+      const artifact = await job.downloadArtifact(bundle.name, bundle.sha256);
       setNote(
         `${artifact.name} · sha256 ${artifact.sha256.slice(0, 12)}… · ` +
         (artifact.verified ? 'hash verified' : 'HASH MISMATCH — do not use this bundle'),
@@ -156,7 +158,7 @@ export const EngineJobPanel: React.FC = () => {
             </div>
           )}
 
-          {descriptor && TERMINAL.has(job.status) && (
+          {bundle && TERMINAL.has(job.status) && (
             <div className="flex flex-wrap items-center gap-2">
               <button
                 onClick={() => void download()}
@@ -166,7 +168,7 @@ export const EngineJobPanel: React.FC = () => {
                 <Download size={12} /> Download bundle + verify hash
               </button>
               <span className="text-xs font-mono" style={{ color: '#7688a6', fontSize: 10 }}>
-                {descriptor.bundle_sha256.slice(0, 16)}…
+                {bundle.sha256.slice(0, 16)}…
               </span>
             </div>
           )}

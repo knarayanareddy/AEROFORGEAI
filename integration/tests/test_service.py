@@ -73,6 +73,33 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(state["status"], "failed")
             self.assertIn("runner disabled", state["error"])
 
+    def test_registry_envelope_is_accepted_and_unknown_engine_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = create_app(data_dir=Path(tmp), token=TOKEN, runner_enabled=True)
+            client = TestClient(app)
+            envelope = {
+                "engine": "su2-wedge",
+                "request": {
+                    "kind": "wedge",
+                    "mach": 6.0,
+                    "theta_deg": 11.0,
+                    "target_mesh_size_m": 0.05,
+                },
+            }
+            response = submit(client, envelope)
+            self.assertEqual(response.status_code, 202)
+            state = wait_for_status(client, response.json()["id"], "failed")
+            self.assertEqual(state["engine"], "su2-wedge")
+            self.assertEqual(state["request"]["mach"], 6.0)
+            unknown = submit(client, {"engine": "unknown-engine", "request": {"kind": "wedge"}})
+            self.assertEqual(unknown.status_code, 422)
+            bad = submit(
+                client,
+                {"engine": "su2-wedge", "request": {"kind": "wedge", "command": "rm -rf /"}},
+            )
+            self.assertEqual(bad.status_code, 422)
+            self.assertEqual(state["status"], "failed")
+
     def test_database_marks_interrupted_jobs_failed_on_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
             app = create_app(data_dir=Path(tmp), token=TOKEN, runner_enabled=False)

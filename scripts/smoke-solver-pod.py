@@ -37,6 +37,7 @@ IMMUTABLE_IMAGE = re.compile(r"^\S+@sha256:[0-9a-f]{64}$")
 
 SETUP_SCRIPT = r'''
 from pathlib import Path
+import json
 import os
 
 workdir = Path(os.environ["AEROFORGE_SMOKE_WORKDIR"])
@@ -51,6 +52,10 @@ else:
 workdir.mkdir(parents=True, exist_ok=False)
 (workdir / "input.txt").write_text(
     os.environ["AEROFORGE_SMOKE_NONCE"] + "\n", encoding="utf-8"
+)
+request = {"kind": "wedge", "mach": 5.5, "theta_deg": 10.0, "target_mesh_size_m": 0.04}
+(workdir / "request.json").write_text(
+    json.dumps(request, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8"
 )
 print("SMOKE_SETUP_OK", flush=True)
 '''
@@ -81,6 +86,19 @@ with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
         if required not in names:
             raise SystemExit(f"bundle is missing {required}")
     manifest = json.loads(archive.read("manifest.json"))
+    if manifest.get("schema") != "aeroforge.run-bundle.v2":
+        raise SystemExit("manifest schema is not aeroforge.run-bundle.v2")
+    if manifest.get("engine") != "su2-wedge" or manifest.get("engine_version") != "1":
+        raise SystemExit("manifest engine metadata is wrong")
+    published = manifest.get("published_artifacts", [])
+    if len(published) != 1:
+        raise SystemExit("manifest must publish only the bundle and its checksum sidecar")
+    bundle_spec = published[0]
+    if (
+        bundle_spec.get("name") != "aeroforge-run.zip"
+        or bundle_spec.get("checksum_sidecar") != "aeroforge-run.zip.sha256"
+    ):
+        raise SystemExit("manifest does not declare the bundle publication sidecar")
     for record in manifest.get("artifacts", []):
         path = record["path"]
         data = archive.read(path)
@@ -553,16 +571,16 @@ class SmokeTest:
         env = {entry.get("name"): entry.get("value") for entry in container.get("env") or []}
         expected = {
             "AEROFORGE_SOLVER_WORKDIR": self.workdir,
-            "AEROFORGE_SOLVER_MACH": "5.5",
-            "AEROFORGE_SOLVER_THETA_DEG": "10.0",
-            "AEROFORGE_SOLVER_TARGET_SIZE_M": "0.04",
-            "AEROFORGE_SU2_TIMEOUT": "300",
+            "AEROFORGE_ENGINE_ID": "su2-wedge",
+            "AEROFORGE_ENGINE_VERSION": "1",
+            "AEROFORGE_ENGINE_REQUEST_PATH": f"{self.workdir}/request.json",
+            "AEROFORGE_ENGINE_TIMEOUT": "300",
             "SU2_BIN": self.su2_bin,
             "AEROFORGE_REPO_ROOT": self.repo_root,
         }
         self.check(
             all(env.get(key) == value for key, value in expected.items()),
-            "solver Job passes request, workdir, SU2_BIN, and repo root",
+            "solver Job passes engine request file, workdir, SU2_BIN, and repo root",
         )
         mounts = {
             mount.get("name"): mount.get("mountPath")
@@ -607,10 +625,10 @@ class SmokeTest:
                 ["python", "-m", "aeroforge_integration.solver_runner"],
                 {
                     "AEROFORGE_SOLVER_WORKDIR": self.workdir,
-                    "AEROFORGE_SOLVER_MACH": "5.5",
-                    "AEROFORGE_SOLVER_THETA_DEG": "10.0",
-                    "AEROFORGE_SOLVER_TARGET_SIZE_M": "0.04",
-                    "AEROFORGE_SU2_TIMEOUT": "300",
+                    "AEROFORGE_ENGINE_ID": "su2-wedge",
+                    "AEROFORGE_ENGINE_VERSION": "1",
+                    "AEROFORGE_ENGINE_REQUEST_PATH": f"{self.workdir}/request.json",
+                    "AEROFORGE_ENGINE_TIMEOUT": "300",
                     "SU2_BIN": self.su2_bin,
                     "AEROFORGE_REPO_ROOT": self.repo_root,
                 },

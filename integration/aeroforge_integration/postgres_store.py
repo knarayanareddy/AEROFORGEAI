@@ -18,6 +18,9 @@ import re
 from typing import Any, Callable
 from uuid import UUID, uuid4
 
+from .artifact_contract import is_valid_artifact_name, is_valid_media_type
+from .engines import is_valid_engine_id
+
 try:
     import psycopg
     from psycopg.rows import dict_row
@@ -28,7 +31,6 @@ except ImportError:  # pragma: no cover - local installs may omit the durable ex
 CONTRACT_EVENTS = frozenset({"queued", "running", "succeeded", "failed", "cancelled", "artifacts"})
 JOB_STATUSES = frozenset({"queued", "running", "succeeded", "failed", "cancelled"})
 TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
-ARTIFACT_NAMES = frozenset({"manifest.json", "aeroforge-run.zip", "aeroforge-run.zip.sha256", "api-runner.log"})
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
@@ -68,6 +70,9 @@ def job_state(row: dict[str, Any]) -> dict[str, Any]:
     job_id = row.get("id")
     if job_id is None or str(job_id) == "":
         raise ValueError("job row has no id")
+    engine = row.get("engine")
+    if not is_valid_engine_id(engine):
+        raise ValueError("job row has no valid engine id")
     request = row.get("request_json", row.get("request"))
     if isinstance(request, str):
         request = json.loads(request)
@@ -84,6 +89,7 @@ def job_state(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": str(job_id),
         "status": status,
+        "engine": engine,
         "request": request,
         "created": _epoch(created_at),
         "updated": _epoch(updated_at),
@@ -150,8 +156,8 @@ class PostgresJobStore:
     ) -> DurableJobReceipt:
         if not _SHA256_HEX.fullmatch(idempotency_key) or not _SHA256_HEX.fullmatch(request_sha256):
             raise ValueError("idempotency and request hashes must be lowercase SHA-256 hex")
-        if engine not in {"browser-euler", "su2-wedge"}:
-            raise ValueError("unsupported durable engine")
+        if not is_valid_engine_id(engine):
+            raise ValueError("durable engine id is invalid")
         if not isinstance(request, dict):
             raise ValueError("job request must be a JSON object")
         if max_active_jobs is not None and (
@@ -247,7 +253,7 @@ class PostgresJobStore:
             return self._authorized_state(
                 cur,
                 """
-                SELECT j.id, j.status, j.request_json, j.created_at, j.updated_at,
+                SELECT j.id, j.status, j.engine, j.request_json, j.created_at, j.updated_at,
                        j.error_code, j.error_detail
                 FROM jobs j
                 JOIN project_members pm ON pm.tenant_id=j.tenant_id AND pm.project_id=j.project_id AND pm.user_id=%s
@@ -268,7 +274,7 @@ class PostgresJobStore:
             return self._authorized_state(
                 cur,
                 """
-                SELECT j.id, j.status, j.request_json, j.created_at, j.updated_at,
+                SELECT j.id, j.status, j.engine, j.request_json, j.created_at, j.updated_at,
                        j.error_code, j.error_detail
                 FROM jobs j
                 JOIN project_members pm ON pm.tenant_id=j.tenant_id AND pm.project_id=j.project_id AND pm.user_id=%s
@@ -521,16 +527,16 @@ class PostgresJobStore:
         manifest_json: dict[str, Any] | None = None,
         expires_at: datetime | None = None,
     ) -> dict[str, Any]:
-        if name not in ARTIFACT_NAMES:
-            raise ValueError("artifact name is not allowlisted")
+        if not is_valid_artifact_name(name):
+            raise ValueError("artifact name is invalid")
         if not isinstance(sha256, str) or not _SHA256_HEX.fullmatch(sha256):
             raise ValueError("artifact digest must be lowercase SHA-256 hex")
         if isinstance(bytes, bool) or not isinstance(bytes, int) or bytes < 0:
             raise ValueError("artifact size must be a non-negative integer")
         if not isinstance(object_key, str) or not object_key:
             raise ValueError("artifact object key is required")
-        if not isinstance(media_type, str) or not media_type:
-            raise ValueError("artifact media type is required")
+        if not is_valid_media_type(media_type):
+            raise ValueError("artifact media type is invalid")
         manifest = {} if manifest_json is None else manifest_json
         if not isinstance(manifest, dict):
             raise ValueError("artifact manifest must be a JSON object")
@@ -560,7 +566,7 @@ class PostgresJobStore:
         job_id: UUID,
         name: str,
     ) -> dict[str, Any] | None:
-        if name not in ARTIFACT_NAMES:
+        if not is_valid_artifact_name(name):
             return None
         with self.connection() as conn, conn.cursor() as cur:
             cur.execute(

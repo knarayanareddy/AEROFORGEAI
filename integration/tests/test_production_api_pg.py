@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
 from aeroforge_integration.config import Settings
+from aeroforge_integration.engines import EngineRegistry, EngineSpec
 from aeroforge_integration.object_store import LocalContentAddressedStore
 from aeroforge_integration.oidc import OidcAuthenticator
 from aeroforge_integration.postgres_store import PostgresJobStore
@@ -24,7 +25,33 @@ if os.getenv("CI") and not DSN:
 MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
 ISSUER = "https://issuer.example.test"
 AUDIENCE = "aeroforge"
-PAYLOAD = {"kind": "wedge", "mach": 5.5, "theta_deg": 10.0, "target_mesh_size_m": 0.04}
+WEDGE_REQUEST = {"kind": "wedge", "mach": 5.5, "theta_deg": 10.0, "target_mesh_size_m": 0.04}
+PAYLOAD = {"engine": "su2-wedge", "request": WEDGE_REQUEST}
+
+
+def validate_cad_request(request):
+    if not isinstance(request, dict) or set(request) != {"part_id"}:
+        raise ValueError("cad request fields do not match")
+    part_id = request["part_id"]
+    if not isinstance(part_id, str) or not 1 <= len(part_id) <= 64:
+        raise ValueError("part_id must be a short string")
+    return {"part_id": part_id}
+
+
+CAD_SPEC = EngineSpec(
+    engine_id="cad-step-v1",
+    display_name="CAD STEP export",
+    version="2.1.0",
+    request_schema={
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["part_id"],
+        "properties": {"part_id": {"type": "string"}},
+    },
+    request_validator=validate_cad_request,
+    runner_entrypoint="example_cad.runner:run",
+    runner_command=("python", "-m", "example_cad.runner"),
+)
 
 
 @unittest.skipUnless(DSN, "set AEROFORGE_TEST_POSTGRES_DSN to run real PostgreSQL API tests")
@@ -37,7 +64,7 @@ class ProductionApiTests(unittest.TestCase):
                 with conn.cursor() as cur:
                     cur.execute("DROP SCHEMA public CASCADE")
                     cur.execute("CREATE SCHEMA public")
-        for name in ("001_initial.sql", "002_contract_alignment.sql"):
+        for name in ("001_initial.sql", "002_contract_alignment.sql", "003_generic_engines_and_artifacts.sql"):
             cls.store.migrate(MIGRATIONS / name)
         cls.private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         public_jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(cls.private_key.public_key()))
@@ -285,7 +312,7 @@ class ProductionApiTests(unittest.TestCase):
             row = dict(cur.fetchone())
         self.assertEqual(row["engine"], "su2-wedge")
         self.assertEqual(row["status"], "queued")
-        self.assertEqual(row["request_json"], PAYLOAD)
+        self.assertEqual(row["request_json"], WEDGE_REQUEST)
         self.assertEqual(row["submitted_by"], self.engineer_id)
         self.assertEqual(row["project_id"], self.project_id)
 
@@ -293,12 +320,30 @@ class ProductionApiTests(unittest.TestCase):
         self.assertEqual(replay.status_code, 200)
         self.assertEqual(replay.headers.get("idempotency-replayed"), "true")
         self.assertEqual(replay.json()["id"], receipt["id"])
-        self.assertEqual(self.submit(key=key, payload={**PAYLOAD, "mach": 6.0}).status_code, 409)
+        self.assertEqual(
+            self.submit(key=key, payload={**PAYLOAD, "request": {**WEDGE_REQUEST, "mach": 6.0}}).status_code,
+            409,
+        )
         self.assertEqual(self.submit(key="not-a-hash").status_code, 400)
         self.assertEqual(self.submit(payload={**PAYLOAD, "extra": 1}).status_code, 422)
-        self.assertEqual(self.submit(payload={**PAYLOAD, "theta_deg": 0}).status_code, 422)
+        self.assertEqual(
+            self.submit(payload={**PAYLOAD, "request": {**WEDGE_REQUEST, "theta_deg": 0}}).status_code,
+            422,
+        )
         self.assertEqual(
             self.submit(payload={"kind": "wedge", "mach": 5.5, "theta_deg": 10.0}).status_code,
+            422,
+        )
+        self.assertEqual(
+            self.submit(payload={"engine": "su2-wedge", "request": WEDGE_REQUEST, "command": "rm"}).status_code,
+            422,
+        )
+        self.assertEqual(
+            self.submit(payload={"engine": "unregistered-engine", "request": WEDGE_REQUEST}).status_code,
+            422,
+        )
+        self.assertEqual(
+            self.submit(payload={"engine": "Bad Engine", "request": WEDGE_REQUEST}).status_code,
             422,
         )
         with self.store.connection() as conn, conn.cursor() as cur:
@@ -312,7 +357,52 @@ class ProductionApiTests(unittest.TestCase):
         self.assertFalse(allows[0]["detail"]["replayed"])
         self.assertTrue(allows[1]["detail"]["replayed"])
         denies = [row for row in rows if row["outcome"] == "deny"]
-        self.assertIn("idempotency_conflict", [row["detail"].get("reason") for row in denies])
+        deny_reasons = [row["detail"].get("reason") for row in denies]
+        self.assertIn("idempotency_conflict", deny_reasons)
+        self.assertIn("invalid_request", deny_reasons)
+        self.assertIn("engine", deny_reasons)
+
+    def test_registered_custom_engine_uses_generic_schema_and_registry_validation(self):
+        custom_app = create_production_api_app(
+            settings=self.settings,
+            store=self.store,
+            authenticator=self.authenticator,
+            artifact_store=self.artifact_store,
+            registry=EngineRegistry((CAD_SPEC,)),
+        )
+        client = TestClient(custom_app)
+        payload = {"engine": "cad-step-v1", "request": {"part_id": "wing-01"}}
+        response = self.submit(payload=payload, client=client)
+        self.assertEqual(response.status_code, 202)
+        job_id = UUID(response.json()["id"])
+        with self.store.connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT engine, request_json FROM jobs WHERE id=%s", (job_id,))
+            row = dict(cur.fetchone())
+        self.assertEqual(row["engine"], "cad-step-v1")
+        self.assertEqual(row["request_json"], {"part_id": "wing-01"})
+        state = client.get(f"/v1/jobs/{job_id}", headers=self.headers())
+        self.assertEqual(state.status_code, 200)
+        self.assertEqual(state.json()["engine"], "cad-step-v1")
+        self.assertEqual(state.json()["request"], {"part_id": "wing-01"})
+        invalid = self.submit(
+            payload={"engine": "cad-step-v1", "request": {"part_id": "wing", "command": "rm"}},
+            client=client,
+        )
+        self.assertEqual(invalid.status_code, 422)
+        self.assertIn("invalid job request", invalid.json()["detail"])
+        unregistered = self.submit(payload=PAYLOAD, client=client)
+        self.assertEqual(unregistered.status_code, 422)
+        self.assertEqual(unregistered.json()["detail"], "engine is not registered")
+        with self.store.connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT count(*) AS count FROM jobs")
+            self.assertEqual(cur.fetchone()["count"], 1)
+        deny_reasons = [
+            row["detail"].get("reason")
+            for row in self.audit_rows()
+            if row["action"] == "job.submit" and row["outcome"] == "deny"
+        ]
+        self.assertIn("invalid_request", deny_reasons)
+        self.assertIn("engine", deny_reasons)
 
     def test_capacity_and_queued_cancel(self):
         capacity_app = create_production_api_app(
@@ -354,10 +444,11 @@ class ProductionApiTests(unittest.TestCase):
         state = self.client.get(f"/v1/jobs/{job_id}", headers=self.headers())
         self.assertEqual(state.status_code, 200)
         body = state.json()
-        self.assertEqual(set(body), {"id", "status", "request", "created", "updated", "error"})
+        self.assertEqual(set(body), {"id", "status", "engine", "request", "created", "updated", "error"})
         self.assertEqual(body["id"], job_id)
         self.assertEqual(body["status"], "queued")
-        self.assertEqual(body["request"], PAYLOAD)
+        self.assertEqual(body["engine"], "su2-wedge")
+        self.assertEqual(body["request"], WEDGE_REQUEST)
         self.assertIsInstance(body["created"], float)
         self.assertIsInstance(body["updated"], float)
         self.assertIsNone(body["error"])
@@ -470,14 +561,23 @@ class ProductionApiTests(unittest.TestCase):
         zip_sha = hashlib.sha256(zip_bytes).hexdigest()
         sidecar = f"{zip_sha}  aeroforge-run.zip\n".encode("ascii")
         log_bytes = b"log line\n"
+        model_bytes = b"ISO-10303-21;...\n"
         manifest_meta, _ = self.register_artifact(job_id, "manifest.json", manifest, "application/json")
         self.register_artifact(job_id, "aeroforge-run.zip", zip_bytes, "application/zip")
         self.register_artifact(job_id, "aeroforge-run.zip.sha256", sidecar, "text/plain")
         self.register_artifact(job_id, "api-runner.log", log_bytes, "text/plain")
+        self.register_artifact(job_id, "model.step", model_bytes, "model/step")
+        artifact_descriptors = [
+            {"name": "manifest.json", "media_type": "application/json", "bytes": len(manifest), "sha256": manifest_meta.sha256},
+            {"name": "aeroforge-run.zip", "media_type": "application/zip", "bytes": len(zip_bytes), "sha256": zip_sha},
+            {"name": "aeroforge-run.zip.sha256", "media_type": "text/plain", "bytes": len(sidecar), "sha256": hashlib.sha256(sidecar).hexdigest()},
+            {"name": "api-runner.log", "media_type": "text/plain", "bytes": len(log_bytes), "sha256": hashlib.sha256(log_bytes).hexdigest()},
+            {"name": "model.step", "media_type": "model/step", "bytes": len(model_bytes), "sha256": hashlib.sha256(model_bytes).hexdigest()},
+        ]
         self.store.append_event(
             job_id,
             "artifacts",
-            {"manifest": "manifest.json", "bundle": "aeroforge-run.zip", "bundle_sha256": zip_sha},
+            {"manifest": "manifest.json", "artifacts": artifact_descriptors},
         )
         self.assertTrue(self.store.transition(job_id, "worker-a", "succeeded"))
 
@@ -505,6 +605,17 @@ class ProductionApiTests(unittest.TestCase):
         )
         self.assertEqual(log_response.status_code, 200)
         self.assertEqual(log_response.content, log_bytes)
+        step_response = self.client.get(
+            f"/v1/jobs/{receipt['id']}/artifacts/model.step",
+            headers=self.headers(),
+        )
+        self.assertEqual(step_response.status_code, 200)
+        self.assertEqual(step_response.content, model_bytes)
+        self.assertTrue(step_response.headers["content-type"].startswith("model/step"))
+        self.assertEqual(
+            step_response.headers.get("x-artifact-sha256"),
+            hashlib.sha256(model_bytes).hexdigest(),
+        )
 
         self.assertEqual(
             self.client.get(
@@ -536,7 +647,8 @@ class ProductionApiTests(unittest.TestCase):
         events = self.events(receipt["id"])
         self.assertEqual(events.status_code, 200)
         self.assertIn("event: artifacts", events.text)
-        self.assertIn(f'"bundle_sha256":"{zip_sha}"', events.text)
+        self.assertIn(f'"sha256":"{zip_sha}"', events.text)
+        self.assertIn('"name":"model.step"', events.text)
         self.assertIn("event: succeeded", events.text)
 
         queued_receipt = self.submit().json()
@@ -552,21 +664,20 @@ class ProductionApiTests(unittest.TestCase):
         second_receipt = self.submit().json()
         second_id = UUID(second_receipt["id"])
         self.store.claim_next("worker-a")
-        second_zip = b"PK\x03\x04second"
-        self.register_artifact(second_id, "aeroforge-run.zip", second_zip, "application/zip")
+        second_report = b"second report\n"
+        self.register_artifact(second_id, "report.json", second_report, "application/json")
         self.assertTrue(self.store.transition(second_id, "worker-a", "succeeded"))
-        missing_sidecar = self.client.get(
-            f"/v1/jobs/{second_receipt['id']}/artifacts/aeroforge-run.zip",
+        second_response = self.client.get(
+            f"/v1/jobs/{second_receipt['id']}/artifacts/report.json",
             headers=self.headers(),
         )
-        self.assertEqual(missing_sidecar.status_code, 409)
-        wrong_sidecar = f"{hashlib.sha256(b'other').hexdigest()}  aeroforge-run.zip\n".encode("ascii")
-        self.register_artifact(second_id, "aeroforge-run.zip.sha256", wrong_sidecar, "text/plain")
-        mismatch = self.client.get(
-            f"/v1/jobs/{second_receipt['id']}/artifacts/aeroforge-run.zip",
+        self.assertEqual(second_response.status_code, 200)
+        self.assertEqual(second_response.content, second_report)
+        missing = self.client.get(
+            f"/v1/jobs/{second_receipt['id']}/artifacts/not-present.json",
             headers=self.headers(),
         )
-        self.assertEqual(mismatch.status_code, 409)
+        self.assertEqual(missing.status_code, 404)
 
         third_receipt = self.submit().json()
         third_id = UUID(third_receipt["id"])
@@ -589,9 +700,8 @@ class ProductionApiTests(unittest.TestCase):
         artifact_denies = [
             row for row in self.audit_rows() if row["action"] == "artifact.download" and row["outcome"] == "deny"
         ]
-        self.assertTrue(any(row["detail"].get("reason") == "checksum_sidecar_missing" for row in artifact_denies))
-        self.assertTrue(any(row["detail"].get("reason") == "checksum_mismatch" for row in artifact_denies))
         self.assertTrue(any(row["detail"].get("reason") == "not_found_or_expired" for row in artifact_denies))
+        self.assertTrue(any(row["detail"].get("reason") == "job_not_succeeded" for row in artifact_denies))
 
 
 if __name__ == "__main__":

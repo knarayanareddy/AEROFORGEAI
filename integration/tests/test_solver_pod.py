@@ -1,4 +1,5 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -10,6 +11,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from aeroforge_integration.config import Settings
+from aeroforge_integration.engines import EngineRegistry, EngineResources, EngineSpec
 from aeroforge_integration.solver_pod import KubernetesJobApi, KubernetesSolverExecutor
 from aeroforge_integration.worker import ExecutionOutcome, JobContext
 
@@ -110,7 +112,14 @@ class FakeKubernetesServer:
         self.thread.join(timeout=2)
 
 
-def make_context(tmp: str, *, deadline: float | None = None, cancel_event=None) -> tuple[JobContext, Path]:
+def make_context(
+    tmp: str,
+    *,
+    deadline: float | None = None,
+    cancel_event=None,
+    engine: str = "su2-wedge",
+    request: dict | None = None,
+) -> tuple[JobContext, Path]:
     mount = Path(tmp) / "work"
     work_root = mount / "jobs"
     workdir = work_root / str(uuid4()) / "attempt-1"
@@ -120,10 +129,11 @@ def make_context(tmp: str, *, deadline: float | None = None, cancel_event=None) 
         tenant_id=uuid4(),
         project_id=uuid4(),
         attempt=1,
-        request=dict(REQUEST),
+        request=dict(REQUEST) if request is None else request,
         workdir=workdir,
         cancel_event=cancel_event or threading.Event(),
         deadline=deadline if deadline is not None else time.monotonic() + 5,
+        engine=engine,
     )
     return context, mount
 
@@ -178,13 +188,24 @@ class KubernetesSolverExecutorTests(unittest.TestCase):
             self.assertIs(container["securityContext"]["readOnlyRootFilesystem"], True)
             self.assertEqual(container["securityContext"]["capabilities"]["drop"], ["ALL"])
             env = {entry["name"]: entry["value"] for entry in container["env"]}
-            self.assertEqual(env["AEROFORGE_SOLVER_WORKDIR"], str(context.workdir.resolve()))
-            self.assertEqual(env["AEROFORGE_SOLVER_MACH"], "5.5")
-            self.assertEqual(env["AEROFORGE_SOLVER_THETA_DEG"], "10.0")
-            self.assertEqual(env["AEROFORGE_SOLVER_TARGET_SIZE_M"], "0.04")
+            workdir = context.workdir.resolve()
+            self.assertEqual(env["AEROFORGE_SOLVER_WORKDIR"], str(workdir))
+            self.assertEqual(env["AEROFORGE_ENGINE_ID"], "su2-wedge")
+            self.assertEqual(env["AEROFORGE_ENGINE_VERSION"], "1")
+            self.assertEqual(env["AEROFORGE_ENGINE_REQUEST_PATH"], str(workdir / "request.json"))
+            self.assertEqual(env["AEROFORGE_ENGINE_TIMEOUT"], "1800")
+            self.assertEqual(json.loads((workdir / "request.json").read_text(encoding="utf-8")), REQUEST)
+            self.assertNotIn("AEROFORGE_SOLVER_MACH", env)
             self.assertEqual(env["SU2_BIN"], "/opt/su2/bin/SU2_CFD")
             self.assertEqual(env["AEROFORGE_REPO_ROOT"], "/opt/aeroforge")
             self.assertEqual(env["AEROFORGE_SU2_TIMEOUT"], "1800")
+            self.assertEqual(
+                container["resources"],
+                {
+                    "requests": {"cpu": "1", "memory": "1Gi"},
+                    "limits": {"cpu": "4", "memory": "8Gi"},
+                },
+            )
             mounts = {mount["name"]: mount["mountPath"] for mount in container["volumeMounts"]}
             self.assertEqual(mounts["work"], str(mount))
             self.assertEqual(mounts["tmp"], "/tmp")
@@ -197,6 +218,82 @@ class KubernetesSolverExecutorTests(unittest.TestCase):
             self.assertEqual(len(deletes), 1)
             self.assertEqual(deletes[0]["path"], f"/apis/batch/v1/namespaces/aeroforge/jobs/{name}")
             self.assertEqual(deletes[0]["query"], "propagationPolicy=Background")
+
+    def test_executor_dispatches_registered_engine_image_command_resources_and_env(self):
+        def validate_cad(request):
+            if not isinstance(request, dict) or set(request) != {"part_id"}:
+                raise ValueError("cad request fields do not match")
+            if not isinstance(request["part_id"], str) or not request["part_id"]:
+                raise ValueError("part_id is required")
+            return {"part_id": request["part_id"]}
+
+        cad_image = "registry.test/aeroforge/cad@sha256:" + "c" * 64
+        cad_spec = EngineSpec(
+            engine_id="cad-step-v1",
+            display_name="CAD STEP export",
+            version="2.1.0",
+            request_schema={"type": "object"},
+            request_validator=validate_cad,
+            runner_entrypoint="example_cad.runner:run",
+            runner_command=("python", "-m", "example_cad.runner"),
+            image_ref=cad_image,
+            resources=EngineResources(
+                cpu_request="250m",
+                memory_request="512Mi",
+                cpu_limit="1",
+                memory_limit="2Gi",
+            ),
+            environment=(("CAD_EXPORT_MODE", "batch"),),
+        )
+        registry = EngineRegistry((cad_spec,))
+        with FakeKubernetesServer() as server, tempfile.TemporaryDirectory() as tmp:
+            context, mount = make_context(
+                tmp,
+                engine="cad-step-v1",
+                request={"part_id": "wing-01"},
+            )
+            name = f"aeroforge-solver-{context.job_id.hex}-1"
+            server.httpd.statuses[name] = {"succeeded": 1}
+            api = KubernetesJobApi(api_url=server.url, namespace="aeroforge", token="token")
+            executor = KubernetesSolverExecutor(
+                api=api,
+                solver_image=IMAGE,
+                work_pvc="aeroforge-work",
+                work_root=mount / "jobs",
+                work_mount_path=mount,
+                poll_interval_seconds=0.01,
+                registry=registry,
+            )
+            outcome = executor(context)
+            self.assertEqual(outcome.status, "succeeded")
+            job = next(request for request in server.httpd.requests if request["method"] == "POST")["body"]
+            container = job["spec"]["template"]["spec"]["containers"][0]
+            self.assertEqual(container["image"], cad_image)
+            self.assertEqual(container["command"], ["python", "-m", "example_cad.runner"])
+            self.assertEqual(
+                container["resources"],
+                {
+                    "requests": {"cpu": "250m", "memory": "512Mi"},
+                    "limits": {"cpu": "1", "memory": "2Gi"},
+                },
+            )
+            env = {entry["name"]: entry["value"] for entry in container["env"]}
+            self.assertEqual(env["AEROFORGE_ENGINE_ID"], "cad-step-v1")
+            self.assertEqual(env["AEROFORGE_ENGINE_VERSION"], "2.1.0")
+            self.assertEqual(env["AEROFORGE_ENGINE_TIMEOUT"], "1800")
+            self.assertEqual(env["CAD_EXPORT_MODE"], "batch")
+            self.assertNotIn("SU2_BIN", env)
+            request_path = context.workdir.resolve() / "request.json"
+            self.assertEqual(env["AEROFORGE_ENGINE_REQUEST_PATH"], str(request_path))
+            self.assertEqual(
+                json.loads(request_path.read_text(encoding="utf-8")),
+                {"part_id": "wing-01"},
+            )
+
+            unknown_context, _ = make_context(tmp)
+            unknown = JobContext(**{**unknown_context.__dict__, "engine": "not-registered"})
+            with self.assertRaises(ValueError):
+                executor(unknown)
 
     def test_executor_maps_failure_timeout_and_cancel(self):
         with FakeKubernetesServer() as server, tempfile.TemporaryDirectory() as tmp:
@@ -349,6 +446,8 @@ class SolverRunnerEntrypointTests(unittest.TestCase):
             workdir.mkdir(parents=True)
             env = {
                 "AEROFORGE_SOLVER_WORKDIR": str(workdir),
+                "AEROFORGE_ENGINE_ID": "su2-wedge",
+                "AEROFORGE_ENGINE_VERSION": "1",
                 "AEROFORGE_SOLVER_MACH": "5.5",
                 "AEROFORGE_SOLVER_THETA_DEG": "10.0",
                 "AEROFORGE_SOLVER_TARGET_SIZE_M": "0.04",
@@ -373,6 +472,8 @@ class SolverRunnerEntrypointTests(unittest.TestCase):
             workdir.mkdir(parents=True)
             env = {
                 "AEROFORGE_SOLVER_WORKDIR": str(workdir),
+                "AEROFORGE_ENGINE_ID": "su2-wedge",
+                "AEROFORGE_ENGINE_VERSION": "1",
                 "AEROFORGE_SOLVER_MACH": "5.5",
                 "AEROFORGE_SOLVER_THETA_DEG": "10.0",
                 "AEROFORGE_SOLVER_TARGET_SIZE_M": "0.04",
@@ -389,6 +490,78 @@ class SolverRunnerEntrypointTests(unittest.TestCase):
             self.assertTrue(marker.is_file(), "solver pipeline did not run in the worker workdir")
             self.assertEqual(marker.read_text(encoding="utf-8").strip(), str(workdir.resolve()))
             self.assertTrue((workdir / "api-runner.log").is_file())
+
+    def test_solver_entrypoint_prefers_validated_request_file(self):
+        from aeroforge_integration import solver_runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, su2 = make_fake_runner_root(tmp)
+            workdir = Path(tmp) / "work" / "jobs" / "job-1" / "attempt-1"
+            workdir.mkdir(parents=True)
+            request = {"kind": "wedge", "mach": 6.0, "theta_deg": 12.0, "target_mesh_size_m": 0.05}
+            request_path = workdir / "request.json"
+            request_path.write_text(json.dumps(request), encoding="utf-8")
+            env = {
+                "AEROFORGE_SOLVER_WORKDIR": str(workdir),
+                "AEROFORGE_ENGINE_ID": "su2-wedge",
+                "AEROFORGE_ENGINE_VERSION": "1",
+                "AEROFORGE_ENGINE_REQUEST_PATH": str(request_path),
+                "AEROFORGE_ENGINE_TIMEOUT": "30",
+                "AEROFORGE_REPO_ROOT": str(root),
+                "SU2_BIN": str(su2),
+                # Invalid legacy values must not be read when request.json is present.
+                "AEROFORGE_SOLVER_MACH": "not-a-number",
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("AEROFORGE_PYTHON", None)
+                solver_runner.main()
+            marker = workdir / "pipeline-workdir.txt"
+            self.assertTrue(marker.is_file(), "solver pipeline did not run in the worker workdir")
+            self.assertEqual(marker.read_text(encoding="utf-8").strip(), str(workdir.resolve()))
+
+    def test_solver_entrypoint_rejects_request_file_outside_workdir(self):
+        from aeroforge_integration import solver_runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, su2 = make_fake_runner_root(tmp)
+            workdir = Path(tmp) / "work" / "jobs" / "job-1" / "attempt-1"
+            workdir.mkdir(parents=True)
+            outside = Path(tmp) / "request.json"
+            outside.write_text(json.dumps(REQUEST), encoding="utf-8")
+            env = {
+                "AEROFORGE_SOLVER_WORKDIR": str(workdir),
+                "AEROFORGE_ENGINE_ID": "su2-wedge",
+                "AEROFORGE_ENGINE_VERSION": "1",
+                "AEROFORGE_ENGINE_REQUEST_PATH": str(outside),
+                "AEROFORGE_ENGINE_TIMEOUT": "30",
+                "AEROFORGE_REPO_ROOT": str(root),
+                "SU2_BIN": str(su2),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("AEROFORGE_PYTHON", None)
+                with self.assertRaises(SystemExit) as context:
+                    solver_runner.main()
+            self.assertIn("must be a file in the work directory", str(context.exception))
+
+    def test_solver_entrypoint_rejects_engine_version_mismatch(self):
+        from aeroforge_integration import solver_runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, su2 = make_fake_runner_root(tmp)
+            workdir = Path(tmp) / "work" / "jobs" / "job-1" / "attempt-1"
+            workdir.mkdir(parents=True)
+            env = {
+                "AEROFORGE_SOLVER_WORKDIR": str(workdir),
+                "AEROFORGE_ENGINE_ID": "su2-wedge",
+                "AEROFORGE_ENGINE_VERSION": "2",
+                "AEROFORGE_REPO_ROOT": str(root),
+                "SU2_BIN": str(su2),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("AEROFORGE_PYTHON", None)
+                with self.assertRaises(SystemExit) as context:
+                    solver_runner.main()
+            self.assertIn("does not match the registered engine", str(context.exception))
 
     def test_subprocess_executor_reads_env_workdir_override(self):
         from aeroforge_integration.worker import SubprocessJobExecutor as Executor
@@ -408,6 +581,7 @@ class SolverRunnerEntrypointTests(unittest.TestCase):
                 workdir=context_workdir,
                 cancel_event=threading.Event(),
                 deadline=time.monotonic() + 30,
+                engine="su2-wedge",
             )
             executor = Executor(root=root, su2_bin=su2, su2_timeout_seconds=30)
             with mock.patch.dict(os.environ, {"AEROFORGE_SOLVER_WORKDIR": str(env_workdir)}):

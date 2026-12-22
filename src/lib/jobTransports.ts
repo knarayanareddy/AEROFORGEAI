@@ -18,7 +18,8 @@ import {
   SERVER_JOB_EVENTS,
   isBrowserWedgeJobV1,
   isJobEventV1,
-  isSu2WedgeJobV1,
+  isServerEngineJobV1,
+  isValidArtifactName,
   parseArtifactDescriptor,
   parseJobError,
   parseJobState,
@@ -30,7 +31,6 @@ import {
   type JobEventV1,
   type JobRequestV1,
   type JobStateV1,
-  type Su2WedgeJobV1,
   type SubmitReceiptV1,
 } from './jobContract';
 import type { WorkerRequest, WorkerResponse } from '../workers/solver.worker';
@@ -45,7 +45,7 @@ export interface ArtifactResult {
 }
 
 export interface JobTransport {
-  readonly kind: 'browser-euler' | 'su2-wedge';
+  readonly kind: 'browser-euler' | 'engine';
   submit(request: JobRequestV1, signal?: AbortSignal): Promise<SubmitReceiptV1>;
   status(id: string, signal?: AbortSignal): Promise<JobStateV1>;
   cancel(id: string, signal?: AbortSignal): Promise<void>;
@@ -316,7 +316,7 @@ export class WorkerTransport implements JobTransport {
         : last?.event === 'cancelled' ? 'cancelled'
           : last?.event === 'queued' ? 'queued' : 'running';
     return {
-      id, status, request: this.pendingRequests.get(id) ?? {},
+      id, status, engine: 'browser-euler', request: this.pendingRequests.get(id) ?? {},
       created: last?.created ?? Date.now(), updated: last?.created ?? Date.now(),
       error: last?.event === 'failed' ? String(last.data.error ?? 'worker failed') : null,
     };
@@ -401,7 +401,7 @@ function parseSseFrame(block: string): JobEventV1 | null {
 }
 
 export class SseTransport implements JobTransport {
-  readonly kind = 'su2-wedge' as const;
+  readonly kind = 'engine' as const;
 
   constructor(
     private readonly base = '/v1',
@@ -444,10 +444,10 @@ export class SseTransport implements JobTransport {
   }
 
   async submit(request: JobRequestV1, signal?: AbortSignal): Promise<SubmitReceiptV1> {
-    if (!isSu2WedgeJobV1(request)) {
-      return failure('SseTransport accepts only su2-wedge jobs');
+    if (!isServerEngineJobV1(request)) {
+      return failure('SseTransport accepts only registered engine jobs');
     }
-    const body = JSON.stringify(toServerBody(request as Su2WedgeJobV1));
+    const body = JSON.stringify(toServerBody(request));
     // The key is derived from the exact body bytes the server hashes. A retry
     // with a different body gets a different key, so it cannot replay a stale
     // response under the same key.
@@ -659,8 +659,8 @@ export class SseTransport implements JobTransport {
     expectedSha256?: string,
     signal?: AbortSignal,
   ): Promise<ArtifactResult> {
-    if (!['manifest.json', 'aeroforge-run.zip', 'aeroforge-run.zip.sha256', 'api-runner.log'].includes(name)) {
-      return failure('artifact name is not allowlisted');
+    if (!isValidArtifactName(name)) {
+      return failure('artifact name is invalid');
     }
     const response = await fetchWithTimeout(
       `${this.base}/jobs/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(name)}`,

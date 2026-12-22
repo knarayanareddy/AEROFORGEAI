@@ -21,13 +21,15 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from .artifact_contract import is_valid_artifact_name, load_publication_artifacts
+from .engines import DEFAULT_ENGINE_REGISTRY
 from .metrics import Metrics
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -39,6 +41,12 @@ class WedgeJob(BaseModel):
     mach: float = Field(default=5.5, gt=1.0, le=10.0, allow_inf_nan=False)
     theta_deg: float = Field(default=10.0, gt=0.0, le=20.0, allow_inf_nan=False)
     target_mesh_size_m: float = Field(default=0.04, ge=0.005, le=0.25, allow_inf_nan=False)
+
+
+class EngineJobSubmission(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    engine: str = Field(min_length=3, max_length=64)
+    request: dict[str, Any]
 
 
 class JobStore:
@@ -107,7 +115,7 @@ class JobStore:
             row = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             if row is None:
                 return None
-            return {"id": row["id"], "status": row["status"], "request": json.loads(row["request_json"]), "created": row["created"], "updated": row["updated"], "error": row["error"], "workdir": row["workdir"]}
+            return {"id": row["id"], "status": row["status"], "engine": "su2-wedge", "request": json.loads(row["request_json"]), "created": row["created"], "updated": row["updated"], "error": row["error"], "workdir": row["workdir"]}
 
     def transition(self, job_id: str, status: str, *, error: str | None = None) -> None:
         now = time.time()
@@ -247,12 +255,27 @@ def create_app(*, data_dir: Path | None = None, token: str | None = None, runner
             if job_id in cancelled:
                 store.transition(job_id, "cancelled")
             elif return_code == 0:
-                checksum_path = workdir / "aeroforge-run.zip.sha256"
-                if not checksum_path.is_file() or checksum_path.stat().st_size == 0:
-                    store.transition(job_id, "failed", error="runner exited 0 without the bundle checksum sidecar")
+                try:
+                    _, resolved = load_publication_artifacts(
+                        workdir,
+                        expect_engine="su2-wedge",
+                        expect_engine_version="1",
+                    )
+                except Exception as exc:
+                    store.transition(
+                        job_id,
+                        "failed",
+                        error=f"artifact publication contract failed: {type(exc).__name__}: {exc}",
+                    )
                     return
-                checksum = checksum_path.read_text(encoding="ascii").split()[0]
-                store.emit(job_id, "artifacts", {"manifest": "manifest.json", "bundle": "aeroforge-run.zip", "bundle_sha256": checksum})
+                store.emit(
+                    job_id,
+                    "artifacts",
+                    {
+                        "manifest": "manifest.json",
+                        "artifacts": [artifact.descriptor() for artifact in resolved],
+                    },
+                )
                 store.transition(job_id, "succeeded")
             else:
                 store.transition(job_id, "failed", error=f"fixed integration runner exited with status {return_code}; inspect api-runner.log")
@@ -276,7 +299,7 @@ def create_app(*, data_dir: Path | None = None, token: str | None = None, runner
     @app.post("/v1/jobs", status_code=202, dependencies=[Depends(authenticate)], response_model=None)
     async def submit_job(
         request: Request,
-        body: WedgeJob,
+        body: WedgeJob | EngineJobSubmission,
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> dict[str, object] | JSONResponse:
         if not enabled:
@@ -286,6 +309,18 @@ def create_app(*, data_dir: Path | None = None, token: str | None = None, runner
         raw = await request.body()
         if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), idempotency_key):
             raise HTTPException(status_code=409, detail="Idempotency-Key does not match this request body")
+        if isinstance(body, EngineJobSubmission):
+            try:
+                spec = DEFAULT_ENGINE_REGISTRY.require(body.engine)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail="engine is not registered") from exc
+            if spec.engine_id != "su2-wedge":
+                raise HTTPException(status_code=422, detail="local harness supports only su2-wedge")
+            try:
+                validated = spec.validate_request(body.request)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            body = WedgeJob.model_validate(validated)
         prior = store.idempotency_get(idempotency_key)
         if prior is not None:
             return JSONResponse(content=prior, status_code=200, headers={"Idempotency-Replayed": "true"})
@@ -356,28 +391,33 @@ def create_app(*, data_dir: Path | None = None, token: str | None = None, runner
         return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     @app.get("/v1/jobs/{job_id}/artifacts/{name}", dependencies=[Depends(authenticate)])
-    def download_artifact(job_id: str, name: str) -> FileResponse:
-        if name not in {"manifest.json", "aeroforge-run.zip", "aeroforge-run.zip.sha256", "api-runner.log"}:
+    def download_artifact(job_id: str, name: str) -> Response:
+        if not is_valid_artifact_name(name):
             raise HTTPException(status_code=404, detail="artifact not found")
         job = store.get(job_id)
         if job is None or job["status"] != "succeeded":
             raise HTTPException(status_code=404, detail="job artifact not available")
         root_dir = Path(str(job["workdir"])).resolve(strict=True)
-        candidate = (root_dir / name).resolve(strict=True)
-        if root_dir not in candidate.parents or not candidate.is_file():
+        try:
+            _, resolved = load_publication_artifacts(
+                root_dir,
+                expect_engine="su2-wedge",
+                expect_engine_version="1",
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=409, detail="artifact manifest is invalid") from exc
+        artifact = next((item for item in resolved if item.name == name), None)
+        if artifact is None:
             raise HTTPException(status_code=404, detail="artifact not found")
-        if name == "aeroforge-run.zip":
-            checksum_file = root_dir / "aeroforge-run.zip.sha256"
-            if not checksum_file.is_file():
-                raise HTTPException(status_code=409, detail="bundle checksum sidecar is missing")
-            expected = checksum_file.read_text(encoding="ascii").split()[0]
-            digest = hashlib.sha256()
-            with candidate.open("rb") as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(chunk)
-            if not hmac.compare_digest(digest.hexdigest(), expected):
-                raise HTTPException(status_code=409, detail="bundle hash does not match checksum sidecar")
-        return FileResponse(candidate, filename=name)
+        return Response(
+            content=artifact.data,
+            media_type=artifact.media_type,
+            headers={
+                "ETag": f'"{artifact.sha256}"',
+                "X-Artifact-SHA256": artifact.sha256,
+                "Content-Disposition": f'attachment; filename="{name}"',
+            },
+        )
 
     return app
 

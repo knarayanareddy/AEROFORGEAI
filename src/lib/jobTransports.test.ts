@@ -77,6 +77,10 @@ describe('SseTransport', () => {
       (b) => b.toString(16).padStart(2, '0'),
     ).join('');
     expect(headers['Idempotency-Key']).toBe(expected);
+    expect(JSON.parse(calls[0].init?.body as string)).toEqual({
+      engine: 'su2-wedge',
+      request: { kind: 'wedge', mach: 5.5, theta_deg: 10, target_mesh_size_m: 0.04 },
+    });
     expect(calls[0].init?.body).not.toContain('command');
     expect(calls[0].init?.body).not.toContain('localhost');
   });
@@ -90,7 +94,7 @@ describe('SseTransport', () => {
       if (url.endsWith('/cancel')) return jsonResponse({ id: 'job123456', status: 'cancelled' });
       if (url.endsWith('/jobs/job123456')) {
         return jsonResponse({
-          id: 'job123456', status: 'queued', request: {}, created: 1, updated: 2, error: null,
+          id: 'job123456', status: 'queued', engine: 'su2-wedge', request: {}, created: 1, updated: 2, error: null,
         });
       }
       return new Response('artifact bytes', { status: 200 });
@@ -276,7 +280,10 @@ describe('SseTransport', () => {
     const transport = new SseTransport('/v1', {
       fetchImpl: (async () => jsonResponse({ id: 'x', status: 'exploded' })) as unknown as typeof fetch,
     });
-    await expect(transport.submit(browserRequest)).rejects.toThrow('only su2-wedge');
+    await expect(transport.submit(browserRequest)).rejects.toThrow('only registered engine jobs');
+    await expect(transport.submit({
+      schema: JOB_CONTRACT_VERSION, engine: 'Bad Engine', parameters: {},
+    })).rejects.toThrow('only registered engine jobs');
     await expect(transport.status('job123456')).rejects.toThrow('malformed job state');
   });
 
@@ -312,9 +319,12 @@ describe('SseTransport', () => {
     const good = await transport.artifact('job123456', 'aeroforge-run.zip', expected);
     expect(good.verified).toBe(true);
     expect(good.sha256).toBe(expected);
+    const custom = await transport.artifact('job123456', 'model.step', expected);
+    expect(custom.verified).toBe(true);
     const bad = await transport.artifact('job123456', 'aeroforge-run.zip', sha);
     expect(bad.verified).toBe(false);
-    await expect(transport.artifact('job123456', 'rm -rf /')).rejects.toThrow('not allowlisted');
+    await expect(transport.artifact('job123456', 'rm -rf /')).rejects.toThrow('artifact name is invalid');
+    await expect(transport.artifact('job123456', '../escape')).rejects.toThrow('artifact name is invalid');
   });
 
   it('reads the artifact descriptor from the replayed event log', async () => {
@@ -322,12 +332,16 @@ describe('SseTransport', () => {
     const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
       calls.push({ url, init });
       if (url.endsWith('/jobs/job123456')) return jsonResponse({
-        id: 'job123456', status: 'succeeded', request: {}, created: 1, updated: 2, error: null,
+        id: 'job123456', status: 'succeeded', engine: 'su2-wedge', request: {}, created: 1, updated: 2, error: null,
       });
       if (url.includes('/events?')) {
         return new Response(
           `id: 1\nevent: queued\ndata: {}\n\nid: 2\nevent: artifacts\ndata: ${JSON.stringify({
-            manifest: 'manifest.json', bundle: 'aeroforge-run.zip', bundle_sha256: sha,
+            manifest: 'manifest.json',
+            artifacts: [
+              { name: 'manifest.json', media_type: 'application/json', bytes: 12, sha256: sha },
+              { name: 'aeroforge-run.zip', media_type: 'application/zip', bytes: 34, sha256: sha },
+            ],
           })}\n\nbad frame without data\n\n`,
           { status: 200 },
         );
@@ -340,9 +354,14 @@ describe('SseTransport', () => {
       token: 'header.payload.signature',
       projectId,
     });
-    await expect(transport.result('job123456')).resolves.toEqual({
-      manifest: 'manifest.json', bundle: 'aeroforge-run.zip', bundle_sha256: sha,
-    });
+    const expectedDescriptor = {
+      manifest: 'manifest.json',
+      artifacts: [
+        { name: 'manifest.json', media_type: 'application/json', bytes: 12, sha256: sha },
+        { name: 'aeroforge-run.zip', media_type: 'application/zip', bytes: 34, sha256: sha },
+      ],
+    };
+    await expect(transport.result('job123456')).resolves.toEqual(expectedDescriptor);
     expect(calls).toHaveLength(2);
     for (const call of calls) {
       const headers = call.init?.headers as Record<string, string>;

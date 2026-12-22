@@ -193,15 +193,18 @@ jobs:
           trap 'sudo rm -rf "$workdir"' EXIT
           sudo chown 10001:10001 "$workdir"
           sudo chmod 0755 "$workdir"
+          printf '%s\n' '{"kind":"wedge","mach":5.5,"theta_deg":10.0,"target_mesh_size_m":0.04}' > "$workdir/request.json"
+          sudo chown 10001:10001 "$workdir/request.json"
+          sudo chmod 0644 "$workdir/request.json"
           docker run --rm --network none --read-only --cap-drop ALL \
             --security-opt no-new-privileges \
             --tmpfs /tmp:rw,nosuid,nodev,size=512m,mode=1777 \
             --mount "type=bind,src=$workdir,dst=/work" \
             -e AEROFORGE_SOLVER_WORKDIR=/work \
-            -e AEROFORGE_SOLVER_MACH=5.5 \
-            -e AEROFORGE_SOLVER_THETA_DEG=10.0 \
-            -e AEROFORGE_SOLVER_TARGET_SIZE_M=0.04 \
-            -e AEROFORGE_SU2_TIMEOUT=900 \
+            -e AEROFORGE_ENGINE_ID=su2-wedge \
+            -e AEROFORGE_ENGINE_VERSION=1 \
+            -e AEROFORGE_ENGINE_REQUEST_PATH=/work/request.json \
+            -e AEROFORGE_ENGINE_TIMEOUT=900 \
             -e SU2_BIN=/opt/su2/bin/SU2_CFD \
             "$RUNNER_IMAGE" -m aeroforge_integration.solver_runner
           test -s "$workdir/aeroforge-run.zip"
@@ -221,12 +224,25 @@ jobs:
           verification = json.loads((workdir / "verification.json").read_text(encoding="utf-8"))
           if verification.get("status") != "NOT_RUN":
               raise SystemExit(f"physics verification must stay NOT_RUN: {verification!r}")
+          manifest = json.loads((workdir / "manifest.json").read_text(encoding="utf-8"))
+          if manifest.get("schema") != "aeroforge.run-bundle.v2":
+              raise SystemExit(f"unexpected manifest schema: {manifest.get('schema')!r}")
+          if manifest.get("engine") != "su2-wedge" or manifest.get("engine_version") != "1":
+              raise SystemExit(f"unexpected manifest engine metadata: {manifest!r}")
+          published = manifest.get("published_artifacts", [])
+          if published != [{
+              "name": "aeroforge-run.zip",
+              "media_type": "application/zip",
+              "required": True,
+              "checksum_sidecar": "aeroforge-run.zip.sha256",
+          }]:
+              raise SystemExit(f"manifest publication contract is invalid: {published!r}")
           with zipfile.ZipFile(workdir / "aeroforge-run.zip") as bundle:
               names = set(bundle.namelist())
           missing = sorted({"manifest.json", "solver.json", "verification.json"} - names)
           if missing:
               raise SystemExit(f"artifact bundle is missing files: {missing}")
-          print(f"solver smoke test PASSED: SU2 exit 0, verification NOT_RUN, bundle has {len(names)} files")
+          print(f"solver smoke test PASSED: SU2 exit 0, verification NOT_RUN, manifest v2, bundle has {len(names)} files")
           PY
 
   golden:

@@ -40,6 +40,18 @@ class ProductionFoundationTests(unittest.TestCase):
                 "provenance_status": "RECORDED",
             })
             self.assertEqual(blocked["execution"]["production_gate"], "BLOCKED")
+            self.assertEqual(blocked["schema"], "aeroforge.run-bundle.v2")
+            self.assertEqual(blocked["engine"], "su2-wedge")
+            self.assertEqual(blocked["engine_version"], "1")
+            self.assertEqual(
+                blocked["published_artifacts"],
+                [{
+                    "name": "aeroforge-run.zip",
+                    "media_type": "application/zip",
+                    "required": True,
+                    "checksum_sidecar": "aeroforge-run.zip.sha256",
+                }],
+            )
             passed = build_manifest(root, **common, runtime={
                 "image_digest": "sha256:" + "a" * 64,
                 "runner_identity": {"runner_id": "runner-1"},
@@ -100,11 +112,15 @@ class ProductionFoundationTests(unittest.TestCase):
         self.assertEqual(client.get("/health/ready").status_code, 503)
         response = client.post(
             "/v1/jobs",
-            json={"kind": "wedge", "mach": 5.5, "theta_deg": 10.0, "target_mesh_size_m": 0.04},
+            json={
+                "engine": "su2-wedge",
+                "request": {"kind": "wedge", "mach": 5.5, "theta_deg": 10.0, "target_mesh_size_m": 0.04},
+            },
             headers={"Authorization": "Bearer placeholder", "Idempotency-Key": "a" * 64},
         )
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.json()["detail"]["code"], "production_adapter_not_enabled")
+        self.assertEqual(client.get("/v1/jobs/00000000-0000-0000-0000-000000000000").status_code, 503)
 
     def test_postgres_store_rejects_local_backend_and_malformed_submission_inputs(self):
         with self.assertRaises(ValueError):
@@ -115,11 +131,17 @@ class ProductionFoundationTests(unittest.TestCase):
                 tenant_id=uuid4(),
                 project_id=uuid4(),
                 user_id=uuid4(),
-                engine="unknown",
+                engine="Bad Engine",
                 request={},
                 idempotency_key="a" * 64,
                 request_sha256="b" * 64,
             )
+        self.assertIsNone(store.get_artifact(
+            tenant_id=uuid4(),
+            project_id=uuid4(),
+            job_id=uuid4(),
+            name="../escape",
+        ))
         with self.assertRaises(ValueError):
             store.submit(
                 tenant_id=uuid4(),

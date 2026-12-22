@@ -42,9 +42,16 @@ capture script fail closed without the missing identity inputs.
 ## Solver pod architecture
 
 Production worker `main` selects `KubernetesSolverExecutor` through
-`_solver_executor_from_env`. For each claimed attempt, the worker creates one
-namespaced Kubernetes Job, polls it, and deletes it after completion. The Job
-uses the same immutable `AEROFORGE_WORKER_IMAGE` digest as the worker.
+`_solver_executor_from_env`. For each claimed attempt, the worker validates the
+job engine ID and request against the server-side registry in
+`integration/aeroforge_integration/engines.py`, then creates one namespaced
+Kubernetes Job, polls it, and deletes it after completion. Only registered
+engines are accepted; the built-in registry currently contains only
+`su2-wedge`. The Job uses the engine's pinned immutable `image_ref` when its
+`EngineSpec` declares one; otherwise it uses the immutable
+`AEROFORGE_WORKER_IMAGE` digest shared with the worker. `EngineSpec` also
+controls the runner command, static environment, and CPU/memory requests and
+limits. Image, command, environment, and resource values are server-side only.
 
 The solver Job pod:
 
@@ -54,7 +61,9 @@ The solver Job pod:
   `RuntimeDefault`, no privilege escalation, and all capabilities dropped;
 - mounts only the shared `aeroforge-work` PersistentVolumeClaim at `/work` and
   an `emptyDir` at `/tmp`;
-- receives request parameters as environment variables and writes under
+- receives the validated engine request as `request.json` in the shared work
+  directory (`AEROFORGE_ENGINE_ID`, `AEROFORGE_ENGINE_VERSION`, and
+  `AEROFORGE_ENGINE_REQUEST_PATH`) and writes under
   `/work/jobs/<job-id>/attempt-<attempt>`.
 
 The worker uses the namespaced Role `aeroforge-worker-solver-jobs` for only
@@ -68,14 +77,24 @@ a token.
 solver isolation. It is not a worker-pod network setting: the worker still needs
 DNS, Kubernetes API, PostgreSQL, and object-store access.
 
-The solver Job runs `python -m aeroforge_integration.solver_runner` from the
-runner image. The image contains `/opt/aeroforge/integration/run_wedge_pipeline.sh`
-and `/opt/aeroforge/scripts/build-su2-wedge.py`. The worker passes
-`AEROFORGE_REPO_ROOT=/opt/aeroforge` to the solver Job.
+The default solver Job runs `python -m aeroforge_integration.solver_runner`
+from the runner image. The image contains
+`/opt/aeroforge/integration/run_wedge_pipeline.sh` and
+`/opt/aeroforge/scripts/build-su2-wedge.py`. The worker passes
+`AEROFORGE_REPO_ROOT=/opt/aeroforge` to the `su2-wedge` solver Job. Engine specs
+name their runner entrypoint (`module:function`); adding an engine requires a
+reviewed registry entry, request validator/schema, pinned image, and artifact
+manifest implementation in the runner image.
 
-The worker reads solver outputs from the shared claim, uploads the artifact
-bundle to the S3-compatible object store, and then registers metadata in
-PostgreSQL.
+The solver must write `manifest.json` with schema `aeroforge.run-bundle.v2`,
+matching `engine` and `engine_version`, and a non-empty `published_artifacts`
+list. Each descriptor declares a top-level artifact name, media type, and
+either `bytes` and `sha256` or a `checksum_sidecar`. The worker reads that
+contract from the shared claim, validates paths, symlinks, declared hashes and
+sizes, and sidecar digests, then uploads only `manifest.json`, the declared
+artifacts, and any named checksum sidecar companion to the S3-compatible object
+store and registers metadata in PostgreSQL. Unlisted files are never published;
+`api-runner.log` remains a local operator log.
 
 ## Real-cluster smoke test
 
@@ -101,7 +120,8 @@ The smoke test checks:
   egress, and the default-deny policy exists;
 - a real solver Job has the expected pod spec and completes with SU2 exit 0,
   while setup and verifier Jobs read and write the same shared PVC and verify
-  the bundle digest, manifest entries, and `NOT_RUN` physics status;
+  the bundle digest, v2 manifest publication descriptors, manifest entries, and
+  `NOT_RUN` physics status;
 - a listener Job and client Job with the `solver-sandbox` label cannot connect
   to each other or to the Kubernetes API Service;
 - the worker ServiceAccount can manage Jobs but cannot manage pods, secrets,
@@ -167,16 +187,24 @@ reviewed. Do not change that status only to make the matrix green.
 
 The repository provides:
 
-- `integration/migrations/001_initial.sql` for tenants, users, projects,
+- `integration/migrations/001_initial.sql`, `002_contract_alignment.sql`, and
+  `003_generic_engines_and_artifacts.sql` for tenants, users, projects,
   memberships, jobs, events, idempotency, artifacts, audit records, queue claim,
-  and stale-worker recovery;
+  stale-worker recovery, registry-backed engine IDs, and safe artifact names;
 - `integration/aeroforge_integration/postgres_store.py` for tenant/project-scoped
   PostgreSQL operations;
+- `integration/aeroforge_integration/engines.py` for the server-side engine
+  registry, request validation/schemas, and optional pinned images/resources;
+- `integration/aeroforge_integration/artifact_contract.py` for the manifest v2
+  publication contract used by the worker and local harness;
 - `integration/aeroforge_integration/object_store.py` for the content-addressed
   artifact contract, local test implementation, and S3-compatible store;
+- `integration/aeroforge_integration/production_api.py`, the durable OIDC route
+  layer, and `worker.py`, the PostgreSQL worker loop and isolated solver-pod
+  executor. Only `su2-wedge` is registered today;
 - `openapi/aeroforge-v1.yaml` for the versioned API contract;
 - `integration/aeroforge_integration/production_app.py`, which is deliberately
-  unavailable until the durable adapter is enabled.
+  unavailable and fail-closed until the durable adapter is wired after review.
 
 Before enabling it:
 

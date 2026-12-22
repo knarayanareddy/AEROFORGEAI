@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import zipfile
 
+from .artifact_contract import MANIFEST_SCHEMA, parse_published_artifacts, publication_descriptors
 from .provenance import runtime_is_complete
 
 EXCLUDED_PARTS = {".git", "__pycache__", ".cache"}
@@ -21,7 +22,8 @@ EXCLUDED_ROOT_PARTS = {"Library"}
 # the raw log is still being appended by the server while the pipeline builds
 # the bundle (hashing it would record a hash of a moving target), and the
 # trimmed log is derived from it only after the pipeline process exits.
-# Both stay downloadable via the API allowlist, outside this manifest.
+# They stay outside the sealed bundle and outside the publication manifest.
+# They remain local operator logs and are not published artifacts.
 SERVER_TRANSPORT_LOGS = {"api-runner-raw.log", "api-runner.log"}
 
 
@@ -42,6 +44,9 @@ def build_manifest(
     solver: dict[str, object],
     verification: dict[str, object] | None = None,
     runtime: dict[str, object] | None = None,
+    engine: str = "su2-wedge",
+    engine_version: str = "1",
+    published_artifacts: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
     root = workdir.resolve(strict=True)
     records: list[dict[str, object]] = []
@@ -75,8 +80,16 @@ def build_manifest(
         "runner_identity": os.getenv("AEROFORGE_RUNNER_IDENTITY", "UNRECORDED"),
         "provenance_status": "UNRECORDED",
     }
-    return {
-        "schema": "aeroforge.run-bundle.v1",
+    publication = (
+        publication_descriptors("aeroforge-run.zip")
+        if published_artifacts is None
+        else published_artifacts
+    )
+    manifest: dict[str, object] = {
+        "schema": MANIFEST_SCHEMA,
+        "engine": engine,
+        "engine_version": engine_version,
+        "published_artifacts": publication,
         "execution": {
             "runtime": runtime_result,
             "production_gate": "PASSED" if runtime_is_complete(runtime_result) else "BLOCKED",
@@ -100,9 +113,15 @@ def build_manifest(
         "limitations": [
             "A successful process exit is not evidence of convergence or physical validation.",
             "Legal classification and export eligibility are outside this technical bundle.",
-            "API server transport logs (api-runner-raw.log, api-runner.log) are produced outside the sealed bundle and excluded from this manifest; treat them as operator logs, not hashed evidence.",
+            "API server transport logs (api-runner-raw.log, api-runner.log) are local operator logs; they stay outside the sealed bundle and are not published artifacts.",
         ],
     }
+    parse_published_artifacts(
+        manifest,
+        expect_engine=engine,
+        expect_engine_version=engine_version,
+    )
+    return manifest
 
 
 def write_bundle(workdir: Path, manifest: dict[str, object], destination: Path) -> str:
@@ -151,6 +170,7 @@ def main() -> None:
         solver=solver,
         verification=verification,
         runtime=runtime,
+        published_artifacts=publication_descriptors(args.out.name),
     )
     digest = write_bundle(args.workdir, manifest, args.out)
     print(json.dumps({"bundle": str(args.out), "sha256": digest, "physics_verification": manifest["gates"]["physics_verification"]["status"]}, indent=2))

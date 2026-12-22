@@ -4,9 +4,11 @@ info:
   version: 1.0.0
   description: |
     Versioned job contract for the browser transport and durable production
-    service. The production API uses OIDC bearer tokens and an explicit
-    `X-Project-ID` project scope header. `production_app.py` stays fail-closed
-    until the durable adapters and worker are wired after review.
+    service. Jobs use a registry envelope (`engine` plus engine-specific
+    `request`); the server validates both against its engine registry. The
+    production API uses OIDC bearer tokens and an explicit `X-Project-ID`
+    project scope header. `production_app.py` stays fail-closed until the
+    durable adapters and worker are wired after review.
 servers:
   - url: https://api.example.invalid
     description: Operator must replace with the reviewed staging/production origin.
@@ -21,10 +23,13 @@ paths:
       operationId: submitJob
       tags: [jobs]
       description: |
-        Submit one wedge job. The OIDC bearer token must name exactly one
-        project in its `project_ids` claim, and the required `X-Project-ID`
-        header must equal that project. Zero projects, several projects, or a
-        mismatched header are refused with 403.
+        Submit one job for a registered engine. The server validates the engine
+        ID and engine-specific request against its registry (`su2-wedge` is the
+        built-in engine in this repository); unknown engines or invalid requests
+        return 422. The OIDC bearer token must name exactly one project in its
+        `project_ids` claim, and the required `X-Project-ID` header must equal
+        that project. Zero projects, several projects, or a mismatched header
+        are refused with 403.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
         - $ref: '#/components/parameters/ProjectScope'
@@ -33,7 +38,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/WedgeJob'
+              $ref: '#/components/schemas/EngineJobSubmission'
       responses:
         '202':
           description: Job accepted.
@@ -132,9 +137,11 @@ paths:
         - name: name
           in: path
           required: true
+          description: |
+            Artifact filename declared by the job manifest (or `manifest.json`).
           schema:
             type: string
-            enum: [manifest.json, aeroforge-run.zip, aeroforge-run.zip.sha256, api-runner.log]
+            pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
       responses:
         '200':
           description: Content-addressed artifact bytes.
@@ -207,7 +214,21 @@ components:
     ValidationError:
       description: Request body failed schema validation.
   schemas:
-    WedgeJob:
+    EngineJobSubmission:
+      type: object
+      additionalProperties: false
+      required: [engine, request]
+      properties:
+        engine:
+          type: string
+          pattern: '^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$'
+          description: Registered engine ID; validated server-side.
+        request:
+          type: object
+          description: |
+            Engine-specific request object validated by the registered engine.
+            The built-in `su2-wedge` request schema is `WedgeJobRequest`.
+    WedgeJobRequest:
       type: object
       additionalProperties: false
       required: [kind, mach, theta_deg, target_mesh_size_m]
@@ -216,6 +237,15 @@ components:
         mach: { type: number, exclusiveMinimum: 1, maximum: 10 }
         theta_deg: { type: number, exclusiveMinimum: 0, maximum: 20 }
         target_mesh_size_m: { type: number, minimum: 0.005, maximum: 0.25 }
+    PublishedArtifact:
+      type: object
+      additionalProperties: false
+      required: [name, media_type, bytes, sha256]
+      properties:
+        name: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' }
+        media_type: { type: string }
+        bytes: { type: integer, minimum: 0 }
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
     JobReceipt:
       type: object
       required: [id, status, events_url]
@@ -225,12 +255,15 @@ components:
         events_url: { type: string }
     Job:
       type: object
-      required: [id, status, request, created, updated]
+      required: [id, status, engine, request, created, updated]
       properties:
         id: { type: string, format: uuid }
         status: { type: string, enum: [queued, running, succeeded, failed, cancelled] }
         cancel_requested: { type: boolean }
-        request: { $ref: '#/components/schemas/WedgeJob' }
+        engine: { type: string, pattern: '^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$' }
+        request:
+          type: object
+          description: Engine-specific request payload validated at submission.
         created: { type: number }
         updated: { type: number }
         error: { type: [string, 'null'] }

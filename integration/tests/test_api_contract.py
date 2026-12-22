@@ -3,7 +3,8 @@ import unittest
 
 import yaml
 
-from aeroforge_integration.production_api import PROJECT_HEADER, WedgeJobRequest
+from aeroforge_integration.engines import WEDGE_REQUEST_SCHEMA
+from aeroforge_integration.production_api import PROJECT_HEADER, EngineJobSubmission
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = yaml.safe_load((ROOT / "openapi" / "aeroforge-v1.yaml").read_text(encoding="utf-8"))
@@ -52,10 +53,26 @@ class OpenApiContractTests(unittest.TestCase):
         self.assertIn("403", submit["responses"])
         forbidden = SPEC["components"]["responses"]["Forbidden"]
         self.assertIn("exactly one project", " ".join(forbidden["description"].split()))
-        wedge = SPEC["components"]["schemas"]["WedgeJob"]
+        submission = SPEC["components"]["schemas"]["EngineJobSubmission"]
+        self.assertFalse(submission["additionalProperties"])
+        self.assertEqual(set(submission["required"]), set(EngineJobSubmission.model_fields))
+        self.assertEqual(set(submission["required"]), {"engine", "request"})
+        self.assertEqual(submission["properties"]["request"]["type"], "object")
+        self.assertIn("engine", " ".join(submission["properties"]["engine"]["description"].split()))
+        wedge = SPEC["components"]["schemas"]["WedgeJobRequest"]
         self.assertFalse(wedge["additionalProperties"])
-        self.assertEqual(set(wedge["required"]), set(WedgeJobRequest.model_fields))
+        self.assertEqual(set(wedge["required"]), set(WEDGE_REQUEST_SCHEMA["required"]))
+        self.assertEqual(set(wedge["properties"]), set(WEDGE_REQUEST_SCHEMA["properties"]))
         self.assertEqual(wedge["properties"]["kind"]["const"], "wedge")
+        self.assertEqual(wedge["properties"]["mach"]["exclusiveMinimum"], 1)
+        self.assertEqual(wedge["properties"]["mach"]["maximum"], 10)
+        self.assertEqual(wedge["properties"]["target_mesh_size_m"]["minimum"], 0.005)
+        artifacts = SPEC["paths"]["/v1/jobs/{jobId}/artifacts/{name}"]["get"]["parameters"]
+        name_param = next(item for item in artifacts if item.get("name") == "name")
+        self.assertNotIn("enum", name_param["schema"])
+        self.assertIn("pattern", name_param["schema"])
+        self.assertIn("registry", " ".join(SPEC["paths"]["/v1/jobs"]["post"]["description"].split()))
+        self.assertIn("fail-closed", SPEC["info"]["description"])
 
 
 if __name__ == "__main__":

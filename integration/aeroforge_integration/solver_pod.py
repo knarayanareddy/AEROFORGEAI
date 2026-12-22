@@ -1,12 +1,13 @@
 """Run solver jobs in a separate, no-egress Kubernetes pod.
 
-The durable worker creates one Kubernetes Job per claimed attempt. The Job pod
-carries the ``app.kubernetes.io/component: solver-sandbox`` label, so the
+The durable worker creates one Kubernetes Job per claimed attempt from the
+server-side engine registry. The Job pod carries the
+``app.kubernetes.io/component: solver-sandbox`` label, so the
 ``aeroforge-solver-sandbox`` NetworkPolicy denies all ingress and egress. The
 worker and solver share only the ``aeroforge-work`` PersistentVolumeClaim:
-job parameters arrive as container environment variables and artifacts are
-read from the shared work directory. The solver pod never mounts a service
-account token.
+the validated engine request arrives as ``request.json`` on the shared work
+directory and manifest-declared artifacts are read from that directory. The
+solver pod never mounts a service account token.
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import quote, urlsplit
 
+from .engines import DEFAULT_ENGINE_REGISTRY, EngineRegistry, EngineSpec
 from .provenance import is_immutable_image_ref
 
 logger = logging.getLogger(__name__)
@@ -181,6 +183,7 @@ class KubernetesSolverExecutor:
         su2_timeout_seconds: int = 1800,
         active_deadline_seconds: int = 1920,
         poll_interval_seconds: float = 0.5,
+        registry: EngineRegistry | None = None,
     ):
         if not isinstance(api, KubernetesJobApi):
             raise TypeError("api must be a KubernetesJobApi")
@@ -212,6 +215,8 @@ class KubernetesSolverExecutor:
             raise ValueError("su2_timeout_seconds must be in [30, 7200]")
         if isinstance(active_deadline_seconds, bool) or not isinstance(active_deadline_seconds, int) or active_deadline_seconds < 1:
             raise ValueError("active_deadline_seconds must be a positive integer")
+        if registry is not None and not isinstance(registry, EngineRegistry):
+            raise TypeError("registry must be an EngineRegistry")
         self.api = api
         self.solver_image = solver_image
         self.work_pvc = work_pvc
@@ -223,6 +228,7 @@ class KubernetesSolverExecutor:
         self.su2_timeout_seconds = su2_timeout_seconds
         self.active_deadline_seconds = active_deadline_seconds
         self.poll_interval_seconds = _require_positive_number(poll_interval_seconds, "poll_interval_seconds")
+        self.registry = registry if registry is not None else DEFAULT_ENGINE_REGISTRY
 
     @staticmethod
     def _job_name(context: Any) -> str:
@@ -231,25 +237,46 @@ class KubernetesSolverExecutor:
             raise ValueError("solver Job name is invalid")
         return name
 
-    def _build_job(self, context: Any, workdir: Path) -> dict[str, Any]:
+    @staticmethod
+    def _write_request_file(workdir: Path, request: dict[str, Any]) -> Path:
+        request_path = workdir / "request.json"
+        if request_path.is_symlink():
+            raise ValueError("request.json must not be a symlink")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(request_path), flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(request, stream, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            stream.write("\n")
+        return request_path
+
+    def _build_job(self, context: Any, workdir: Path, spec: EngineSpec) -> dict[str, Any]:
         name = self._job_name(context)
         labels = {
             "app.kubernetes.io/name": "aeroforge",
             "app.kubernetes.io/component": _SOLVER_COMPONENT,
         }
-        request = context.request
-        env = [
-            {"name": "AEROFORGE_SOLVER_WORKDIR", "value": str(workdir)},
-            {"name": "AEROFORGE_SOLVER_MACH", "value": repr(float(request["mach"]))},
-            {"name": "AEROFORGE_SOLVER_THETA_DEG", "value": repr(float(request["theta_deg"]))},
-            {"name": "AEROFORGE_SOLVER_TARGET_SIZE_M", "value": repr(float(request["target_mesh_size_m"]))},
-            {"name": "AEROFORGE_SU2_TIMEOUT", "value": str(self.su2_timeout_seconds)},
-            {"name": "SU2_BIN", "value": self.su2_bin},
-        ]
-        if self.python_bin is not None:
-            env.append({"name": "AEROFORGE_PYTHON", "value": self.python_bin})
-        if self.repo_root is not None:
-            env.append({"name": "AEROFORGE_REPO_ROOT", "value": self.repo_root})
+        env_values: dict[str, str] = {
+            "AEROFORGE_SOLVER_WORKDIR": str(workdir),
+            "AEROFORGE_ENGINE_ID": spec.engine_id,
+            "AEROFORGE_ENGINE_VERSION": spec.version,
+            "AEROFORGE_ENGINE_REQUEST_PATH": str(workdir / "request.json"),
+            "AEROFORGE_ENGINE_TIMEOUT": str(self.su2_timeout_seconds),
+        }
+        if spec.engine_id == "su2-wedge":
+            env_values.update({
+                "AEROFORGE_SU2_TIMEOUT": str(self.su2_timeout_seconds),
+                "SU2_BIN": self.su2_bin,
+            })
+            if self.python_bin is not None:
+                env_values["AEROFORGE_PYTHON"] = self.python_bin
+            if self.repo_root is not None:
+                env_values["AEROFORGE_REPO_ROOT"] = self.repo_root
+        for key, value in spec.environment:
+            env_values[key] = value
+        env = [{"name": key, "value": value} for key, value in env_values.items()]
+        image = spec.image_ref if spec.image_ref is not None else self.solver_image
         return {
             "apiVersion": "batch/v1",
             "kind": "Job",
@@ -279,13 +306,19 @@ class KubernetesSolverExecutor:
                         "containers": [
                             {
                                 "name": "solver",
-                                "image": self.solver_image,
+                                "image": image,
                                 "imagePullPolicy": "IfNotPresent",
-                                "command": ["python", "-m", "aeroforge_integration.solver_runner"],
+                                "command": list(spec.runner_command),
                                 "env": env,
                                 "resources": {
-                                    "requests": {"cpu": "1", "memory": "1Gi"},
-                                    "limits": {"cpu": "4", "memory": "8Gi"},
+                                    "requests": {
+                                        "cpu": spec.resources.cpu_request,
+                                        "memory": spec.resources.memory_request,
+                                    },
+                                    "limits": {
+                                        "cpu": spec.resources.cpu_limit,
+                                        "memory": spec.resources.memory_limit,
+                                    },
                                 },
                                 "securityContext": {
                                     "allowPrivilegeEscalation": False,
@@ -328,8 +361,11 @@ class KubernetesSolverExecutor:
             raise ValueError("job work directory is outside the shared solver work root")
         if not workdir.is_dir():
             raise ValueError("job work directory is not a directory")
+        spec = self.registry.require(context.engine)
+        validated_request = spec.validate_request(context.request)
+        self._write_request_file(workdir, validated_request)
         name = self._job_name(context)
-        self.api.create_job(self._build_job(context, workdir))
+        self.api.create_job(self._build_job(context, workdir, spec))
         try:
             while True:
                 if context.cancel_event.is_set():

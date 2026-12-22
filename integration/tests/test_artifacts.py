@@ -17,6 +17,18 @@ class ArtifactTests(unittest.TestCase):
             mesh = {"tool": {"name": "Gmsh", "version": "4.13.1"}, "quality": {"passed": True}, "outputs": {}}
             solver = {"name": "SU2_CFD", "exit_code": 0}
             manifest = build_manifest(root, case={"mach": 5.5}, geometry=geometry, mesh_gate=mesh, solver=solver)
+            self.assertEqual(manifest["schema"], "aeroforge.run-bundle.v2")
+            self.assertEqual(manifest["engine"], "su2-wedge")
+            self.assertEqual(manifest["engine_version"], "1")
+            self.assertEqual(
+                manifest["published_artifacts"],
+                [{
+                    "name": "aeroforge-run.zip",
+                    "media_type": "application/zip",
+                    "required": True,
+                    "checksum_sidecar": "aeroforge-run.zip.sha256",
+                }],
+            )
             self.assertFalse(manifest["gates"]["physics_verification"]["passed"])
             self.assertEqual(manifest["gates"]["physics_verification"]["status"], "NOT_RUN")
             bundle = root / "run.zip"

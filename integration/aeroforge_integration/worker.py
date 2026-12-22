@@ -2,7 +2,7 @@
 
 The worker claims queued jobs through `claim_next_job`, updates heartbeats,
 checks cancellation, enforces a wall-clock timeout, recovers stale workers, and
-publishes allowlisted artifacts to a content-addressed artifact store. Maximum
+publishes manifest-declared artifacts to a content-addressed artifact store. Maximum
 attempts and stale recovery are enforced by the PostgreSQL migration functions.
 
 `production_app.py` stays fail-closed. The worker entrypoint also requires the
@@ -12,13 +12,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-import hashlib
 import json
 import logging
 import math
 import os
 from pathlib import Path
-import re
 import signal
 import socket
 import subprocess
@@ -28,20 +26,13 @@ import time
 from typing import Any, Literal, Protocol
 from uuid import UUID
 
+from .artifact_contract import load_publication_artifacts
 from .config import Settings, require_production
+from .engines import DEFAULT_ENGINE_REGISTRY, EngineRegistry, EngineSpec
 from .object_store import ArtifactStore, S3ContentAddressedStore
 from .postgres_store import PostgresJobStore
 
 logger = logging.getLogger(__name__)
-_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
-_JOB_ARTIFACT_MEDIA_TYPES = {
-    "manifest.json": "application/json",
-    "aeroforge-run.zip": "application/zip",
-    "aeroforge-run.zip.sha256": "text/plain",
-    "api-runner.log": "text/plain",
-}
-_REQUIRED_ARTIFACTS = ("manifest.json", "aeroforge-run.zip", "aeroforge-run.zip.sha256")
-_OPTIONAL_ARTIFACTS = ("api-runner.log",)
 
 
 @dataclass(frozen=True)
@@ -97,6 +88,7 @@ class JobContext:
     workdir: Path
     cancel_event: threading.Event
     deadline: float
+    engine: str
 
 
 @dataclass(frozen=True)
@@ -150,31 +142,6 @@ def _parse_claimed(row: dict[str, Any]) -> ClaimedJob:
     )
 
 
-def _validate_wedge_request(request: dict[str, Any]) -> dict[str, Any]:
-    expected = {"kind", "mach", "theta_deg", "target_mesh_size_m"}
-    if set(request) != expected:
-        raise ValueError("job request fields do not match the wedge contract")
-    if request.get("kind") != "wedge":
-        raise ValueError("job kind must be wedge")
-    ranges = {
-        "mach": (1.0, 10.0, False, True),
-        "theta_deg": (0.0, 20.0, False, True),
-        "target_mesh_size_m": (0.005, 0.25, True, True),
-    }
-    clean: dict[str, Any] = {"kind": "wedge"}
-    for name, (low, high, low_inclusive, high_inclusive) in ranges.items():
-        value = request.get(name)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-            raise ValueError(f"{name} must be a finite number")
-        number = float(value)
-        low_ok = number >= low if low_inclusive else number > low
-        high_ok = number <= high if high_inclusive else number < high
-        if not (low_ok and high_ok):
-            raise ValueError(f"{name} is outside the allowed range")
-        clean[name] = number
-    return clean
-
-
 class DurableWorker:
     """Claim and process queued jobs one at a time."""
 
@@ -185,6 +152,7 @@ class DurableWorker:
         artifact_store: ArtifactStore,
         executor: JobExecutor,
         config: WorkerConfig,
+        registry: EngineRegistry | None = None,
     ):
         if not isinstance(store, PostgresJobStore):
             raise TypeError("store must be a PostgresJobStore")
@@ -194,10 +162,13 @@ class DurableWorker:
             raise TypeError("executor must be callable")
         if not isinstance(config, WorkerConfig):
             raise TypeError("config must be a WorkerConfig")
+        if registry is not None and not isinstance(registry, EngineRegistry):
+            raise TypeError("registry must be an EngineRegistry")
         self.store = store
         self.artifact_store = artifact_store
         self.executor = executor
         self.config = config
+        self.registry = registry if registry is not None else DEFAULT_ENGINE_REGISTRY
         self._stopped = threading.Event()
 
     def stop(self) -> None:
@@ -251,18 +222,19 @@ class DurableWorker:
             )
             return
 
-        if job.engine != "su2-wedge":
+        spec = self.registry.get(job.engine)
+        if spec is None:
             self.store.transition(
                 job.id,
                 worker_id,
                 "failed",
                 error_code="unsupported_engine",
-                error_detail="durable worker supports only su2-wedge jobs",
+                error_detail="job engine is not registered in the durable worker",
             )
             return
 
         try:
-            request = _validate_wedge_request(job.request)
+            request = spec.validate_request(job.request)
         except ValueError as exc:
             self.store.transition(
                 job.id,
@@ -297,6 +269,7 @@ class DurableWorker:
             workdir=workdir,
             cancel_event=cancel_event,
             deadline=deadline,
+            engine=job.engine,
         )
         outcome_box: list[ExecutionOutcome] = []
         error_box: list[str] = []
@@ -416,7 +389,7 @@ class DurableWorker:
             return
 
         try:
-            bundle_sha256 = self._publish_artifacts(job, workdir)
+            artifact_event = self._publish_artifacts(job, workdir, spec)
         except Exception as exc:  # noqa: BLE001 - artifact failures must fail the job closed
             if self.store.is_cancel_requested(job.id, worker_id):
                 self.store.transition(job.id, worker_id, "cancelled")
@@ -438,15 +411,7 @@ class DurableWorker:
             return
 
         try:
-            self.store.append_event(
-                job.id,
-                "artifacts",
-                {
-                    "manifest": "manifest.json",
-                    "bundle": "aeroforge-run.zip",
-                    "bundle_sha256": bundle_sha256,
-                },
-            )
+            self.store.append_event(job.id, "artifacts", artifact_event)
         except Exception as exc:  # noqa: BLE001 - fail closed if the event cannot be recorded
             self.store.transition(
                 job.id,
@@ -483,53 +448,24 @@ class DurableWorker:
         workdir.mkdir(mode=0o700, exist_ok=False)
         return workdir
 
-    def _read_artifact_file(self, workdir: Path, name: str) -> bytes:
-        path = workdir / name
-        if path.is_symlink():
-            raise ValueError(f"artifact {name} must not be a symlink")
-        resolved = path.resolve(strict=True)
-        root = workdir.resolve(strict=True)
-        if resolved.parent != root or not resolved.is_file():
-            raise ValueError(f"artifact {name} escapes the work directory")
-        return resolved.read_bytes()
-
-    def _publish_artifacts(self, job: ClaimedJob, workdir: Path) -> str:
-        required = {name: self._read_artifact_file(workdir, name) for name in _REQUIRED_ARTIFACTS}
-        manifest_bytes = required["manifest.json"]
-        try:
-            manifest = json.loads(manifest_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError("manifest.json is not valid JSON") from exc
-        if not isinstance(manifest, dict):
-            raise ValueError("manifest.json must contain a JSON object")
-        bundle_bytes = required["aeroforge-run.zip"]
-        bundle_sha256 = hashlib.sha256(bundle_bytes).hexdigest()
-        try:
-            sidecar_parts = required["aeroforge-run.zip.sha256"].decode("ascii").split()
-        except UnicodeDecodeError as exc:
-            raise ValueError("bundle checksum sidecar is not ASCII") from exc
-        if not sidecar_parts or not _SHA256_HEX.fullmatch(sidecar_parts[0]):
-            raise ValueError("bundle checksum sidecar is malformed")
-        if sidecar_parts[0] != bundle_sha256:
-            raise ValueError("bundle hash does not match checksum sidecar")
-
-        artifacts: dict[str, bytes] = dict(required)
-        for name in _OPTIONAL_ARTIFACTS:
-            path = workdir / name
-            if path.exists() or path.is_symlink():
-                artifacts[name] = self._read_artifact_file(workdir, name)
-
+    def _publish_artifacts(self, job: ClaimedJob, workdir: Path, spec: EngineSpec) -> dict[str, Any]:
+        _, resolved = load_publication_artifacts(
+            workdir,
+            expect_engine=spec.engine_id,
+            expect_engine_version=spec.version,
+        )
         expires_at = datetime.now(timezone.utc) + timedelta(days=self.config.artifact_retention_days)
-        for name, data in artifacts.items():
-            media_type = _JOB_ARTIFACT_MEDIA_TYPES[name]
-            stored = self.artifact_store.put(data, media_type=media_type)
-            if stored.sha256 != hashlib.sha256(data).hexdigest() or stored.bytes != len(data):
-                raise RuntimeError(f"artifact store returned mismatched metadata for {name}")
+        for artifact in resolved:
+            stored = self.artifact_store.put(artifact.data, media_type=artifact.media_type)
+            if stored.sha256 != artifact.sha256 or stored.bytes != artifact.bytes:
+                raise RuntimeError(
+                    f"artifact store returned mismatched metadata for {artifact.name}"
+                )
             existing = self.store.get_artifact(
                 tenant_id=job.tenant_id,
                 project_id=job.project_id,
                 job_id=job.id,
-                name=name,
+                name=artifact.name,
             )
             if existing is not None:
                 if (
@@ -537,21 +473,26 @@ class DurableWorker:
                     or int(existing["bytes"]) != stored.bytes
                     or str(existing["object_key"]) != stored.object_key
                 ):
-                    raise RuntimeError(f"existing artifact metadata for {name} does not match uploaded bytes")
+                    raise RuntimeError(
+                        f"existing artifact metadata for {artifact.name} does not match uploaded bytes"
+                    )
                 continue
             self.store.register_artifact(
                 tenant_id=job.tenant_id,
                 project_id=job.project_id,
                 job_id=job.id,
-                name=name,
+                name=artifact.name,
                 object_key=stored.object_key,
                 sha256=stored.sha256,
                 bytes=stored.bytes,
-                media_type=media_type,
-                manifest_json={"path": name},
+                media_type=artifact.media_type,
+                manifest_json={"path": artifact.name, "engine": job.engine},
                 expires_at=expires_at,
             )
-        return bundle_sha256
+        return {
+            "manifest": "manifest.json",
+            "artifacts": [artifact.descriptor() for artifact in resolved],
+        }
 
 
 class SubprocessJobExecutor:
