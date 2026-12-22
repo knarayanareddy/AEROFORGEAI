@@ -1,0 +1,24 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: aeroforge-worker-solver-jobs
+  namespace: aeroforge
+rules:
+  # The worker only manages its own solver Job objects in this namespace.
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "delete", "get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: aeroforge-worker-solver-jobs
+  namespace: aeroforge
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: aeroforge-worker-solver-jobs
+subjects:
+  - kind: ServiceAccount
+    name: aeroforge-worker
+    namespace: aeroforge

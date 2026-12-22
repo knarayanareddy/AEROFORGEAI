@@ -4,6 +4,8 @@ namespace: aeroforge
 resources:
   - namespace.yaml
   - serviceaccount.yaml
+  - rbac.yaml
+  - work-volume.yaml
   - api-deployment.yaml
   - api-service.yaml
   - worker-deployment.yaml

@@ -19,11 +19,15 @@ spec:
         app.kubernetes.io/component: worker
     spec:
       serviceAccountName: aeroforge-worker
-      automountServiceAccountToken: false
+      # The worker needs the mounted token to create solver Jobs through the
+      # Role in rbac.yaml. The solver Job pods do not mount a token.
+      automountServiceAccountToken: true
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -49,9 +53,9 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
-            - name: scratch
+            - name: work
               mountPath: /work
       volumes:
-        - name: scratch
-          emptyDir:
-            sizeLimit: 20Gi
+        - name: work
+          persistentVolumeClaim:
+            claimName: aeroforge-work

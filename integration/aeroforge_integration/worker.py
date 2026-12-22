@@ -52,7 +52,7 @@ class WorkerConfig:
     stale_after_seconds: float = 30.0
     job_timeout_seconds: float = 1800.0
     cancel_grace_seconds: float = 15.0
-    work_root: Path = Path("/tmp/aeroforge-worker")
+    work_root: Path = Path("/work/jobs")
     artifact_retention_days: int = 30
 
     def __post_init__(self):
@@ -555,7 +555,11 @@ class DurableWorker:
 
 
 class SubprocessJobExecutor:
-    """Run the fixed wedge pipeline and enforce cancel and wall-time bounds."""
+    """Run the fixed wedge pipeline locally (solver pod entrypoint and tests).
+
+    Production worker ``main`` does not use this executor. It dispatches to a
+    separate solver Job pod through ``KubernetesSolverExecutor``.
+    """
 
     def __init__(
         self,
@@ -581,10 +585,24 @@ class SubprocessJobExecutor:
             raise ValueError(f"{label} must be an executable absolute path")
         return path
 
-    def __call__(self, context: JobContext) -> ExecutionOutcome:
-        workdir = context.workdir
+    def _resolve_workdir(self, context: JobContext) -> Path:
+        raw_workdir = os.environ.get("AEROFORGE_SOLVER_WORKDIR", "")
+        if raw_workdir:
+            if not os.path.isabs(raw_workdir):
+                raise ValueError("AEROFORGE_SOLVER_WORKDIR must be an absolute path")
+            workdir = Path(raw_workdir)
+        else:
+            workdir = context.workdir
+        try:
+            workdir = workdir.resolve(strict=True)
+        except OSError as exc:
+            raise ValueError("job work directory is missing") from exc
         if not workdir.is_dir():
-            raise ValueError("job work directory is missing")
+            raise ValueError("job work directory is not a directory")
+        return workdir
+
+    def __call__(self, context: JobContext) -> ExecutionOutcome:
+        workdir = self._resolve_workdir(context)
         params = context.request
         env = {
             "PATH": "/usr/local/bin:/usr/bin:/bin",
@@ -718,6 +736,75 @@ def _artifact_store_from_env(url: str) -> S3ContentAddressedStore:
     )
 
 
+def _kubernetes_namespace() -> str:
+    value = os.getenv("AEROFORGE_KUBERNETES_NAMESPACE", "").strip()
+    if value:
+        return value
+    namespace_file = Path("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+    if namespace_file.is_file():
+        value = namespace_file.read_text(encoding="utf-8").strip()
+        if value:
+            return value
+    raise SystemExit("AEROFORGE_KUBERNETES_NAMESPACE is required for the solver pod executor")
+
+
+def _kubernetes_api_url() -> str:
+    value = os.getenv("AEROFORGE_KUBERNETES_API", "").strip()
+    if value:
+        return value
+    host = os.getenv("KUBERNETES_SERVICE_HOST", "").strip()
+    port = os.getenv("KUBERNETES_SERVICE_PORT", "").strip()
+    if not host or not port:
+        raise SystemExit("Kubernetes API service host and port are required for the solver pod executor")
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"https://{host}:{port}"
+
+
+def _solver_executor_from_env(*, settings: Settings, config: WorkerConfig):
+    from .solver_pod import KubernetesJobApi, KubernetesSolverExecutor
+
+    work_pvc = os.getenv("AEROFORGE_SOLVER_WORK_PVC", "").strip()
+    if not work_pvc:
+        raise SystemExit("AEROFORGE_SOLVER_WORK_PVC is required for the solver pod executor")
+    mount_path = Path(os.getenv("AEROFORGE_SOLVER_WORK_MOUNT", "/work"))
+    token_file = Path(
+        os.getenv(
+            "AEROFORGE_KUBERNETES_TOKEN_FILE",
+            "/var/run/secrets/kubernetes.io/serviceaccount/token",
+        )
+    )
+    if not token_file.is_file():
+        raise SystemExit("Kubernetes service account token file is missing")
+    token = token_file.read_text(encoding="utf-8").strip()
+    ca_raw = os.getenv(
+        "AEROFORGE_KUBERNETES_CA_FILE",
+        "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+    )
+    ca_file = Path(ca_raw) if ca_raw else None
+    api = KubernetesJobApi(
+        api_url=_kubernetes_api_url(),
+        namespace=_kubernetes_namespace(),
+        token=token,
+        ca_file=ca_file,
+    )
+    su2_bin = os.getenv("SU2_BIN", "/opt/su2/bin/SU2_CFD").strip()
+    python_bin = os.getenv("AEROFORGE_PYTHON") or None
+    repo_root = os.getenv("AEROFORGE_REPO_ROOT", "").strip() or None
+    return KubernetesSolverExecutor(
+        api=api,
+        solver_image=settings.worker_image,
+        work_pvc=work_pvc,
+        work_root=config.work_root,
+        work_mount_path=mount_path,
+        su2_bin=su2_bin,
+        python_bin=python_bin,
+        repo_root=repo_root,
+        su2_timeout_seconds=int(_env_float("AEROFORGE_SU2_TIMEOUT", 1800)),
+        active_deadline_seconds=int(math.ceil(config.job_timeout_seconds)) + 120,
+    )
+
+
 def main() -> None:
     if os.getenv("AEROFORGE_ENABLE_WORKER", "").lower() != "true":
         raise SystemExit(
@@ -735,16 +822,10 @@ def main() -> None:
         stale_after_seconds=_env_float("AEROFORGE_WORKER_STALE_SECONDS", 30.0),
         job_timeout_seconds=_env_float("AEROFORGE_WORKER_JOB_TIMEOUT_SECONDS", 1800.0),
         cancel_grace_seconds=_env_float("AEROFORGE_WORKER_CANCEL_GRACE_SECONDS", 15.0),
-        work_root=Path(os.getenv("AEROFORGE_WORKER_WORK_ROOT", "/tmp/aeroforge-worker")),
+        work_root=Path(os.getenv("AEROFORGE_WORKER_WORK_ROOT", "/work/jobs")),
         artifact_retention_days=settings.retention_days,
     )
-    python_bin = os.getenv("AEROFORGE_PYTHON")
-    executor = SubprocessJobExecutor(
-        root=Path(__file__).resolve().parents[2],
-        su2_bin=Path(os.getenv("SU2_BIN", "")),
-        python_bin=Path(python_bin) if python_bin else None,
-        su2_timeout_seconds=int(_env_float("AEROFORGE_SU2_TIMEOUT", 1800)),
-    )
+    executor = _solver_executor_from_env(settings=settings, config=config)
     worker = DurableWorker(
         store=store,
         artifact_store=artifact_store,
