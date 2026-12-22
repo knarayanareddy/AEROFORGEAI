@@ -58,7 +58,13 @@ The earlier `cad-cfd-v2` gates in ADR-001 still apply before any external CAD or
 CFD engine is promoted into a hosted production profile: immutable runner image
 with SBOM/provenance, reviewed worker sandbox, durable identity/tenant
 authorization and storage, calibrated two-grid evidence with runtime identity,
-and a production UI gate. The calibrated unstructured wedge evidence in
+and a production UI gate. The browser-side wiring path for a separately
+deployed same-origin CadQuery/Gmsh service is documented in
+`docs/same-origin-job-service.md`: an authenticated `/v1/cad/intent` route, a
+fail-closed host OIDC adapter (`window.aeroforgeJobService`), authenticated
+artifact downloads, and same-origin proxy/isolation gates. The static
+`externalEngineExecution` flag stays false; the host adapter enables a connected
+service only after the deployment gates are recorded. The calibrated unstructured wedge evidence in
 `docs/unstructured-wedge-run-2026-12-22.md` covers the physics/extraction gate
 for the M=5.5, theta=10 deg wedge but does not replace the deployment and
 security gates.

@@ -9,7 +9,11 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, AlertTriangle, CheckCircle, Download, Play, Server, XCircle } from 'lucide-react';
 import { ProvenanceChip } from '@aeroforge-provenance';
 import { useJobSolve } from '../../hooks/useJobSolve';
-import { SseTransport } from '../../lib/jobTransports';
+import {
+  createJobServiceTransport,
+  jobServiceAuthHeaders,
+  resolveJobService,
+} from '../../lib/jobService';
 import { parseArtifactDescriptor, type ArtifactDescriptorV1 } from '../../lib/jobContract';
 import { clearLatestCadJob, publishLatestCadJob } from '../../lib/cadWorkspaceStore';
 import {
@@ -127,8 +131,10 @@ export const CADJobPanel: React.FC = () => {
   const [parsing, setParsing] = useState(false);
   const [intentNote, setIntentNote] = useState<string | null>(null);
 
-  const transport = useMemo(() => new SseTransport('/v1'), []);
+  const service = useMemo(() => resolveJobService(), []);
+  const transport = useMemo(() => createJobServiceTransport(service), [service]);
   const job = useJobSolve(transport, 'api');
+  const serviceUnavailable = service.mode === 'unavailable';
   const busy = job.status === 'queued' || job.status === 'running' || job.status === 'cancelling';
 
   const descriptor = useMemo<ArtifactDescriptorV1 | null>(() => {
@@ -234,6 +240,10 @@ export const CADJobPanel: React.FC = () => {
     setValidationError(null);
     setActionNote(null);
     setIntentNote(null);
+    if (serviceUnavailable) {
+      setValidationError(service.reason ?? 'Job service is not configured.');
+      return;
+    }
     if (!prompt.trim()) {
       setValidationError('Enter a CAD prompt that names a wedge or a mounting bracket.');
       return;
@@ -242,7 +252,10 @@ export const CADJobPanel: React.FC = () => {
     try {
       const response = await fetch('/v1/cad/intent', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(await jobServiceAuthHeaders(service)),
+        },
         body: JSON.stringify({ prompt }),
       });
       let payload: unknown = null;
@@ -349,9 +362,19 @@ export const CADJobPanel: React.FC = () => {
       <p className="text-xs mb-3" style={{ color: '#7688a6', fontSize: 10, lineHeight: 1.5 }}>
         Two constrained templates only: <span className="font-mono">wedge-2d</span> and{' '}
         <span className="font-mono">mounting-bracket-3d</span>. The job service runs CadQuery, STEP re-import QA,
-        DXF/STL export, and tag-driven Gmsh meshing. No LLM is called and no model-written code runs.
+        DXF/STL export, and tag-driven Gmsh meshing.         No LLM is called and no model-written code runs.
         Files are offered only from the validated job manifest.
       </p>
+
+      <div
+        className="text-xs mb-3"
+        data-testid="cad-job-service-state"
+        style={{ color: serviceUnavailable ? '#ffd27a' : '#8ba8cc', fontSize: 10 }}
+      >
+        {service.mode === 'oidc-host' && `Job service: signed-in same-origin service · project ${service.projectId?.slice(0, 8)}…`}
+        {service.mode === 'local-proxy' && 'Job service: local dev proxy (same-origin).'}
+        {service.mode === 'unavailable' && `Job service unavailable: ${service.reason}`}
+      </div>
 
       <div className="mb-3">
         <label className="block" htmlFor="cad-prompt-input">
@@ -367,14 +390,14 @@ export const CADJobPanel: React.FC = () => {
             className="af-input flex-1 min-w-[240px] text-xs"
             placeholder="e.g. mounting bracket 120 mm long, 80 mm wide, 6 mm thick, 8 mm holes, 12 mm inset, 4 mm corner radius"
             value={prompt}
-            disabled={busy || parsing}
+            disabled={busy || parsing || serviceUnavailable}
             onChange={(event) => setPrompt(event.target.value)}
             maxLength={1000}
           />
           <button
             data-testid="cad-parse-prompt"
             onClick={() => void parsePrompt()}
-            disabled={busy || parsing}
+            disabled={busy || parsing || serviceUnavailable}
             className="flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs"
             style={{
               background: 'rgba(0,212,255,0.10)',
@@ -460,7 +483,7 @@ export const CADJobPanel: React.FC = () => {
         <button
           data-testid="cad-submit"
           onClick={submit}
-          disabled={busy}
+          disabled={busy || serviceUnavailable}
           className="af-btn-primary flex items-center gap-2 text-xs"
         >
           <Play size={12} /> Submit CAD job

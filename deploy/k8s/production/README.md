@@ -18,8 +18,28 @@ Required operator inputs:
   and ports to replace the documentation ranges in `networkpolicy.yaml`.
 - A reviewed ReadWriteMany storage class and backend for `aeroforge-work` in
   `work-volume.yaml`.
-- Reviewed ingress/TLS/CSRF/origin configuration.
+- Reviewed ingress/TLS/CSRF/origin configuration. Route the browser app and
+  `/v1/` through the same HTTPS origin as described in
+  [`docs/same-origin-job-service.md`](../../../docs/same-origin-job-service.md);
+  keep `Authorization`, `X-Project-ID`, and SSE buffering behavior correct at
+  the proxy.
+- Browser OIDC host adapter (`window.aeroforgeJobService`) and same-origin
+  bootstrap script; the static panels fail closed without it.
 - Backup, restore, retention, alerting, and security-review evidence.
+
+Same-origin browser wiring:
+
+- The API Service (`aeroforge-api:80` to container port 8000) must be reachable
+  from the reviewed ingress/reverse proxy at `/v1/`. The browser sends the OIDC
+  bearer token and `X-Project-ID`; the proxy must forward both headers and must
+  not buffer server-sent events.
+- The static release and the host-owned `/job-service-bootstrap.js` are served
+  on the same HTTPS origin. The bootstrap sets `window.aeroforgeJobService`
+  before the app starts; see `docs/same-origin-job-service.md` for the exact
+  contract and staging checks.
+- Do not expose PostgreSQL, the object store, or solver pods through this
+  route. The API only accepts registered engines and the worker publishes only
+  manifest-declared artifacts.
 
 Network rules:
 

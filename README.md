@@ -54,7 +54,10 @@ run locally in the browser. The static release has no backend, accounts, server
 data storage, or external engine execution; CAD job artifact downloads require a
 connected same-origin job service. Read
 [`docs/adr-002-cad-studio-v2.md`](docs/adr-002-cad-studio-v2.md) for the full
-boundary.
+boundary. A deployed host can connect the CAD Job, Geometry, and Export panels
+through the host OIDC adapter and same-origin `/v1` route documented in
+[`docs/same-origin-job-service.md`](docs/same-origin-job-service.md); without
+that host wiring the production panels fail closed.
 
 Stage the release artifact and checksums:
 

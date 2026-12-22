@@ -36,6 +36,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .artifact_contract import is_valid_artifact_name
+from .cad_intent import parse_cad_prompt
 from .config import Settings, readiness_report
 from .engines import DEFAULT_ENGINE_REGISTRY, EngineRegistry, UnknownEngineError
 from .http_security import (
@@ -61,6 +62,11 @@ class EngineJobSubmission(BaseModel):
     model_config = ConfigDict(extra="forbid")
     engine: str = Field(min_length=3, max_length=64)
     request: dict[str, Any]
+
+
+class CadIntentSubmission(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    prompt: str = Field(min_length=1, max_length=1000)
 
 
 def _project_ids(principal: Principal) -> frozenset[UUID]:
@@ -281,6 +287,106 @@ def create_production_api_app(
                 },
             )
         return JSONResponse(status_code=200, content=report)
+
+    @app.post("/v1/cad/intent")
+    def parse_cad_intent(
+        payload: CadIntentSubmission,
+        request: Request,
+        principal: Principal = Depends(authenticate),
+    ) -> dict[str, Any]:
+        tenant_id, user_id = _resolve_identity(store, principal)
+        project_header = _parse_project_header(request)
+        if project_header is None:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="cad.intent.parse",
+                outcome="deny",
+                subject=str(tenant_id),
+                detail={"reason": "project_header"},
+            )
+            raise HTTPException(status_code=400, detail=f"{PROJECT_HEADER} must be a project UUID")
+        projects = _project_ids(principal)
+        if len(projects) != 1:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="cad.intent.parse",
+                outcome="deny",
+                subject=str(tenant_id),
+                detail={"reason": "project_scope"},
+            )
+            raise HTTPException(
+                status_code=403,
+                detail="token must name exactly one project for CAD intent parsing",
+            )
+        project_id = next(iter(projects))
+        if project_header != project_id:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="cad.intent.parse",
+                outcome="deny",
+                subject=str(project_id),
+                detail={"reason": "project_header_mismatch"},
+            )
+            raise HTTPException(
+                status_code=403,
+                detail=f"{PROJECT_HEADER} does not match the token project scope",
+            )
+        try:
+            _require_project_scope(principal, project_id, required_role="engineer")
+        except PermissionError as exc:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="cad.intent.parse",
+                outcome="deny",
+                subject=str(project_id),
+                detail={"reason": "role"},
+            )
+            raise HTTPException(status_code=403, detail="role authorization failed") from exc
+        if not store.is_project_engineer(tenant_id=tenant_id, project_id=project_id, user_id=user_id):
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="cad.intent.parse",
+                outcome="deny",
+                subject=str(project_id),
+                detail={"reason": "membership"},
+            )
+            raise HTTPException(
+                status_code=403,
+                detail="user is not an engineer/admin member of the project",
+            )
+        try:
+            result = parse_cad_prompt(payload.prompt)
+        except ValueError as exc:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="cad.intent.parse",
+                outcome="deny",
+                subject=str(project_id),
+                detail={"reason": "invalid_prompt"},
+            )
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        _audit(
+            store,
+            tenant_id=tenant_id,
+            principal=principal,
+            action="cad.intent.parse",
+            outcome="allow",
+            subject=str(project_id),
+            detail={"template": result["request"]["template"]},
+        )
+        return result
 
     @app.post("/v1/jobs", status_code=202, response_model=None)
     def submit_job(

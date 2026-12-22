@@ -113,6 +113,34 @@ describe('cad workspace store', () => {
     expect(fetchImpl).toHaveBeenCalledWith('/v1/jobs/abcdef1234567890/artifacts/geometry-qa.json', { method: 'GET' });
   });
 
+  it('forwards auth headers from the job service provider when supplied', async () => {
+    const bytes = new Blob(['{"passed":true}'], { type: 'application/json' });
+    const hash = await sha256BlobHex(bytes);
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      return { ok: true, status: 200, blob: async () => bytes, text: async () => '' };
+    }) as unknown as typeof fetch;
+    const headersProvider = vi.fn(async () => ({
+      Authorization: 'Bearer token.value',
+      'X-Project-ID': '11111111-1111-4111-8111-111111111111',
+    }));
+
+    const result = await downloadVerifiedArtifact(
+      'abcdef1234567890', 'geometry-qa.json', hash, fetchImpl, headersProvider,
+    );
+    expect(result.verified).toBe(true);
+    expect(headersProvider).toHaveBeenCalledTimes(1);
+    expect(calls[0].url).toBe('/v1/jobs/abcdef1234567890/artifacts/geometry-qa.json');
+    expect(calls[0].init).toEqual({
+      method: 'GET',
+      headers: {
+        Authorization: 'Bearer token.value',
+        'X-Project-ID': '11111111-1111-4111-8111-111111111111',
+      },
+    });
+  });
+
   it('rejects a hash mismatch and reports API failures', async () => {
     const bytes = new Blob(['original']);
     const wrong = 'b'.repeat(64);

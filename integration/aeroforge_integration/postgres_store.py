@@ -262,6 +262,23 @@ class PostgresJobStore:
                 (user_id, job_id, tenant_id, project_id),
             )
 
+    def is_project_engineer(self, *, tenant_id: UUID, project_id: UUID, user_id: UUID) -> bool:
+        """Return true only for an engineer/admin member of the tenant project."""
+        if not all(isinstance(value, UUID) for value in (tenant_id, project_id, user_id)):
+            return False
+        with self.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT 1
+                FROM project_members pm
+                JOIN projects p ON p.id=pm.project_id AND p.tenant_id=pm.tenant_id
+                JOIN users u ON u.id=pm.user_id AND u.tenant_id=pm.tenant_id
+                WHERE pm.tenant_id=%s AND pm.project_id=%s AND pm.user_id=%s AND pm.role IN ('engineer', 'admin')
+                """,
+                (tenant_id, project_id, user_id),
+            )
+            return cur.fetchone() is not None
+
     def get_authorized_job(
         self,
         *,
