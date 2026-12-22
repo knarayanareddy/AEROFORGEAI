@@ -30,12 +30,113 @@ multi-tenant job panels.
    capture script's `provenance.json` is a hash inventory, not a signature.
 7. Fill a reviewed copy of `integration/container/image-lock.example.json`,
    including the retained attestation path.
-8. Run the worker rootless with no network, a read-only root, dropped
-   capabilities, seccomp/AppArmor, explicit scratch, and resource quotas.
+8. Run the worker rootless with a read-only root, dropped capabilities,
+   seccomp/AppArmor, explicit scratch, and resource quotas. The worker needs
+   network access to PostgreSQL, the object store, and the Kubernetes API
+   server. It must not run solver subprocesses in its own pod.
 
-The current sandbox has no container runtime, registry, or Linux worker, so this
-step cannot be completed here. The Dockerfile and capture script fail closed
-without the missing identity inputs.
+The current sandbox has no container runtime or registry, so the image build,
+push, and attestation steps cannot be completed here. The Dockerfile and
+capture script fail closed without the missing identity inputs.
+
+## Solver pod architecture
+
+Production worker `main` selects `KubernetesSolverExecutor` through
+`_solver_executor_from_env`. For each claimed attempt, the worker creates one
+namespaced Kubernetes Job, polls it, and deletes it after completion. The Job
+uses the same immutable `AEROFORGE_WORKER_IMAGE` digest as the worker.
+
+The solver Job pod:
+
+- carries `app.kubernetes.io/component: solver-sandbox`;
+- sets `automountServiceAccountToken: false` and `enableServiceLinks: false`;
+- runs as UID/GID `10001`, with a read-only root filesystem, seccomp
+  `RuntimeDefault`, no privilege escalation, and all capabilities dropped;
+- mounts only the shared `aeroforge-work` PersistentVolumeClaim at `/work` and
+  an `emptyDir` at `/tmp`;
+- receives request parameters as environment variables and writes under
+  `/work/jobs/<job-id>/attempt-<attempt>`.
+
+The worker uses the namespaced Role `aeroforge-worker-solver-jobs` for only
+`create`, `delete`, `get`, `list`, and `watch` on `batch/jobs`. It has no pod,
+secret, service-account, or role-binding permissions. The worker ServiceAccount
+mounts a token so it can call the Kubernetes API. The solver pod does not mount
+a token.
+
+`aeroforge-solver-sandbox` denies all ingress and egress for pods with the
+`solver-sandbox` label. `AEROFORGE_SOLVER_NETWORK_DISABLED=true` records this
+solver isolation. It is not a worker-pod network setting: the worker still needs
+DNS, Kubernetes API, PostgreSQL, and object-store access.
+
+The solver Job runs `python -m aeroforge_integration.solver_runner` from the
+runner image. The image contains `/opt/aeroforge/integration/run_wedge_pipeline.sh`
+and `/opt/aeroforge/scripts/build-su2-wedge.py`. The worker passes
+`AEROFORGE_REPO_ROOT=/opt/aeroforge` to the solver Job.
+
+The worker reads solver outputs from the shared claim, uploads the artifact
+bundle to the S3-compatible object store, and then registers metadata in
+PostgreSQL.
+
+## Real-cluster smoke test
+
+Run the smoke test on a staging or review cluster after applying the production
+kustomization with reviewed values and a real ReadWriteMany storage class:
+
+```sh
+python3 scripts/smoke-solver-pod.py --namespace aeroforge
+```
+
+The script needs a kubeconfig that can read the namespace's Deployment,
+ConfigMap, PVC, NetworkPolicies, Role, RoleBinding, and Service objects, manage
+Jobs and Pods, and run `kubectl auth can-i --as` for the worker
+ServiceAccount. The script uses the deployed worker Deployment image and
+ConfigMap; it does not take an image or PVC override.
+
+The smoke test checks:
+
+- the worker Deployment and ConfigMap agree on the shared PVC, `/work` mount,
+  work root, immutable runner image, and solver network flag;
+- the PVC is Bound and supports `ReadWriteMany`;
+- the solver NetworkPolicy selects `solver-sandbox` and denies all ingress and
+  egress, and the default-deny policy exists;
+- a real solver Job has the expected pod spec and completes with SU2 exit 0,
+  while setup and verifier Jobs read and write the same shared PVC and verify
+  the bundle digest, manifest entries, and `NOT_RUN` physics status;
+- a listener Job and client Job with the `solver-sandbox` label cannot connect
+  to each other or to the Kubernetes API Service;
+- the worker ServiceAccount can manage Jobs but cannot manage pods, secrets,
+  service accounts, role bindings, or pod exec;
+- cleanup deletes all smoke Jobs and pods and removes the smoke directory from
+  the shared PVC.
+
+All test Jobs carry a unique `aeroforge.dev/smoke-run` label. The script always
+runs cleanup in a `finally` block, deletes the smoke directory through a
+cleanup Job, and fails if any smoke Job, pod, or directory remains. If cleanup
+cannot run, the script prints manual delete and directory-removal commands.
+
+## Validation limits
+
+These limits apply until a real-cluster run is recorded:
+
+- The `runner-image` CI job builds the runner image and smoke-tests
+  `solver_runner` with Docker. It does not run Kubernetes Jobs.
+- Unit tests and the local fake Kubernetes API server check Job creation,
+  status mapping, and cleanup calls. They do not prove API server authorization
+  or CNI policy enforcement.
+- The local real SU2 run on 2026-12-22 used a local Job API stub, not a kubelet
+  or container runtime. It verified the worker, `KubernetesSolverExecutor`,
+  real PostgreSQL, real MinIO, and the solver bundle. It did not verify Job
+  scheduling, NetworkPolicy, RBAC, or shared-PVC behavior on a cluster.
+- The real-cluster smoke test does not test worker egress to PostgreSQL or the
+  object store, API ingress, artifact upload, backups, OIDC, or physics
+  validation. NetworkPolicy enforcement depends on the cluster CNI. The probe
+  fails if the CNI does not enforce policy.
+- `verification.json` stays `NOT_RUN`. A successful solver exit and a valid
+  bundle are not physics validation.
+
+Do not treat local tests or CI as evidence that the solver pod boundary is
+enforced on a cluster. Record the smoke-test output and the cluster/CNI version
+with the staging deployment evidence.
 
 ## CFD evidence last mile
 
@@ -72,7 +173,7 @@ The repository provides:
 - `integration/aeroforge_integration/postgres_store.py` for tenant/project-scoped
   PostgreSQL operations;
 - `integration/aeroforge_integration/object_store.py` for the content-addressed
-  artifact contract and local test implementation;
+  artifact contract, local test implementation, and S3-compatible store;
 - `openapi/aeroforge-v1.yaml` for the versioned API contract;
 - `integration/aeroforge_integration/production_app.py`, which is deliberately
   unavailable until the durable adapter is enabled.
@@ -100,7 +201,8 @@ Configure:
 - KMS/HSM signing-key reference and rotation procedure;
 - HTTPS ingress with exact origin/CORS/CSRF policy;
 - rate limits, request-size limits, concurrency quotas, and abuse controls;
-- rootless, network-isolated worker execution;
+- rootless, read-only worker execution with reviewed egress, plus a separate
+  no-egress solver pod;
 - audit event retention and alerting;
 - independent threat-model and penetration review.
 
@@ -117,7 +219,8 @@ Before staged rollout, record:
 - cancellation/timeout and failed-run retention tests;
 - backup/restore and disaster-recovery objectives;
 - staging deployment with the same images and configuration shape;
-- a measured Kubernetes worker run;
+- a measured Kubernetes worker and solver-pod run, including the real-cluster
+  smoke test output;
 - a measured Slurm run only if Slurm is part of the supported product;
 - internal pilot, design-partner pilot, and general-availability approvals.
 

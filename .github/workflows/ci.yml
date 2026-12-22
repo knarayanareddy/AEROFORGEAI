@@ -81,7 +81,7 @@ jobs:
       - name: Check shell entrypoints
         run: |
           bash -n integration/run_wedge_pipeline.sh integration/run_wedge_matrix.sh integration/container/capture-provenance.sh
-          python3 -m py_compile scripts/check-container-lock.py scripts/check-production-config.py scripts/check-production-manifests.py
+          python3 -m py_compile scripts/check-container-lock.py scripts/check-production-config.py scripts/check-production-manifests.py scripts/smoke-solver-pod.py
 
   browser-e2e:
     name: Browser worker and fallback (demo and production builds)
