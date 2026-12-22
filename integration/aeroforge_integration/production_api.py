@@ -2,7 +2,9 @@
 
 This is the route layer for the PostgreSQL-backed service. `production_app.py`
 is not wired to it yet; that entrypoint must stay fail-closed until the durable
-adapter, object store, and worker are enabled together after review.
+adapter, object store, and worker are enabled together after review. Job
+submission validates the engine ID and request against the server-side engine
+registry; artifacts are published only from the worker-validated manifest.
 
 Identity mapping is explicit and fail-closed:
 
@@ -24,7 +26,7 @@ import hashlib
 import hmac
 import json
 import re
-from typing import Any, Literal
+from typing import Any
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -32,7 +34,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from .artifact_contract import is_valid_artifact_name
 from .config import Settings, readiness_report
+from .engines import DEFAULT_ENGINE_REGISTRY, EngineRegistry, UnknownEngineError
 from .http_security import (
     FixedWindowRateLimiter,
     RateLimitMiddleware,
@@ -42,7 +46,6 @@ from .http_security import (
 from .object_store import ArtifactStore
 from .oidc import OidcAuthenticator, Principal, authorize_project
 from .postgres_store import (
-    ARTIFACT_NAMES,
     TERMINAL_STATUSES,
     IdempotencyConflict,
     JobCapacityExceeded,
@@ -50,17 +53,13 @@ from .postgres_store import (
 )
 
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
-_ZIP_NAME = "aeroforge-run.zip"
-_ZIP_SIDECAR = "aeroforge-run.zip.sha256"
 PROJECT_HEADER = "X-Project-ID"
 
 
-class WedgeJobRequest(BaseModel):
+class EngineJobSubmission(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    kind: Literal["wedge"]
-    mach: float = Field(gt=1.0, le=10.0, allow_inf_nan=False)
-    theta_deg: float = Field(gt=0.0, le=20.0, allow_inf_nan=False)
-    target_mesh_size_m: float = Field(ge=0.005, le=0.25, allow_inf_nan=False)
+    engine: str = Field(min_length=3, max_length=64)
+    request: dict[str, Any]
 
 
 def _project_ids(principal: Principal) -> frozenset[UUID]:
@@ -193,6 +192,7 @@ def create_production_api_app(
     store: PostgresJobStore,
     authenticator: OidcAuthenticator,
     artifact_store: ArtifactStore,
+    registry: EngineRegistry | None = None,
 ) -> FastAPI:
     if not isinstance(settings, Settings):
         raise TypeError("settings must be a Settings instance")
@@ -204,6 +204,9 @@ def create_production_api_app(
         raise TypeError("authenticator must be an OidcAuthenticator")
     if artifact_store is None or not callable(getattr(artifact_store, "get", None)):
         raise TypeError("artifact_store must implement ArtifactStore")
+    if registry is not None and not isinstance(registry, EngineRegistry):
+        raise TypeError("registry must be an EngineRegistry")
+    engines = registry if registry is not None else DEFAULT_ENGINE_REGISTRY
 
     app = FastAPI(
         title="AeroForge durable production API",
@@ -216,6 +219,7 @@ def create_production_api_app(
     app.state.store = store
     app.state.authenticator = authenticator
     app.state.artifact_store = artifact_store
+    app.state.engines = engines
     app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(RequestSizeLimitMiddleware, max_bytes=settings.request_max_bytes)
     app.add_middleware(
@@ -279,7 +283,7 @@ def create_production_api_app(
 
     @app.post("/v1/jobs", status_code=202, response_model=None)
     def submit_job(
-        payload: WedgeJobRequest,
+        payload: EngineJobSubmission,
         request: Request,
         principal: Principal = Depends(authenticate),
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
@@ -357,15 +361,45 @@ def create_production_api_app(
                 detail={"reason": "role"},
             )
             raise HTTPException(status_code=403, detail="role authorization failed") from exc
-        request_payload = payload.model_dump()
-        canonical = json.dumps(request_payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        try:
+            spec = engines.require(payload.engine)
+        except UnknownEngineError as exc:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="job.submit",
+                outcome="deny",
+                subject=str(project_id),
+                detail={"reason": "engine"},
+            )
+            raise HTTPException(status_code=422, detail="engine is not registered") from exc
+        try:
+            request_payload = spec.validate_request(payload.request)
+        except ValueError as exc:
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="job.submit",
+                outcome="deny",
+                subject=str(project_id),
+                detail={"reason": "invalid_request"},
+            )
+            raise HTTPException(status_code=422, detail=f"invalid job request: {exc}") from exc
+        canonical = json.dumps(
+            {"engine": spec.engine_id, "request": request_payload},
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
         request_sha256 = hashlib.sha256(canonical).hexdigest()
         try:
             receipt = store.submit(
                 tenant_id=tenant_id,
                 project_id=project_id,
                 user_id=user_id,
-                engine="su2-wedge",
+                engine=spec.engine_id,
                 request=request_payload,
                 idempotency_key=idempotency_key,
                 request_sha256=request_sha256,
@@ -696,7 +730,7 @@ def create_production_api_app(
         request: Request,
         principal: Principal = Depends(authenticate),
     ) -> Response:
-        if name not in ARTIFACT_NAMES:
+        if not is_valid_artifact_name(name):
             raise HTTPException(status_code=404, detail="artifact not found")
         tenant_id, user_id = _resolve_identity(store, principal)
         parsed_job_id = _parse_job_id(job_id)
@@ -779,57 +813,6 @@ def create_production_api_app(
                 detail={"name": name, "reason": "integrity"},
             )
             raise HTTPException(status_code=409, detail="artifact bytes failed integrity verification") from exc
-        if name == _ZIP_NAME:
-            try:
-                _, sidecar = _load_artifact_bytes(
-                    store=store,
-                    artifact_store=artifact_store,
-                    tenant_id=tenant_id,
-                    project_id=project_id,
-                    job_id=parsed_job_id,
-                    name=_ZIP_SIDECAR,
-                )
-            except LookupError as exc:
-                _audit(
-                    store,
-                    tenant_id=tenant_id,
-                    principal=principal,
-                    action="artifact.download",
-                    outcome="deny",
-                    subject=str(parsed_job_id),
-                    detail={"name": name, "reason": "checksum_sidecar_missing"},
-                )
-                raise HTTPException(status_code=409, detail="bundle checksum sidecar is missing") from exc
-            except ValueError as exc:
-                _audit(
-                    store,
-                    tenant_id=tenant_id,
-                    principal=principal,
-                    action="artifact.download",
-                    outcome="deny",
-                    subject=str(parsed_job_id),
-                    detail={"name": name, "reason": "checksum_sidecar_integrity"},
-                )
-                raise HTTPException(
-                    status_code=409, detail="bundle checksum sidecar failed integrity verification"
-                ) from exc
-            try:
-                parts = sidecar.decode("ascii").split()
-            except UnicodeDecodeError:
-                parts = []
-            expected = parts[0] if parts else ""
-            actual = hashlib.sha256(data).hexdigest()
-            if not _SHA256_HEX.fullmatch(expected) or not hmac.compare_digest(expected, actual):
-                _audit(
-                    store,
-                    tenant_id=tenant_id,
-                    principal=principal,
-                    action="artifact.download",
-                    outcome="deny",
-                    subject=str(parsed_job_id),
-                    detail={"name": name, "reason": "checksum_mismatch"},
-                )
-                raise HTTPException(status_code=409, detail="bundle hash does not match checksum sidecar")
         sha256 = str(metadata["sha256"])
         _audit(
             store,

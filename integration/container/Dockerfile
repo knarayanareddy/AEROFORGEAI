@@ -21,7 +21,7 @@ ARG SU2_URL=https://github.com/su2code/SU2/releases/download/v8.6.0/SU2_v8.6.0_l
 ARG SU2_SHA256=b306dcb7e76caec54e376542916aae14a32abd6c2f6fa8b871ec10ffe80b41ac
 
 LABEL org.opencontainers.image.title="aeroforge-cad-mesh-runner" \
-      org.opencontainers.image.source="https://github.com/knarayanareddy/AEROFORGEAI-" \
+      org.opencontainers.image.source="https://github.com/knarayanareddy/AEROFORGEAI" \
       org.opencontainers.image.description="Pinned CadQuery 2.5.2 + Gmsh 4.13.1 + SU2 v8.6.0 (OpenMP) runner for the AeroForge CAD/CFD gates. Base digest is supplied by the release image lock." \
       org.opencontainers.image.version="1"
 
@@ -37,6 +37,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # are required by the Gmsh/OCC wheels.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends libgl1 libglu1-mesa libxrender1 libxext6 libsm6 libgomp1 \
+      libxcursor1 libxft2 libxinerama1 libfontconfig1 \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid 10001 aeroforge \
  && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin aeroforge
@@ -68,7 +69,11 @@ PY
 RUN chmod +x /opt/su2/bin/SU2_* /opt/su2/bin/FADO/*.py 2>/dev/null || true
 
 COPY integration/aeroforge_integration /opt/aeroforge/aeroforge_integration
-RUN mkdir -p /work /tmp/aeroforge-home \
+COPY integration/run_wedge_pipeline.sh /opt/aeroforge/integration/run_wedge_pipeline.sh
+COPY scripts/build-su2-wedge.py /opt/aeroforge/scripts/build-su2-wedge.py
+RUN chmod 0755 /opt/aeroforge/integration/run_wedge_pipeline.sh \
+ && chmod 0644 /opt/aeroforge/scripts/build-su2-wedge.py \
+ && mkdir -p /work /tmp/aeroforge-home \
  && chown -R 10001:10001 /work /tmp/aeroforge-home
 USER 10001:10001
 WORKDIR /work

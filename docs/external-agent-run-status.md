@@ -1,5 +1,11 @@
 # External-agent run status — 2026-12-08
 
+> **Historical record — 2026-12-08.** Later branch work replaced the fixed wedge
+> job body with the `{engine, request}` registry envelope, replaced the artifact
+> allowlist with the manifest v2 `published_artifacts` contract, and added the
+> durable route layer, worker loop, S3 adapter, and solver-pod executor. Current
+> scope is in `README.md` and `docs/production-operator-handoff.md`.
+
 **Overall status: BLOCKED.** No overall completion claim is made. WP0, WP1, WP2, WP4
 and WP5 require external dependencies this sandbox cannot supply. WP3's local
 transport milestone was exercised end-to-end through the cockpit UI on loopback
@@ -15,7 +21,7 @@ BLOCKED. Jobs remain `SCAFFOLD`/`NOT_RUN`. WP6 is out of scope by the handoff.
 
 ## Baseline and source state
 
-- Repository: `https://github.com/knarayanareddy/AEROFORGEAI-`
+- Repository: `https://github.com/knarayanareddy/AEROFORGEAI`
 - Confirmed `main` commit: `e67ca03b9beb6753ad125424c246659b38087a2c`
   (`Merge pull request #13 ...`, 2026-12-08 16:59:15 +0100). The handoff text says
   "PR #12 merged"; PR #13 was already merged when work started, so this status
@@ -33,8 +39,8 @@ BLOCKED. Jobs remain `SCAFFOLD`/`NOT_RUN`. WP6 is out of scope by the handoff.
 | `src/hooks/useJobSolve.ts`, `src/hooks/useWedgeSolve.ts` | Offline hook now consumes the shared contract through `WorkerTransport`; the public hook shape and inline fallback are preserved. | WP3.3, WP3.5 |
 | `src/components/phase1/EngineJobPanel.tsx`, `src/components/phase1/WedgeVerificationPanel.tsx` | Opt-in local engine job card, explicitly `SCAFFOLD / NOT_RUN`; server artifact bundle is never rendered as the browser Euler verdict. | WP3.5 |
 | `vite.config.ts` | Same-origin `/v1` proxy for dev and preview; bearer token injected from the operator environment, not from `VITE_*`; proxy fails closed when the token is absent. | WP3.2, WP3.4 |
-| `integration/aeroforge_integration/server.py` | `Idempotency-Key` bound to exact request bytes with replay, `Last-Event-ID` resume support, `response_model=None` for the dual response type. Command, env, cwd and artifact allowlist unchanged. | WP3.2–3.4 |
-| `integration/tests/test_service.py` | Auth, typed DTO rejection, idempotent replay, SSE replay/resume, cancel, 429 capacity, artifact allowlist and unavailable-artifact tests. | WP3.3–3.4 |
+| `integration/aeroforge_integration/server.py` | Local harness only: accepts both the legacy wedge body and the registry envelope for `su2-wedge`, binds `Idempotency-Key` to the exact request bytes, supports replay and `Last-Event-ID`, and validates downloads against the manifest v2 publication contract. | WP3.2–3.4 |
+| `integration/tests/test_service.py` | Auth, typed DTO rejection, registry envelope checks, idempotent replay, SSE replay/resume, cancel, 429 capacity, and unavailable-artifact tests. | WP3.3–3.4 |
 | `integration/aeroforge_integration/unstructured.py`, `integration/tests/test_unstructured.py` | Fail-closed unstructured restart↔mesh topology verification and shock/pressure extraction with synthetic-field tests. Diagnostic only; `physics_verification: NOT_RUN`. | WP1.4, WP1.6 |
 | `integration/README.md`, `docs/execution-plan-from-review.md` | Corrected the "no SU2 binary" contradiction to "no pinned/persistent runner" and documented the new limits. | reporting |
 

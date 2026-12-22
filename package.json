@@ -3,7 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
-  "description": "AeroForge AI — AI-native aerospace design & simulation platform (NL → CAD → CFD → validated design)",
+  "description": "AeroForge AI — validated offline wedge verification cockpit with fail-closed integration foundations",
   "engines": {
     "node": ">=20"
   },

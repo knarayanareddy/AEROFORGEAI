@@ -30,7 +30,7 @@ class PostgresJobStoreTests(unittest.TestCase):
                 with conn.cursor() as cur:
                     cur.execute("DROP SCHEMA public CASCADE")
                     cur.execute("CREATE SCHEMA public")
-        for name in ("001_initial.sql", "002_contract_alignment.sql"):
+        for name in ("001_initial.sql", "002_contract_alignment.sql", "003_generic_engines_and_artifacts.sql"):
             cls.store.migrate(MIGRATIONS / name)
 
     def setUp(self):
@@ -86,7 +86,7 @@ class PostgresJobStoreTests(unittest.TestCase):
                         (self.other_tenant_id, self.other_project_id, self.outsider_id),
                     )
 
-    def submit_job(self, *, tenant_id=None, project_id=None, user_id=None, request=None, idempotency_key=None):
+    def submit_job(self, *, tenant_id=None, project_id=None, user_id=None, request=None, idempotency_key=None, engine="su2-wedge"):
         payload = WEDGE_REQUEST if request is None else request
         request_sha256 = hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()
         key = idempotency_key or hashlib.sha256(f"idem-{uuid4()}".encode("utf-8")).hexdigest()
@@ -94,7 +94,7 @@ class PostgresJobStoreTests(unittest.TestCase):
             tenant_id=tenant_id or self.tenant_id,
             project_id=project_id or self.project_id,
             user_id=user_id or self.engineer_id,
-            engine="su2-wedge",
+            engine=engine,
             request=payload,
             idempotency_key=key,
             request_sha256=request_sha256,
@@ -123,9 +123,10 @@ class PostgresJobStoreTests(unittest.TestCase):
         state = self.store.get_authorized_job(
             tenant_id=self.tenant_id, job_id=receipt.id, user_id=self.engineer_id,
         )
-        self.assertEqual(set(state), {"id", "status", "request", "created", "updated", "error"})
+        self.assertEqual(set(state), {"id", "status", "engine", "request", "created", "updated", "error"})
         self.assertEqual(state["id"], str(receipt.id))
         self.assertEqual(state["status"], "queued")
+        self.assertEqual(state["engine"], "su2-wedge")
         self.assertEqual(state["request"], WEDGE_REQUEST)
         self.assertIsInstance(state["created"], float)
         self.assertIsInstance(state["updated"], float)
@@ -147,6 +148,17 @@ class PostgresJobStoreTests(unittest.TestCase):
         self.assertEqual(events[0]["data"], {})
         self.assertIsInstance(events[0]["created"], float)
         self.assertEqual(self.store.count_active_jobs(self.tenant_id), 1)
+
+    def test_registry_engine_ids_are_stored_and_malformed_ids_are_rejected(self):
+        receipt = self.submit_job(engine="cad-step-v1", request={"part_id": "wing-01"})
+        state = self.store.get_authorized_job(
+            tenant_id=self.tenant_id, job_id=receipt.id, user_id=self.engineer_id,
+        )
+        self.assertEqual(state["engine"], "cad-step-v1")
+        self.assertEqual(state["request"], {"part_id": "wing-01"})
+        with self.assertRaisesRegex(ValueError, "engine id is invalid"):
+            self.submit_job(engine="Bad Engine")
+        self.assertEqual(self.store.claim_next("worker-a")["engine"], "cad-step-v1")
 
     def test_submit_capacity_limit_is_enforced_and_released(self):
         first = self.submit_job()
@@ -353,7 +365,10 @@ class PostgresJobStoreTests(unittest.TestCase):
             name="aeroforge-run.zip",
         ))
         self.assertIsNone(self.store.get_artifact(
-            tenant_id=self.tenant_id, project_id=self.project_id, job_id=receipt.id, name="secret.txt",
+            tenant_id=self.tenant_id, project_id=self.project_id, job_id=receipt.id, name="never-registered.bin",
+        ))
+        self.assertIsNone(self.store.get_artifact(
+            tenant_id=self.tenant_id, project_id=self.project_id, job_id=receipt.id, name="../escape",
         ))
 
         import psycopg
@@ -382,17 +397,40 @@ class PostgresJobStoreTests(unittest.TestCase):
             media_type="application/zip",
         )
         self.assertEqual(shared["sha256"], sha)
+        custom = self.store.register_artifact(
+            tenant_id=self.tenant_id,
+            project_id=self.project_id,
+            job_id=second.id,
+            name="model.step",
+            object_key=object_key,
+            sha256=sha,
+            bytes=12,
+            media_type="model/step",
+        )
+        self.assertEqual(custom["name"], "model.step")
+        self.assertEqual(custom["media_type"], "model/step")
 
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "artifact name is invalid"):
             self.store.register_artifact(
                 tenant_id=self.tenant_id,
                 project_id=self.project_id,
                 job_id=receipt.id,
-                name="secret.txt",
+                name="../secret",
                 object_key=object_key,
                 sha256=sha,
                 bytes=12,
                 media_type="application/zip",
+            )
+        with self.assertRaisesRegex(ValueError, "media type is invalid"):
+            self.store.register_artifact(
+                tenant_id=self.tenant_id,
+                project_id=self.project_id,
+                job_id=receipt.id,
+                name="model.step",
+                object_key=object_key,
+                sha256=sha,
+                bytes=12,
+                media_type="not a media type",
             )
         with self.assertRaises(ValueError):
             self.store.register_artifact(

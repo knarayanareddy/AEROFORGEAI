@@ -30,12 +30,103 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: aeroforge-worker-no-egress
+  name: aeroforge-api-egress
+  namespace: aeroforge
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: api
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        # Replace with every reviewed PostgreSQL endpoint CIDR. The documentation
+        # range below is reserved for examples; replace it before rollout.
+        - ipBlock:
+            cidr: 192.0.2.0/24 # REPLACE_WITH: reviewed PostgreSQL CIDR list
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        # Replace with every reviewed object-store endpoint CIDR. The documentation
+        # range below is reserved for examples; replace it before rollout.
+        - ipBlock:
+            cidr: 198.51.100.0/24 # REPLACE_WITH: reviewed object-store CIDR list
+      ports:
+        - protocol: TCP
+          port: 443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aeroforge-worker-egress
   namespace: aeroforge
 spec:
   podSelector:
     matchLabels:
       app.kubernetes.io/component: worker
   policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        # Replace with every reviewed Kubernetes API server endpoint CIDR and
+        # port. The documentation range below is reserved for examples.
+        - ipBlock:
+            cidr: 203.0.113.0/24 # REPLACE_WITH: reviewed Kubernetes API server CIDR list
+      ports:
+        - protocol: TCP
+          port: 443
+    - to:
+        # Replace with every reviewed PostgreSQL endpoint CIDR. The documentation
+        # range below is reserved for examples; replace it before rollout.
+        - ipBlock:
+            cidr: 192.0.2.0/24 # REPLACE_WITH: reviewed PostgreSQL CIDR list
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        # Replace with every reviewed object-store endpoint CIDR. The documentation
+        # range below is reserved for examples; replace it before rollout.
+        - ipBlock:
+            cidr: 198.51.100.0/24 # REPLACE_WITH: reviewed object-store CIDR list
+      ports:
+        - protocol: TCP
+          port: 443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aeroforge-solver-sandbox
+  namespace: aeroforge
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: solver-sandbox
+  policyTypes: [Ingress, Egress]
+  # Worker-created solver Job pods carry this label and use the shared work
+  # volume only. They have no service account token, ingress, or egress.
   ingress: []
   egress: []

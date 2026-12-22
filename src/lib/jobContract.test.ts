@@ -4,6 +4,7 @@ import {
   JOB_EVENT_SCHEMA_VERSION,
   isJobEventV1,
   isTerminalStatusV1,
+  isServerEngineJobV1,
   parseArtifactDescriptor,
   parseJobError,
   parseJobState,
@@ -57,25 +58,53 @@ describe('versioned job contract', () => {
     expect(parseSubmitReceipt({ id: 'abc123456', status: 'queued', events_url: 'http://localhost:8000/v1/jobs/a/events' })).toBeNull();
   });
 
-  it('accepts only known job states and terminal states', () => {
+  it('accepts only known job states with a valid engine id and terminal states', () => {
     expect(parseJobState({
-      id: 'a', status: 'running', request: {}, created: 1, updated: 2, error: null,
-    })).toMatchObject({ id: 'a', status: 'running' });
-    expect(parseJobState({ id: 'a', status: 'exploded', request: {}, created: 1, updated: 2 })).toBeNull();
+      id: 'a', status: 'running', engine: 'su2-wedge', request: {}, created: 1, updated: 2, error: null,
+    })).toMatchObject({ id: 'a', status: 'running', engine: 'su2-wedge' });
+    expect(parseJobState({
+      id: 'a', status: 'queued', engine: 'cad-step-v1', request: {}, created: 1, updated: 2, error: null,
+    })).toMatchObject({ id: 'a', engine: 'cad-step-v1' });
+    expect(parseJobState({
+      id: 'a', status: 'exploded', engine: 'su2-wedge', request: {}, created: 1, updated: 2,
+    })).toBeNull();
+    expect(parseJobState({
+      id: 'a', status: 'queued', engine: 'Bad Engine', request: {}, created: 1, updated: 2, error: null,
+    })).toBeNull();
+    expect(parseJobState({ id: 'a', status: 'queued', request: {}, created: 1, updated: 2, error: null })).toBeNull();
     expect(isTerminalStatusV1('succeeded')).toBe(true);
     expect(isTerminalStatusV1('running')).toBe(false);
   });
 
-  it('requires an exact artifact descriptor, including a 64-hex digest', () => {
+  it('parses manifest-declared artifact descriptors and fails closed on bad entries', () => {
     const sha = 'a'.repeat(64);
+    const artifacts = [
+      { name: 'manifest.json', media_type: 'application/json', bytes: 12, sha256: sha },
+      { name: 'model.step', media_type: 'model/step', bytes: 99, sha256: sha },
+    ];
+    expect(parseArtifactDescriptor({ manifest: 'manifest.json', artifacts }))
+      .toEqual({ manifest: 'manifest.json', artifacts });
+    expect(parseArtifactDescriptor({ manifest: 'other.json', artifacts })).toBeNull();
+    expect(parseArtifactDescriptor({ manifest: 'manifest.json', artifacts: [] })).toBeNull();
+    expect(parseArtifactDescriptor({ manifest: 'manifest.json', bundle: 'aeroforge-run.zip', bundle_sha256: sha })).toBeNull();
     expect(parseArtifactDescriptor({
-      manifest: 'manifest.json', bundle: 'aeroforge-run.zip', bundle_sha256: sha,
-    })).toEqual({ manifest: 'manifest.json', bundle: 'aeroforge-run.zip', bundle_sha256: sha });
-    expect(parseArtifactDescriptor({
-      manifest: 'other.json', bundle: 'aeroforge-run.zip', bundle_sha256: sha,
+      manifest: 'manifest.json',
+      artifacts: [{ name: '../escape', media_type: 'text/plain', bytes: 1, sha256: sha }],
     })).toBeNull();
     expect(parseArtifactDescriptor({
-      manifest: 'manifest.json', bundle: 'aeroforge-run.zip', bundle_sha256: 'abc',
+      manifest: 'manifest.json',
+      artifacts: [{ name: 'report.json', media_type: 'application/json', bytes: -1, sha256: sha }],
+    })).toBeNull();
+    expect(parseArtifactDescriptor({
+      manifest: 'manifest.json',
+      artifacts: [{ name: 'report.json', media_type: 'application/json', bytes: 1, sha256: 'abc' }],
+    })).toBeNull();
+    expect(parseArtifactDescriptor({
+      manifest: 'manifest.json',
+      artifacts: [
+        { name: 'report.json', media_type: 'application/json', bytes: 1, sha256: sha },
+        { name: 'report.json', media_type: 'application/json', bytes: 1, sha256: sha },
+      ],
     })).toBeNull();
   });
 
@@ -83,6 +112,8 @@ describe('versioned job contract', () => {
     expect(parseJobError({ detail: 'bad request' })).toEqual({ status: 'server_error', detail: 'bad request' });
     expect(parseJobError({ error: { status: 'not_found', detail: 'job not found' } }))
       .toEqual({ status: 'not_found', detail: 'job not found' });
+    expect(parseJobError({ detail: [{ msg: 'field required' }, { msg: 'bad range' }] }))
+      .toEqual({ status: 'server_error', detail: 'field required; bad range' });
     expect(parseJobError(null).status).toBe('server_error');
   });
 
@@ -92,12 +123,23 @@ describe('versioned job contract', () => {
       parameters: { kind: 'wedge', mach: 5.5, theta_deg: 10, target_mesh_size_m: 0.04 },
     };
     expect(toServerBody(su2 as Extract<JobRequestV1, { engine: 'su2-wedge' }>)).toEqual({
-      kind: 'wedge', mach: 5.5, theta_deg: 10, target_mesh_size_m: 0.04,
+      engine: 'su2-wedge',
+      request: { kind: 'wedge', mach: 5.5, theta_deg: 10, target_mesh_size_m: 0.04 },
+    });
+    const custom: JobRequestV1 = {
+      schema: JOB_CONTRACT_VERSION,
+      engine: 'cad-step-v1',
+      parameters: { part_id: 'wing-01' },
+    };
+    expect(isServerEngineJobV1(custom)).toBe(true);
+    expect(toServerBody(custom as { schema: 1; engine: string; parameters: Record<string, unknown> })).toEqual({
+      engine: 'cad-step-v1', request: { part_id: 'wing-01' },
     });
     const browser: JobRequestV1 = {
       schema: JOB_CONTRACT_VERSION, engine: 'browser-euler',
       parameters: { mach: 5.5, altitudeM: 27_000, wedgeAngleDeg: 10, materialId: 'c-c' },
     };
+    expect(isServerEngineJobV1(browser)).toBe(false);
     const payload = toWorkerRequest(browser as Extract<JobRequestV1, { engine: 'browser-euler' }>);
     expect(payload).not.toHaveProperty('onSolveProgress');
     expect(payload).not.toHaveProperty('engine');

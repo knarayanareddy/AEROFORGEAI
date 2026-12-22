@@ -2,6 +2,16 @@
 
 **Status date:** 2026-12-08
 
+> **Update 2026-12-22:** This is the historical plan baseline. Later work added
+> the durable PostgreSQL route layer and worker loop, S3-compatible object
+> store, isolated solver-pod executor, server-side engine registry
+> (`engines.py`), multi-engine `{engine, request}` schema, and manifest-driven
+> artifact contract (`artifact_contract.py`, manifest schema
+> `aeroforge.run-bundle.v2`). Only `su2-wedge` is registered. `production_app.py`
+> remains fail-closed; the real-cluster solver-pod smoke run and external
+> CAD/CFD engine integration remain open. Current scope is in `README.md` and
+> `docs/production-operator-handoff.md`.
+
 **Baseline:** PR #12 is merged. The production browser-worker failure was fixed by keeping callback functions out of structured-clone worker events; the regression test and production browser CI pass. This plan covers the remaining execution, validation, deployment, and due-diligence gates. It does not upgrade any existing result's provenance.
 
 ## Goal and completion rule
@@ -66,7 +76,7 @@ LLM, RAG, and optimization remain optional later capabilities. They are not prer
 
 ### 3. Connect the proven job path to the cockpit, then harden for deployment
 
-**Current state:** A local, bearer-protected, single-user FastAPI/SQLite harness and contract tests exist. The React cockpit is not connected to it. The API is not production-ready.
+**Current state (updated 2026-12-22):** The local bearer-protected single-user FastAPI/SQLite harness and shared typed job contract remain in place. The cockpit's opt-in engine panel uses the same `{engine, request}` contract and manifest-driven artifact descriptor for `su2-wedge`. Durable PostgreSQL routes, OIDC/RBAC, worker loop, object store, and solver-pod contracts exist behind a fail-closed `production_app.py` and explicit worker enable flag, but are not wired for production traffic and have not passed a real-cluster smoke test. External engines are not integrated; only `su2-wedge` is registered.
 
 **3A — Local transport integration (after Workstream 1 passes)**
 

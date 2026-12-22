@@ -37,7 +37,7 @@ class Settings:
     worker_image: str = ""
     worker_image_digest: str = ""
     signing_key_ref: str = ""
-    network_disabled: bool = False
+    solver_network_disabled: bool = False
     worker_rootless: bool = False
     worker_read_only_root: bool = False
     worker_seccomp_profile: str = ""
@@ -62,7 +62,7 @@ class Settings:
             worker_image=os.getenv("AEROFORGE_WORKER_IMAGE", ""),
             worker_image_digest=os.getenv("AEROFORGE_WORKER_IMAGE_DIGEST", ""),
             signing_key_ref=os.getenv("AEROFORGE_SIGNING_KEY_REF", ""),
-            network_disabled=os.getenv("AEROFORGE_WORKER_NETWORK_DISABLED", "false").lower() == "true",
+            solver_network_disabled=os.getenv("AEROFORGE_SOLVER_NETWORK_DISABLED", "false").lower() == "true",
             worker_rootless=os.getenv("AEROFORGE_WORKER_ROOTLESS", "false").lower() == "true",
             worker_read_only_root=os.getenv("AEROFORGE_WORKER_READ_ONLY_ROOT", "false").lower() == "true",
             worker_seccomp_profile=os.getenv("AEROFORGE_WORKER_SECCOMP_PROFILE", ""),
@@ -116,8 +116,8 @@ def production_findings(settings: Settings) -> list[str]:
         findings.append("worker image digest must be an immutable sha256 digest")
     if not _is_kms_reference(settings.signing_key_ref):
         findings.append("signing key must be referenced through an approved KMS/HSM secret reference")
-    if not settings.network_disabled:
-        findings.append("worker network isolation is not enabled")
+    if not settings.solver_network_disabled:
+        findings.append("solver network isolation is not enabled")
     if not settings.worker_rootless:
         findings.append("worker rootless execution is not enabled")
     if not settings.worker_read_only_root:
@@ -148,7 +148,7 @@ def readiness_report(settings: Settings | None = None) -> dict[str, object]:
             "durable_artifacts": _is_content_addressed_store(settings.artifact_store_url),
             "oidc": bool(settings.oidc_issuer and settings.oidc_audience and settings.oidc_jwks_file),
             "immutable_worker": is_immutable_digest(settings.worker_image_digest),
-            "sandbox": settings.network_disabled and settings.worker_rootless and settings.worker_read_only_root and bool(settings.worker_seccomp_profile),
+            "sandbox": settings.solver_network_disabled and settings.worker_rootless and settings.worker_read_only_root and bool(settings.worker_seccomp_profile),
         },
     }
 
