@@ -170,11 +170,16 @@ export function saveBlob(blob: Blob, name: string): void {
  * its SHA-256 against the descriptor. Throws with a readable message on API
  * failure, missing browser hashing support, or a hash mismatch.
  */
+export type ArtifactHeadersProvider = () =>
+  | Promise<Record<string, string>>
+  | Record<string, string>;
+
 export async function downloadVerifiedArtifact(
   jobId: string,
   name: string,
   expectedSha256: string,
   fetchImpl: typeof fetch = fetch,
+  headersProvider?: ArtifactHeadersProvider,
 ): Promise<VerifiedArtifact> {
   if (typeof jobId !== 'string' || !JOB_ID_PATTERN.test(jobId)) {
     throw new Error('Job id is invalid.');
@@ -186,7 +191,12 @@ export async function downloadVerifiedArtifact(
     throw new Error('Expected artifact SHA-256 is invalid.');
   }
   const url = `/v1/jobs/${encodeURIComponent(jobId)}/artifacts/${encodeURIComponent(name)}`;
-  const response = await fetchImpl(url, { method: 'GET' });
+  const init: RequestInit = { method: 'GET' };
+  if (headersProvider) {
+    const headers = await headersProvider();
+    if (Object.keys(headers).length > 0) init.headers = headers;
+  }
+  const response = await fetchImpl(url, init);
   if (!response.ok) {
     let detail = '';
     try {

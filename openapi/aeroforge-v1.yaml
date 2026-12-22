@@ -67,10 +67,14 @@ paths:
       operationId: parseCadIntent
       tags: [jobs]
       description: |
-        Local-harness helper that parses a deterministic natural-language prompt
-        into a validated `CadRequest` using the built-in parser. It never calls
-        an LLM or executes generated code. This endpoint is not exposed by the
-        production API.
+        Parses a deterministic natural-language prompt into a validated
+        `CadRequest` using the built-in parser. It never calls an LLM or
+        executes generated code. Available in the local harness and the durable
+        production API. The production route requires an OIDC bearer token, an
+        `X-Project-ID` header matching the token's single project, an
+        engineer/admin token role, and an engineer/admin project membership row.
+      parameters:
+        - $ref: '#/components/parameters/ProjectScope'
       requestBody:
         required: true
         content:
@@ -84,7 +88,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CadIntentResult'
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '422': { $ref: '#/components/responses/ValidationError' }
   /v1/jobs/{jobId}:
     parameters:

@@ -295,6 +295,100 @@ class ProductionApiTests(unittest.TestCase):
             cur.execute("SELECT count(*) AS count FROM jobs")
             self.assertEqual(cur.fetchone()["count"], 0)
 
+    def test_cad_intent_requires_oidc_project_role_and_membership(self):
+        prompt = "make a 2D wedge with a 11 degree ramp"
+        no_auth = self.client.post("/v1/cad/intent", json={"prompt": prompt})
+        self.assertEqual(no_auth.status_code, 401)
+        self.assertEqual(no_auth.headers.get("www-authenticate"), "Bearer")
+
+        missing_scope = self.client.post(
+            "/v1/cad/intent",
+            json={"prompt": prompt},
+            headers={"Authorization": f"Bearer {self.engineer_token}"},
+        )
+        self.assertEqual(missing_scope.status_code, 400)
+        self.assertIn(PROJECT_HEADER, missing_scope.json()["detail"])
+
+        viewer = self.client.post(
+            "/v1/cad/intent",
+            json={"prompt": prompt},
+            headers=self.headers(self.viewer_token),
+        )
+        self.assertEqual(viewer.status_code, 403)
+        self.assertEqual(viewer.json()["detail"], "role authorization failed")
+
+        viewer_as_engineer = self.make_token(subject="view-sub", roles=("engineer",))
+        viewer_membership = self.client.post(
+            "/v1/cad/intent",
+            json={"prompt": prompt},
+            headers=self.headers(viewer_as_engineer),
+        )
+        self.assertEqual(viewer_membership.status_code, 403)
+        self.assertIn("engineer/admin member", viewer_membership.json()["detail"])
+
+        mismatch = self.client.post(
+            "/v1/cad/intent",
+            json={"prompt": prompt},
+            headers=self.headers(project_id=self.other_project_id),
+        )
+        self.assertEqual(mismatch.status_code, 403)
+        self.assertIn(PROJECT_HEADER, mismatch.json()["detail"])
+
+        outsider = self.client.post(
+            "/v1/cad/intent",
+            json={"prompt": prompt},
+            headers=self.headers(self.outsider_token, project_id=self.project_id),
+        )
+        self.assertEqual(outsider.status_code, 403)
+
+        no_project = self.make_token(projects=[])
+        two_projects = self.make_token(projects=[self.project_id, uuid4()])
+        for token in (no_project, two_projects):
+            response = self.client.post(
+                "/v1/cad/intent",
+                json={"prompt": prompt},
+                headers=self.headers(token),
+            )
+            self.assertEqual(response.status_code, 403)
+            self.assertIn("exactly one project", response.json()["detail"])
+
+        success = self.client.post(
+            "/v1/cad/intent",
+            json={"prompt": prompt},
+            headers=self.headers(),
+        )
+        self.assertEqual(success.status_code, 200)
+        body = success.json()
+        self.assertEqual(body["schema"], "aeroforge.cad-intent.v1")
+        self.assertEqual(body["request"]["schema"], "aeroforge.cad-request.v1")
+        self.assertEqual(body["request"]["template"], "wedge-2d")
+        self.assertEqual(body["request"]["parameters"]["theta_deg"], 11.0)
+
+        invalid = self.client.post(
+            "/v1/cad/intent",
+            json={"prompt": "make a cup of coffee"},
+            headers=self.headers(),
+        )
+        self.assertEqual(invalid.status_code, 422)
+        extra_field = self.client.post(
+            "/v1/cad/intent",
+            json={"prompt": prompt, "extra": True},
+            headers=self.headers(),
+        )
+        self.assertEqual(extra_field.status_code, 422)
+
+        intent_audit = [row for row in self.audit_rows() if row["action"] == "cad.intent.parse"]
+        deny_reasons = {
+            row["detail"].get("reason") for row in intent_audit if row["outcome"] == "deny"
+        }
+        self.assertTrue({"project_header", "project_scope", "project_header_mismatch", "role", "membership", "invalid_prompt"} <= deny_reasons)
+        allow_rows = [row for row in intent_audit if row["outcome"] == "allow"]
+        self.assertEqual(len(allow_rows), 1)
+        self.assertEqual(allow_rows[0]["detail"], {"template": "wedge-2d"})
+        with self.store.connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT count(*) AS count FROM jobs")
+            self.assertEqual(cur.fetchone()["count"], 0)
+
     def test_submit_replay_conflict_and_audit(self):
         key = self.new_key()
         first = self.submit(key=key)

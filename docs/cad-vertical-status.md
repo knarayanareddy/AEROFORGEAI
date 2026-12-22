@@ -127,6 +127,14 @@ general-purpose CAD.
   `docs/cad-studio-research.md`. The GPL-3.0 web bundle is 104 MB zipped with a
   223 MB WASM file; it was not bundled. The original Studio borrows the useful
   command-bus and host-API pattern.
+- **Same-origin job service wiring (2026-12-22):** the production API now
+  exposes authenticated `POST /v1/cad/intent` with OIDC bearer, single-project
+  `X-Project-ID`, engineer/admin role, and PostgreSQL project-membership checks
+  plus audit events. The CAD Job, Geometry, and Export panels use a shared
+  host adapter (`window.aeroforgeJobService`) in `src/lib/jobService.ts`; the
+  production build fails closed and disables CAD job actions when no adapter is
+  supplied, while the demo build keeps the local dev proxy. Deployment steps,
+  proxy routing, and gates are in `docs/same-origin-job-service.md`.
 
 ## Pending or unverified
 
@@ -142,6 +150,11 @@ general-purpose CAD.
 - The natural-language parser is deterministic and covers the documented
 template grammar only. CAD Studio prompt parsing is local-browser deterministic;
 no LLM is called and no model-written code runs.
+- A deployed OIDC identity provider, same-origin reverse proxy, and configured
+  host adapter have not been exercised in this sandbox. The adapter and backend
+  authorization are covered by unit and PostgreSQL API tests; a staging browser
+  check must follow `docs/same-origin-job-service.md` before claiming external
+  CAD jobs work in a deployed environment.
 - OpenCADStudio is not included. Publishing a GPL-3.0 OpenCADStudio bundle would
   need a separate license and size decision.
 

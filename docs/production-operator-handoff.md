@@ -16,8 +16,13 @@ It exposes Mission Control, Wedge Verification, CAD Studio, Geometry, and Export
 CAD Studio sketching, deterministic prompt/JSON agent control, and DXF/SVG/JSON
 exports run locally in the browser. The static release does not execute external
 CAD/CFD/FEA engines; the CAD job panel downloads artifacts only when a
-same-origin job service is connected and the SHA-256 matches the manifest. It
-does not expose retrieval, optimization, or multi-tenant job panels.
+same-origin job service is connected and the SHA-256 matches the manifest. The
+browser wiring, OIDC host adapter, authenticated `/v1/cad/intent` route, and
+deployment gates are documented in
+[`docs/same-origin-job-service.md`](same-origin-job-service.md). Without a host
+adapter the production panel shows `Job service unavailable` and disables job
+actions. It does not expose retrieval, optimization, or multi-tenant job
+panels.
 
 ## Engine runner last mile
 
@@ -245,6 +250,10 @@ Before enabling it:
    typed transport contract synchronized by CI.
 5. Run restart, idempotency, retry, cancellation, heartbeat, duplicate-worker,
    quota, and cross-tenant tests against staging.
+6. Wire the browser panels through the same-origin route and host OIDC adapter
+   in [`docs/same-origin-job-service.md`](same-origin-job-service.md); confirm
+   `/v1/cad/intent` and `/v1/jobs` enforce OIDC, project scope, and membership
+   before enabling the panels for pilot users.
 
 ## Identity and security last mile
 

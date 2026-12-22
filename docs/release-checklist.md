@@ -49,9 +49,16 @@ curl -sI http://127.0.0.1:4174/ | grep -i content-security-policy
    - CAD Studio draws a rectangle from the prompt box, saves the sketch, and
      Geometry/Export show the real sketch;
    - CAD Studio DXF, SVG, and JSON downloads work in the browser;
+   - without host job-service wiring, CAD Job shows `Job service unavailable`
+     and its job actions are disabled (expected fail-closed behavior);
    - Wedge Verification runs and reaches the exit-criterion message, with no
      worker fallback warning;
    - the browser console has no CSP errors.
+
+   To enable external CadQuery/Gmsh jobs in a deployed environment, follow
+   [`docs/same-origin-job-service.md`](same-origin-job-service.md) for the host
+   OIDC adapter, same-origin `/v1` route, and required authorization/isolation
+   gates before claiming job execution works.
 4. State the scope boundary from `docs/adr-002-cad-studio-v2.md` on the download
    page or in the release notes: browser-local CAD sketch workspace and wedge
    benchmark; no external engine execution in the static release, no certified

@@ -153,6 +153,7 @@ describe('CAD job panel', () => {
     expect(text).toContain('STEP QA waiting for job artifacts');
     expect(text).toContain('Mesh gate waiting for job artifacts');
     expect(text).toContain('Submit CAD job');
+    expect(text).toContain('local dev proxy');
     expect(text).not.toContain('hash verified');
   });
 });

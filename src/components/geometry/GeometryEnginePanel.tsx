@@ -4,6 +4,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Box, CheckCircle, ChevronRight, Layers, RefreshCw } from 'lucide-react';
 import { ProvenanceChip } from '@aeroforge-provenance';
+import { jobServiceAuthHeaders } from '../../lib/jobService';
 import { CADArtifactViewer } from '../cad/CADArtifactViewer';
 import {
   arcPoint,
@@ -282,7 +283,7 @@ const GeometryEnginePanel: React.FC<GeometryEnginePanelProps> = ({ onOpenStudio 
       const entry = entryFor(name);
       if (!entry) return [{ state: 'missing' }, null];
       try {
-        const artifact = await downloadVerifiedArtifact(latestJob.jobId, entry.name, entry.sha256);
+        const artifact = await downloadVerifiedArtifact(latestJob.jobId, entry.name, entry.sha256, fetch, jobServiceAuthHeaders);
         const parsed = parse(JSON.parse(await artifact.blob.text()) as unknown);
         if (!parsed) return [{ state: 'error', error: `${name} has an unexpected format.` }, null];
         return [{ state: 'loaded', value: parsed }, null];
@@ -308,7 +309,7 @@ const GeometryEnginePanel: React.FC<GeometryEnginePanelProps> = ({ onOpenStudio 
       const stlEntry = entryFor('part.stl');
       if (stlEntry) {
         try {
-          const artifact = await downloadVerifiedArtifact(latestJob.jobId, stlEntry.name, stlEntry.sha256);
+          const artifact = await downloadVerifiedArtifact(latestJob.jobId, stlEntry.name, stlEntry.sha256, fetch, jobServiceAuthHeaders);
           const parsed = parseStl(await artifact.blob.arrayBuffer());
           if (!cancelled) setStl(parsed);
         } catch (error) {

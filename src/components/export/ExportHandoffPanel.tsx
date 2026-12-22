@@ -4,6 +4,7 @@
 import React, { useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle, Download, FileText, Package } from 'lucide-react';
 import { ProvenanceChip } from '@aeroforge-provenance';
+import { jobServiceAuthHeaders } from '../../lib/jobService';
 import {
   exportSketchDxf,
   exportSketchJson,
@@ -119,7 +120,7 @@ const ExportHandoffPanel: React.FC = () => {
     setJobServiceError(null);
     setBusyKey(`job-${name}`);
     try {
-      const artifact = await downloadVerifiedArtifact(latestJob.jobId, name, sha256);
+      const artifact = await downloadVerifiedArtifact(latestJob.jobId, name, sha256, fetch, jobServiceAuthHeaders);
       saveBlob(artifact.blob, artifact.name);
       setActionNote(`${artifact.name} · ${formatBytes(artifact.blob.size)} · sha256 ${artifact.sha256.slice(0, 16)}… · manifest hash verified`);
     } catch (error) {

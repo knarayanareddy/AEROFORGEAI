@@ -71,6 +71,8 @@ test('production build serves CSP headers and runs the worker under them', async
   await nav.getByRole('button', { name: /CAD Studio/ }).click();
   await expect(page.getByTestId('cad-studio-panel')).toBeVisible();
   await expect(page.getByTestId('cad-job-panel')).toBeVisible();
+  await expect(page.getByTestId('cad-job-service-state')).toContainText('Job service unavailable');
+  await expect(page.getByTestId('cad-submit')).toBeDisabled();
   await page.getByTestId('cad-studio-prompt').fill('rectangle 120 x 80 at 10, 20');
   await page.getByTestId('cad-studio-run-prompt').click();
   await expect(page.getByTestId('cad-studio-status')).toContainText('applied 1 operation');
