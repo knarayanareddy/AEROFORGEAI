@@ -1,11 +1,12 @@
 """Local contract tests for the authenticated durable API and worker flow.
 
-These tests run without PostgreSQL, S3, Kubernetes, or a real OIDC provider.
+Most tests run without PostgreSQL, S3, Kubernetes, or a real OIDC provider.
 They use an in-memory PostgresJobStore subclass, a temporary JWKS file, a
 local content-addressed artifact store, and a fake solver executor. They verify
 the production_app enable gate, OIDC authentication, su2-wedge job submission,
 worker claim/execution/artifact publication, authorized reads, and fail-closed
-behavior.
+behavior. When ``AEROFORGE_TEST_POSTGRES_DSN`` is set, an additional contract
+test runs the same production_app flow with a real PostgresJobStore and worker.
 """
 from __future__ import annotations
 
@@ -57,6 +58,8 @@ WEDGE_REQUEST = {
     "target_mesh_size_m": 0.04,
 }
 PAYLOAD = {"engine": "su2-wedge", "request": WEDGE_REQUEST}
+DSN = os.getenv("AEROFORGE_TEST_POSTGRES_DSN", "")
+MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
 
 
 class _ReadyCursor:
@@ -811,6 +814,247 @@ class ProductionAppContractTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as context:
                 main()
         self.assertIn("durable worker loop is disabled", str(context.exception))
+
+
+@unittest.skipUnless(
+    DSN,
+    "set AEROFORGE_TEST_POSTGRES_DSN to run real PostgreSQL production_app tests",
+)
+class ProductionAppPostgresContractTests(unittest.TestCase):
+    """Run the authenticated su2-wedge flow with real PostgreSQL and the worker."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.store = PostgresJobStore(DSN)
+        with cls.store.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute("DROP SCHEMA public CASCADE")
+                    cur.execute("CREATE SCHEMA public")
+        for name in (
+            "001_initial.sql",
+            "002_contract_alignment.sql",
+            "003_generic_engines_and_artifacts.sql",
+        ):
+            cls.store.migrate(MIGRATIONS / name)
+
+    def setUp(self):
+        with self.store.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "TRUNCATE audit_events, artifacts, job_events, idempotency_keys, jobs, "
+                        "project_members, projects, users, tenants RESTART IDENTITY CASCADE"
+                    )
+        self.tenant_id = uuid4()
+        self.project_id = uuid4()
+        self.engineer_id = uuid4()
+        self.viewer_id = uuid4()
+        with self.store.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO tenants(id, external_subject, name) VALUES (%s,%s,%s)",
+                        (self.tenant_id, "tenant-a", "tenant-a"),
+                    )
+                    for user_id, subject, roles in (
+                        (self.engineer_id, "eng-sub", ["engineer"]),
+                        (self.viewer_id, "view-sub", ["viewer"]),
+                    ):
+                        cur.execute(
+                            "INSERT INTO users(id, tenant_id, subject, roles) VALUES (%s,%s,%s,%s)",
+                            (user_id, self.tenant_id, subject, roles),
+                        )
+                    cur.execute(
+                        "INSERT INTO projects(id, tenant_id, name, created_by) VALUES (%s,%s,%s,%s)",
+                        (self.project_id, self.tenant_id, "project-a", self.engineer_id),
+                    )
+                    for user_id, role in (
+                        (self.engineer_id, "engineer"),
+                        (self.viewer_id, "viewer"),
+                    ):
+                        cur.execute(
+                            "INSERT INTO project_members(tenant_id, project_id, user_id, role) "
+                            "VALUES (%s,%s,%s,%s)",
+                            (self.tenant_id, self.project_id, user_id, role),
+                        )
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        public_jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(self.private_key.public_key()))
+        public_jwk["kid"] = "pg-contract-key"
+        public_jwk["alg"] = "RS256"
+        jwks = self.tmp / "jwks.json"
+        jwks.write_text(json.dumps({"keys": [public_jwk]}), encoding="utf-8")
+        self.settings = Settings(
+            profile="production",
+            public_origin="https://app.example.test",
+            storage_url=DSN,
+            artifact_store_url="s3://aeroforge-artifacts/runs",
+            oidc_issuer=ISSUER,
+            oidc_audience=AUDIENCE,
+            oidc_jwks_file=str(jwks),
+            worker_image=IMAGE,
+            worker_image_digest="sha256:" + "b" * 64,
+            signing_key_ref="kms://aeroforge/signing-key",
+            solver_network_disabled=True,
+            worker_rootless=True,
+            worker_read_only_root=True,
+            worker_seccomp_profile="RuntimeDefault",
+            max_concurrent_jobs=10,
+            retention_days=30,
+            request_max_bytes=1_048_576,
+            rate_limit_per_minute=10_000,
+        )
+        self.artifact_store = LocalContentAddressedStore(self.tmp / "artifacts")
+        self.work_root = self.tmp / "jobs"
+        # Do not inject a store: create_production_app must construct the real
+        # PostgresJobStore from settings.storage_url and load the JWKS file.
+        self.app = create_production_app(
+            settings=self.settings,
+            artifact_store=self.artifact_store,
+            enabled=True,
+        )
+        self.assertEqual(self.app.title, "AeroForge durable production API")
+        self.client = TestClient(self.app)
+
+    def make_token(
+        self,
+        *,
+        subject: str = "eng-sub",
+        roles: tuple[str, ...] = ("engineer",),
+    ) -> str:
+        issued = int(time.time())
+        claims = {
+            "iss": ISSUER,
+            "aud": AUDIENCE,
+            "sub": subject,
+            "tenant_id": "tenant-a",
+            "roles": list(roles),
+            "project_ids": [str(self.project_id)],
+            "iat": issued,
+            "exp": issued + 600,
+        }
+        return jwt.encode(
+            claims,
+            self.private_key,
+            algorithm="RS256",
+            headers={"kid": "pg-contract-key"},
+        )
+
+    def headers(
+        self,
+        *,
+        token: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, str]:
+        result = {
+            "Authorization": f"Bearer {token or self.make_token()}",
+            PROJECT_HEADER: str(self.project_id),
+        }
+        if idempotency_key is not None:
+            result["Idempotency-Key"] = idempotency_key
+        return result
+
+    @staticmethod
+    def new_key() -> str:
+        return uuid4().hex * 2
+
+    def test_production_app_su2_wedge_flow_with_postgres_store_and_worker(self):
+        ready = self.client.get("/health/ready")
+        self.assertEqual(ready.status_code, 200)
+        self.assertTrue(ready.json()["ready"])
+
+        unauthenticated = self.client.post(
+            "/v1/jobs",
+            json=PAYLOAD,
+            headers={"Idempotency-Key": self.new_key()},
+        )
+        self.assertEqual(unauthenticated.status_code, 401)
+
+        key = self.new_key()
+        submitted = self.client.post(
+            "/v1/jobs",
+            json=PAYLOAD,
+            headers=self.headers(idempotency_key=key),
+        )
+        self.assertEqual(submitted.status_code, 202)
+        receipt = submitted.json()
+        self.assertEqual(receipt["status"], "queued")
+        job_id = UUID(receipt["id"])
+        replay = self.client.post(
+            "/v1/jobs",
+            json=PAYLOAD,
+            headers=self.headers(idempotency_key=key),
+        )
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.headers.get("idempotency-replayed"), "true")
+        self.assertEqual(replay.json()["id"], receipt["id"])
+
+        with self.store.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT engine, status FROM jobs WHERE id=%s", (job_id,))
+                row = cur.fetchone()
+        self.assertEqual((row["engine"], row["status"]), ("su2-wedge", "queued"))
+
+        calls: list[str] = []
+
+        def executor(context):
+            calls.append(context.engine)
+            write_success_bundle(context.workdir)
+            return ExecutionOutcome("succeeded")
+
+        worker = DurableWorker(
+            store=PostgresJobStore(DSN),
+            artifact_store=self.artifact_store,
+            executor=executor,
+            config=WorkerConfig(
+                worker_id="worker-pg-contract",
+                poll_interval_seconds=0.01,
+                heartbeat_interval_seconds=0.05,
+                stale_after_seconds=1.0,
+                job_timeout_seconds=5.0,
+                cancel_grace_seconds=1.0,
+                work_root=self.work_root,
+                artifact_retention_days=30,
+            ),
+        )
+        self.assertEqual(worker.run(max_jobs=1), 1)
+        self.assertEqual(calls, ["su2-wedge"])
+
+        state_response = self.client.get(f"/v1/jobs/{job_id}", headers=self.headers())
+        self.assertEqual(state_response.status_code, 200)
+        state = state_response.json()
+        self.assertEqual(state["id"], str(job_id))
+        self.assertEqual(state["status"], "succeeded")
+        self.assertEqual(state["engine"], "su2-wedge")
+        self.assertEqual(state["request"], WEDGE_REQUEST)
+        self.assertIsNone(state["error"])
+
+        events = self.client.get(f"/v1/jobs/{job_id}/events", headers=self.headers())
+        self.assertEqual(events.status_code, 200)
+        for event_name in ("queued", "running", "artifacts", "succeeded"):
+            self.assertIn(f"event: {event_name}", events.text)
+
+        bundle_bytes = b"PK\x03\x04bundle"
+        bundle_sha = hashlib.sha256(bundle_bytes).hexdigest()
+        viewer = self.make_token(subject="view-sub", roles=("viewer",))
+        artifact = self.client.get(
+            f"/v1/jobs/{job_id}/artifacts/aeroforge-run.zip",
+            headers=self.headers(token=viewer),
+        )
+        self.assertEqual(artifact.status_code, 200)
+        self.assertEqual(artifact.content, bundle_bytes)
+        self.assertEqual(artifact.headers.get("x-artifact-sha256"), bundle_sha)
+
+        manifest = self.client.get(
+            f"/v1/jobs/{job_id}/artifacts/manifest.json",
+            headers=self.headers(),
+        )
+        self.assertEqual(manifest.status_code, 200)
+        self.assertEqual(manifest.headers.get("content-type", "").split(";")[0], "application/json")
 
 
 if __name__ == "__main__":
