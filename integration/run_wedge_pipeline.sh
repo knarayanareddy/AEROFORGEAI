@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Local, explicit CadQuery -> Gmsh -> SU2 8.6.0 wedge integration.
-# This does not claim physics validation: restart/mesh topology is verified
-# against actual coordinates (hard gate), and the unstructured extractor runs
-# as an uncalibrated diagnostic whose physics status stays NOT_RUN until a
-# real wedge result calibrates it (WP1, blocked on the WP0 runner).
+# Local, explicit CadQuery -> Gmsh -> SU2 8.6.0 unstructured wedge integration.
+# Restart/mesh topology is verified against actual coordinates (hard gate).
+# The calibrated extractor compares the shock angle and pressure ratio with
+# weak oblique-shock theory at 2% tolerance and records PASSED, FAILED, or
+# NOT_RUN in verification.json; residual convergence must separately pass the
+# -8 gate in solver.json. The matrix/evidence gate still requires two grids,
+# residual+physics+topology PASS, and immutable runtime identity.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="${PYTHON:-python3}"
@@ -51,8 +53,11 @@ echo "$banner"
 
 "$PYTHON" -m aeroforge_integration.cad_adapter --outdir "$WORKDIR/cad" --theta-deg "$THETA" > "$WORKDIR/geometry-summary.json"
 "$PYTHON" -m aeroforge_integration.gmsh_adapter "$WORKDIR/cad/wedge.step" --outdir "$WORKDIR/mesh" --target-size-m "$SIZE" > "$WORKDIR/mesh-summary.json"
-"$PYTHON" "$ROOT/scripts/build-su2-wedge.py" --outdir "$WORKDIR" --mach "$MACH" --theta "$THETA"
 cp "$WORKDIR/mesh/wedge.su2" "$WORKDIR/wedge.su2"
+# Generate the case specifically for the CAD/Gmsh unstructured mesh; this
+# writes wedge.cfg only and must not overwrite the Gmsh mesh. The limiter is
+# selected for convergence on triangular cells (see build-su2-wedge.py).
+"$PYTHON" "$ROOT/scripts/build-su2-wedge.py" --outdir "$WORKDIR" --mach "$MACH" --theta "$THETA" --unstructured
 
 # Portable bounded wait: GNU `timeout` when available (Linux), otherwise a bash
 # watchdog with kill/term/kill escalation (macOS has no timeout by default).
@@ -124,8 +129,11 @@ JSON
 # Hard topology gate: restart rows must match this mesh by PointID and actual
 # coordinates (never row order). On mismatch the diagnostics step writes
 # topology-summary.json and exits 3; no bundle is produced for a restart that
-# does not belong to this mesh.
-"$PYTHON" -m aeroforge_integration.pipeline_diagnostics "$WORKDIR/wedge.su2" "$WORKDIR/restart.csv" --outdir "$WORKDIR" > "$WORKDIR/diagnostics.stdout.log" || {
+# does not belong to this mesh. When topology passes, the calibrated extractor
+# compares shock angle and pressure ratio with weak oblique-shock theory and
+# records PASSED/FAILED/NOT_RUN in verification.json (the matrix gate still
+# requires PASSED plus residual PASSED plus immutable runtime identity).
+"$PYTHON" -m aeroforge_integration.pipeline_diagnostics "$WORKDIR/wedge.su2" "$WORKDIR/restart.csv" --outdir "$WORKDIR" --mach "$MACH" --theta-deg "$THETA" > "$WORKDIR/diagnostics.stdout.log" || {
   echo "Restart/mesh topology verification failed; no bundle produced. See topology-summary.json in $WORKDIR." >&2
   exit 3
 }
@@ -178,4 +186,5 @@ PY
   --case "$WORKDIR/case.json" --verification "$WORKDIR/verification.json" \
   --runtime "$WORKDIR/runtime-provenance.json" \
   --out "$WORKDIR/aeroforge-run.zip"
-echo "External solver process completed. Restart/mesh topology verified against coordinates; physics verification remains NOT_RUN (see verification.json). No physics validation verdict was produced; see solver.json and manifest.json."
+physics_status="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status", "UNKNOWN"))' "$WORKDIR/verification.json")"
+echo "External solver process completed. Restart/mesh topology and residual/physics gates were recorded; verification status: $physics_status (see verification.json, solver.json, and manifest.json)."

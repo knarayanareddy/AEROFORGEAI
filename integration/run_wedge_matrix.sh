@@ -10,7 +10,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PIPELINE="$ROOT/integration/run_wedge_pipeline.sh"
 PYTHON="${PYTHON:-python3}"
 RUN_ROOT="$ROOT/build/integration-wedge-matrix"
-SIZES="0.08,0.04"
+SIZES="0.04,0.02"
 SU2_BIN="${SU2_BIN:-}"
 MACH=5.5
 THETA=10
@@ -25,7 +25,7 @@ while (($#)); do
       cat <<'HELP'
 Usage: run_wedge_matrix.sh [options]
   --workdir-root DIR   root directory for retained run evidence
-  --sizes CSV           distinct target sizes, default 0.08,0.04
+  --sizes CSV           distinct target sizes, default 0.04,0.02
   --su2-bin PATH        SU2_CFD 8.6.0 executable
   --mach VALUE          fixed Mach number, default 5.5
   --theta-deg VALUE     fixed wedge angle, default 10
@@ -67,11 +67,15 @@ for size in "${SIZE_LIST[@]}"; do
   workdir="$RUN_ROOT/$slug"
   mkdir -p "$workdir"
   echo "[matrix] running target size $size in $workdir"
+  # Keep the wrapper log outside the pipeline workdir: the pipeline hashes
+  # every file in its workdir into the sealed manifest before it exits, so a
+  # log still being appended inside that directory would invalidate the hash.
+  run_log="$RUN_ROOT/matrix-${slug}.log"
   if [[ -n "$SU2_BIN" ]]; then
-    SU2_BIN="$SU2_BIN" "$PIPELINE" --workdir "$workdir" --su2-bin "$SU2_BIN" --mach "$MACH" --theta-deg "$THETA" --target-size-m "$size" >"$workdir/matrix-run.log" 2>&1
+    SU2_BIN="$SU2_BIN" "$PIPELINE" --workdir "$workdir" --su2-bin "$SU2_BIN" --mach "$MACH" --theta-deg "$THETA" --target-size-m "$size" >"$run_log" 2>&1
     rc=$?
   else
-    "$PIPELINE" --workdir "$workdir" --mach "$MACH" --theta-deg "$THETA" --target-size-m "$size" >"$workdir/matrix-run.log" 2>&1
+    "$PIPELINE" --workdir "$workdir" --mach "$MACH" --theta-deg "$THETA" --target-size-m "$size" >"$run_log" 2>&1
     rc=$?
   fi
   records+=("$size:$rc:$workdir")

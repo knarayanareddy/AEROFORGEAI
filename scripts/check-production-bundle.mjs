@@ -14,21 +14,24 @@ for (const [pattern, label] of [
   [/\bOpenFOAM\b/i, 'unsupported OpenFOAM capability'],
   [/\bSIMULATED\b/i, 'simulated provenance panel'],
   [/\bSCAFFOLD\b/i, 'scaffold panel'],
-  [/\bCAD Agent\b/i, 'CAD agent panel'],
-  [/\bCFD Agent\b/i, 'CFD agent panel'],
+  [/\bCAD Agent\b/i, 'legacy CAD Agent panel'],
+  [/\bCFD Agent\b/i, 'CFD Agent panel'],
   [/\bKnowledge Graph\b/i, 'knowledge graph panel'],
   [/\bOptimization Loop\b/i, 'optimization panel'],
-  /Natural Language/i,
-  /AI-Native Aerospace/i,
-  /multi-agent/i,
+  [/Natural Language/i, 'natural language claim'],
+  [/AI-Native Aerospace/i, 'unsupported aerospace claim'],
+  [/multi-agent/i, 'multi-agent claim'],
 ].map((entry) => Array.isArray(entry) ? entry : [entry, 'unsupported capability claim'])) {
   if (pattern.test(html)) failures.push(label);
 }
 
 for (const [pattern, label] of [
   [/PRODUCTION SCOPE/i, 'production scope banner'],
-  [/validated-wedge-euler-v1/i, 'release scope identifier'],
+  [/cad-studio-v2/i, 'release scope identifier'],
   [/Wedge verification/i, 'wedge verification panel'],
+  [/CAD Studio/i, 'CAD Studio workspace'],
+  [/DXF sketch/i, 'DXF sketch export'],
+  [/Export &amp; Handoff|Export & Handoff/i, 'export panel'],
 ]) {
   if (!pattern.test(html)) failures.push(`missing ${label}`);
 }
@@ -39,4 +42,4 @@ if (failures.length) {
   process.exit(1);
 }
 
-console.log('production bundle check: PASS (only the validated wedge / Euler release is bundled)');
+console.log('production bundle check: PASS (CAD Studio and validated wedge release only; demo previews excluded)');

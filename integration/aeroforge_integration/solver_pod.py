@@ -273,6 +273,15 @@ class KubernetesSolverExecutor:
                 env_values["AEROFORGE_PYTHON"] = self.python_bin
             if self.repo_root is not None:
                 env_values["AEROFORGE_REPO_ROOT"] = self.repo_root
+        elif spec.engine_id == "cad-parametric":
+            env_values.update(
+                {
+                    "OPENBLAS_NUM_THREADS": "1",
+                    "OMP_NUM_THREADS": "1",
+                    "MKL_NUM_THREADS": "1",
+                    "NUMEXPR_NUM_THREADS": "1",
+                }
+            )
         for key, value in spec.environment:
             env_values[key] = value
         env = [{"name": key, "value": value} for key, value in env_values.items()]

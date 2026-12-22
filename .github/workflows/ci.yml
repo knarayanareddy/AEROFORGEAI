@@ -71,7 +71,8 @@ jobs:
       - name: Stage the static release and verify checksums
         run: |
           npm run release:stage
-          (cd release/validated-wedge-euler-v1 && sha256sum -c SHA256SUMS)
+          scope="$(node -p "JSON.parse(require('node:fs').readFileSync('config/production-scope.json','utf8')).scopeId")"
+          (cd "release/$scope" && sha256sum -c SHA256SUMS)
       - name: Check unresolved runner lock is visibly incomplete
         run: npm run check:container-lock
       - name: Check production Kubernetes foundation
@@ -140,11 +141,19 @@ jobs:
           python-version: '3.11'
           cache: pip
           cache-dependency-path: integration/requirements.lock
+      - name: Install OS libraries for CadQuery and Gmsh
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgl1 libglu1-mesa libopengl0 libxrender1 libxext6 libsm6 \
+            libxft2 libfontconfig1
       - name: Install locked Python integration dependencies
         run: |
           python -m pip install -r integration/requirements.lock
           python -m pip install --no-deps --no-build-isolation -e integration
-      - name: Test mesh, provenance, residual, API, and PostgreSQL store contracts (no external solver required)
+      - name: Verify CAD and mesh imports
+        run: python -c "import cadquery, gmsh; print('cadquery', cadquery.__version__, '| gmsh', gmsh.__version__)"
+      - name: Test CAD, mesh, provenance, residual, API, and PostgreSQL store contracts (no external solver required)
         run: python -m unittest discover -s integration/tests -v
       - name: Audit complete Python dependency lock
         run: pip-audit -r integration/requirements.lock
@@ -221,8 +230,11 @@ jobs:
           if solver.get("exit_code") != 0:
               raise SystemExit(f"SU2 did not exit 0: {solver!r}")
           verification = json.loads((workdir / "verification.json").read_text(encoding="utf-8"))
-          if verification.get("status") != "NOT_RUN":
-              raise SystemExit(f"physics verification must stay NOT_RUN: {verification!r}")
+          if verification.get("status") != "PASSED" or verification.get("passed") is not True:
+              raise SystemExit(f"calibrated M=5.5 theta=10 wedge verification must pass: {verification!r}")
+          errors = verification.get("errors_percent") or {}
+          if abs(float(errors.get("beta_deg", 999.0))) > 2.0 or abs(float(errors.get("pressure_ratio", 999.0))) > 2.0:
+              raise SystemExit(f"wedge physics errors exceed 2 percent: {verification!r}")
           manifest = json.loads((workdir / "manifest.json").read_text(encoding="utf-8"))
           if manifest.get("schema") != "aeroforge.run-bundle.v2":
               raise SystemExit(f"unexpected manifest schema: {manifest.get('schema')!r}")
@@ -241,7 +253,7 @@ jobs:
           missing = sorted({"manifest.json", "solver.json", "verification.json"} - names)
           if missing:
               raise SystemExit(f"artifact bundle is missing files: {missing}")
-          print(f"solver smoke test PASSED: SU2 exit 0, verification NOT_RUN, manifest v2, bundle has {len(names)} files")
+          print(f"solver smoke test PASSED: SU2 exit 0, residual and physics PASSED, manifest v2, bundle has {len(names)} files")
           PY
 
   golden:

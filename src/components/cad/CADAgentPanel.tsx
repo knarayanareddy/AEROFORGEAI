@@ -12,6 +12,8 @@ import {
 } from '../../data/aeroforgeSimulationData';
 import { analyseInlet, DESIGN_POINT, evaluateInletRules } from '../../lib/inletDesign';
 import { ProvenanceChip } from '../common/Provenance';
+import { CADJobPanel } from './CADJobPanel';
+import { CADStudioPanel } from './CADStudioPanel';
 import { parseDesignIntent, describeIntent, type DesignIntent } from '../../lib/designIntent';
 import { getMaterial } from '../../lib/materials';
 import type { AgentStep, GeometryParameter } from '../../types/aeroforge';
@@ -562,15 +564,19 @@ const CADAgentPanel: React.FC = () => {
         {/* Header */}
         <div className="flex items-center justify-between">
           <div>
-            <h2 className="text-lg font-bold af-gradient-text">CAD Agent — Phase 1</h2>
+            <h2 className="text-lg font-bold af-gradient-text">CAD Studio — Phase 1</h2>
             <p className="text-xs" style={{ color: '#7688a6' }}>
-              Natural Language → design point → derived shock-chain re-solve · no CAD kernel attached
+              Browser sketch workspace with typed agent control, CadQuery/Gmsh jobs, and legacy derived inlet analysis
             </p>
           </div>
           <div className="flex items-center gap-2">
             <span className="af-badge-pass">P1</span>
           </div>
         </div>
+
+        {/* Real browser CAD Studio workspace and deterministic CAD backend job */}
+        <CADStudioPanel />
+        <CADJobPanel />
 
         {/* NL Input */}
         <div className="af-glass-card p-4">
@@ -830,9 +836,10 @@ const CADAgentPanel: React.FC = () => {
               />
             </div>
             <p className="text-xs" style={{ color: '#7688a6' }}>
-              The outputs above are the deterministic parse and shock-chain re-solve for this prompt — nothing else ran.
-              No CAD artifact exists in this panel. The browser wedge verification has its own narrowly scoped STEP/report/CEP download path; general CAD exports unlock only when a CAD worker and
-              validated CEP path are attached (see the WP1 record in docs/external-agent-run-status.md), not before.
+              The outputs above are the deterministic parse and shock-chain re-solve for this prompt only. This
+              legacy section does not run a CAD kernel or create a CAD artifact. Use the CAD job panel above for
+              the constrained wedge-2d and mounting-bracket-3d templates; its STEP, DXF/STL, mesh, and QA files
+              are published only after server-side checks pass. General arbitrary CAD is not supported.
             </p>
           </motion.div>
         )}

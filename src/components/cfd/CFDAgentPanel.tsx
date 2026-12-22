@@ -518,8 +518,8 @@ const CFDAgentPanel: React.FC = () => {
           {activeTab === 'pipeline' && (
             <div className="space-y-3">
               <div className="text-xs px-1 pb-1" style={{ color: '#7688a6' }}>
-                These stages have not run. No solver is attached to this panel; WP1 evidence is in
-                docs/external-agent-run-status.md (residuals did not reach −8; physics NOT_RUN).
+                These stages have not run in this panel. External CAD wedge calibration evidence is in
+                docs/unstructured-wedge-run-2026-12-22.md; this panel still has no solver attached.
               </div>
               {CFD_AGENT_STEPS.map((step, i) => (
                 <motion.div

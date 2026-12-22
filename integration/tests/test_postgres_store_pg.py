@@ -30,7 +30,7 @@ class PostgresJobStoreTests(unittest.TestCase):
                 with conn.cursor() as cur:
                     cur.execute("DROP SCHEMA public CASCADE")
                     cur.execute("CREATE SCHEMA public")
-        for name in ("001_initial.sql", "002_contract_alignment.sql", "003_generic_engines_and_artifacts.sql"):
+        for name in ("001_initial.sql", "002_contract_alignment.sql", "003_generic_engines_and_artifacts.sql", "004_cad_engine.sql"):
             cls.store.migrate(MIGRATIONS / name)
 
     def setUp(self):

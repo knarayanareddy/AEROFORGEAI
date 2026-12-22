@@ -1,7 +1,8 @@
 // Opt-in local engine job path. It is deliberately separate from the browser
 // Euler verdict above: this harness submits a fixed, server-controlled SU2 wedge
-// job and returns an artifact bundle. Nothing here is a physics verdict, and a
-// successful local job stays SCAFFOLD / NOT_RUN until WP1 evidence exists.
+// job and returns an artifact bundle. The real residual and calibrated physics
+// gates are recorded in verification.json; this panel only handles the job and
+// bundle transport.
 
 import React, { useMemo, useState } from 'react';
 import { Activity, AlertTriangle, Download, Server, XCircle } from 'lucide-react';
@@ -68,7 +69,7 @@ export const EngineJobPanel: React.FC = () => {
         <span className="flex items-center gap-2">
           <Server size={13} style={{ color: '#ffaa00' }} />
           <span className="text-xs font-semibold" style={{ color: '#ffd27a', fontSize: 10 }}>
-            Local engine job · typed transport · SCAFFOLD / NOT_RUN
+            Local engine job · typed transport · calibrated wedge pipeline
           </span>
         </span>
         <span className="text-xs font-mono" style={{ color: '#7688a6' }}>
@@ -79,8 +80,8 @@ export const EngineJobPanel: React.FC = () => {
       {open && (
         <div className="mt-3 space-y-3">
           <ProvenanceChip
-            source="scaffold"
-            detail="Same-origin loopback harness with a fixed server-controlled command. No verified engine runner, no physics verdict; engine evidence is NOT_RUN until the CAD/Gmsh/SU2 gate passes."
+            source="mixed"
+            detail="Same-origin job harness with a fixed server-controlled command. This panel checks job and artifact transport; inspect verification.json for topology, residual, and calibrated physics gates."
           />
           <p className="text-xs" style={{ color: '#7688a6', fontSize: 10, lineHeight: 1.5 }}>
             The browser sends only the typed wedge parameters. The server chooses the
@@ -178,8 +179,8 @@ export const EngineJobPanel: React.FC = () => {
 
           {job.status === 'succeeded' && (
             <p className="text-xs" style={{ color: '#ffd27a', fontSize: 10 }}>
-              Local job completed. This is an artifact-handling result only: residual,
-              topology and physics verdicts remain NOT_RUN in this panel.
+              Local job completed. Download the bundle and inspect verification.json for residual,
+              topology and calibrated physics gates. This panel itself does not display a physics verdict.
             </p>
           )}
         </div>

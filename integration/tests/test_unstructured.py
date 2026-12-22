@@ -9,6 +9,7 @@ from aeroforge_integration.unstructured import (
     RestartPoint,
     analyze,
     find_jump,
+    oblique_shock_theory,
     read_restart,
     read_su2_mesh,
     sample_cut,
@@ -82,6 +83,48 @@ class UnstructuredExtractionTests(unittest.TestCase):
         self.assertFalse(report["topology"]["ordering_assumed"])
         self.assertEqual(report["physics_verification"]["status"], "NOT_RUN")
         self.assertFalse(report["physics_verification"]["passed"])
+
+    def test_oblique_shock_theory_matches_known_wedge_case(self):
+        theory = oblique_shock_theory(5.5, 10.0, GAMMA)
+        self.assertAlmostEqual(theory["beta_deg"], 18.3869038, places=5)
+        self.assertAlmostEqual(theory["pressure_ratio"], 3.3447637, places=5)
+        with self.assertRaises(ValueError):
+            oblique_shock_theory(5.5, 60.0, GAMMA)
+        with self.assertRaises(ValueError):
+            oblique_shock_theory(1.0, 10.0, GAMMA)
+
+    def test_theory_match_passes_when_angle_and_pressure_ratio_agree(self):
+        # Synthetic field with slope dx/dy=3 (beta=18.435 deg) and p2/p1=3.345.
+        mesh = grid_mesh(nx=32, ny=9, spacing=0.05)
+        def oblique_field(x: float, y: float) -> float:
+            return 3.345 if x > 0.35 + 3.0 * y else 1.0
+        points = points_for(mesh, oblique_field)
+        report = analyze(
+            mesh, points, y_levels=(0.08, 0.1, 0.12, 0.14), gamma=GAMMA,
+            mach=5.5, theta_deg=10.0, tolerance=0.02,
+        )
+        verification = report["physics_verification"]
+        self.assertEqual(verification["status"], "PASSED")
+        self.assertTrue(verification["passed"])
+        self.assertGreater(verification["measured"]["pressure_ratio"], 3.3)
+        self.assertLess(abs(verification["errors_percent"]["beta_deg"]), 2.0)
+        self.assertLess(abs(verification["errors_percent"]["pressure_ratio"]), 2.0)
+
+    def test_theory_mismatch_fails_instead_of_passing(self):
+        report = analyze(
+            self.mesh, self.points, y_levels=self.levels, gamma=GAMMA,
+            mach=5.5, theta_deg=10.0, tolerance=0.02,
+        )
+        verification = report["physics_verification"]
+        self.assertEqual(verification["status"], "FAILED")
+        self.assertFalse(verification["passed"])
+        self.assertIn("beyond 2%", verification["reason"])
+
+    def test_theory_requires_both_mach_and_wedge_angle(self):
+        with self.assertRaises(ValueError):
+            analyze(self.mesh, self.points, y_levels=self.levels, mach=5.5)
+        with self.assertRaises(ValueError):
+            analyze(self.mesh, self.points, y_levels=self.levels, theta_deg=10.0)
 
     def test_diagnostic_beta_and_pressure_ratio_match_the_synthetic_shock(self):
         report = analyze(self.mesh, self.points, y_levels=self.levels, gamma=GAMMA)

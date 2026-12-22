@@ -1,0 +1,139 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  CAD_JOB_CHANGE_EVENT,
+  LATEST_CAD_JOB_STORAGE_KEY,
+  clearLatestCadJob,
+  downloadVerifiedArtifact,
+  parseLatestCadJob,
+  publishLatestCadJob,
+  readLatestCadJob,
+  readLatestSketchRaw,
+  saveBlob,
+  sha256BlobHex,
+  subscribeLatestCadJob,
+  type LatestCadJob,
+} from './cadWorkspaceStore';
+
+function installFakeBrowser() {
+  const storage = new Map<string, string>();
+  const target = new EventTarget();
+  const fakeWindow = Object.assign(target, {
+    localStorage: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => { storage.set(key, value); },
+      removeItem: (key: string) => { storage.delete(key); },
+    },
+    setTimeout: (fn: () => void) => { fn(); return 0; },
+  });
+  vi.stubGlobal('window', fakeWindow);
+  return { storage, fakeWindow };
+}
+
+const DESCRIPTOR = {
+  manifest: 'manifest.json' as const,
+  artifacts: [
+    { name: 'geometry-qa.json', media_type: 'application/json', bytes: 12, sha256: 'a'.repeat(64) },
+  ],
+};
+
+const JOB: LatestCadJob = {
+  jobId: 'abcdef1234567890',
+  descriptor: DESCRIPTOR,
+  completedAt: 1_700_000_000_000,
+  request: { template: 'wedge-2d' },
+};
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe('cad workspace store', () => {
+  it('is SSR-safe when window is absent', () => {
+    expect(readLatestCadJob()).toBeNull();
+    expect(readLatestSketchRaw()).toBeNull();
+    expect(publishLatestCadJob(JOB)).toBe(false);
+    expect(() => clearLatestCadJob()).not.toThrow();
+    expect(typeof subscribeLatestCadJob(() => {})).toBe('function');
+    expect(() => saveBlob(new Blob(['x']), 'x.txt')).not.toThrow();
+  });
+
+  it('publishes, reads, subscribes and clears the latest job', () => {
+    const { storage, fakeWindow } = installFakeBrowser();
+    const events: string[] = [];
+    fakeWindow.addEventListener(CAD_JOB_CHANGE_EVENT, () => events.push('changed'));
+    const unsubscribe = subscribeLatestCadJob(() => events.push('subscribed'));
+
+    expect(publishLatestCadJob(JOB)).toBe(true);
+    expect(storage.get(LATEST_CAD_JOB_STORAGE_KEY)).toContain('abcdef1234567890');
+    expect(readLatestCadJob()).toEqual(JOB);
+    expect(events).toEqual(['changed', 'subscribed']);
+
+    unsubscribe();
+    clearLatestCadJob();
+    expect(readLatestCadJob()).toBeNull();
+    expect(events).toEqual(['changed', 'subscribed', 'changed']);
+  });
+
+  it('ignores corrupt or invalid stored jobs', () => {
+    const { storage } = installFakeBrowser();
+    storage.set(LATEST_CAD_JOB_STORAGE_KEY, '{not json');
+    expect(readLatestCadJob()).toBeNull();
+    expect(parseLatestCadJob({ ...JOB, jobId: 'bad id' })).toBeNull();
+    expect(parseLatestCadJob({ ...JOB, descriptor: { manifest: 'manifest.json', artifacts: [] } })).toBeNull();
+    expect(parseLatestCadJob({ ...JOB, completedAt: -1 })).toBeNull();
+    storage.set(LATEST_CAD_JOB_STORAGE_KEY, JSON.stringify({ ...JOB, jobId: 'bad' }));
+    expect(readLatestCadJob()).toBeNull();
+  });
+
+  it('refuses to publish an invalid descriptor', () => {
+    installFakeBrowser();
+    expect(publishLatestCadJob({ ...JOB, descriptor: { manifest: 'manifest.json', artifacts: [] } })).toBe(false);
+  });
+
+  it('reads the latest sketch raw JSON only when available', () => {
+    const { storage } = installFakeBrowser();
+    expect(readLatestSketchRaw()).toBeNull();
+    storage.set('aeroforge.cad.latestSketch.v1', '{"schema":"x"}');
+    expect(readLatestSketchRaw()).toBe('{"schema":"x"}');
+  });
+
+  it('downloads an artifact and verifies its SHA-256', async () => {
+    const bytes = new Blob(['{"passed":true}'], { type: 'application/json' });
+    const hash = await sha256BlobHex(bytes);
+    const fetchImpl = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      blob: async () => bytes,
+      text: async () => '',
+    })) as unknown as typeof fetch;
+
+    const result = await downloadVerifiedArtifact('abcdef1234567890', 'geometry-qa.json', hash, fetchImpl);
+    expect(result.verified).toBe(true);
+    expect(result.sha256).toBe(hash);
+    expect(fetchImpl).toHaveBeenCalledWith('/v1/jobs/abcdef1234567890/artifacts/geometry-qa.json', { method: 'GET' });
+  });
+
+  it('rejects a hash mismatch and reports API failures', async () => {
+    const bytes = new Blob(['original']);
+    const wrong = 'b'.repeat(64);
+    const okFetch = vi.fn(async () => ({ ok: true, status: 200, blob: async () => bytes, text: async () => '' })) as unknown as typeof fetch;
+    await expect(downloadVerifiedArtifact('abcdef1234567890', 'part.stl', wrong, okFetch)).rejects.toThrow(/Hash mismatch/);
+
+    const failFetch = vi.fn(async () => ({
+      ok: false,
+      status: 404,
+      blob: async () => new Blob([]),
+      text: async () => JSON.stringify({ error: { status: 'not_found', detail: 'artifact not available' } }),
+    })) as unknown as typeof fetch;
+    await expect(downloadVerifiedArtifact('abcdef1234567890', 'part.stl', wrong, failFetch))
+      .rejects.toThrow(/404.*artifact not available/);
+  });
+
+  it('validates inputs before fetching', async () => {
+    const fetchImpl = vi.fn() as unknown as typeof fetch;
+    await expect(downloadVerifiedArtifact('bad id', 'part.stl', 'a'.repeat(64), fetchImpl)).rejects.toThrow(/Job id/);
+    await expect(downloadVerifiedArtifact('abcdef1234567890', '../escape', 'a'.repeat(64), fetchImpl)).rejects.toThrow(/Artifact name/);
+    await expect(downloadVerifiedArtifact('abcdef1234567890', 'part.stl', 'nope', fetchImpl)).rejects.toThrow(/SHA-256/);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+});

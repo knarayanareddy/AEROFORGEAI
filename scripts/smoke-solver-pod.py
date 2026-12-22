@@ -115,8 +115,11 @@ with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
     if "8.6.0" not in str(solver.get("version_banner", "")):
         raise SystemExit("solver banner is not SU2 8.6.0")
     verification = json.loads(archive.read("verification.json"))
-    if verification.get("status") != "NOT_RUN":
-        raise SystemExit(f"physics verification status is {verification.get('status')!r}")
+    if verification.get("status") != "PASSED" or verification.get("passed") is not True:
+        raise SystemExit(f"physics verification did not pass: {verification!r}")
+    errors = verification.get("errors_percent") or {}
+    if abs(float(errors.get("beta_deg", 999.0))) > 2.0 or abs(float(errors.get("pressure_ratio", 999.0))) > 2.0:
+        raise SystemExit(f"wedge physics errors exceed 2 percent: {verification!r}")
 (workdir.parent / "verified.txt").write_text(digest + "\n", encoding="ascii")
 print(f"SMOKE_VERIFY_OK {digest} {len(bundle)}", flush=True)
 '''
@@ -878,7 +881,7 @@ class SmokeTest:
         self.wait_job(verifier)
         self.check(
             "SMOKE_VERIFY_OK" in self.job_logs(verifier),
-            "verifier Job verified the bundle, manifest, SU2 exit 0, and NOT_RUN physics status",
+            "verifier Job verified the bundle, manifest, SU2 exit 0, and passed residual/physics gates",
         )
 
     def run_network_probe(self) -> None:

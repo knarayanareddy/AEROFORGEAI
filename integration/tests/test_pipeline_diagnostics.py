@@ -61,6 +61,35 @@ class PipelineDiagnosticsTests(unittest.TestCase):
             self.assertFalse(verification["passed"])
             self.assertIn("extraction failed", verification["reason"])
 
+    def test_theory_comparison_fails_for_nonmatching_synthetic_field(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mesh_path, restart_path = _write_case(tmp, self.points)
+            result = diagnose(
+                mesh_path, restart_path, gamma=GAMMA, mach=5.5, theta_deg=10.0
+            )
+            self.assertEqual(result["topology"]["status"], "PASSED")
+            verification = result["physics_verification"]
+            self.assertEqual(verification["status"], "FAILED")
+            self.assertFalse(verification["passed"])
+            self.assertIn("theory", verification)
+            self.assertIn("measured", verification)
+
+    def test_cli_theory_comparison_records_failed_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mesh_path, restart_path = _write_case(tmp, self.points)
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(INTEGRATION_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+            proc = subprocess.run(
+                [sys.executable, "-m", "aeroforge_integration.pipeline_diagnostics",
+                 str(mesh_path), str(restart_path), "--outdir", tmp,
+                 "--mach", "5.5", "--theta-deg", "10"],
+                capture_output=True, text=True, env=env, timeout=120,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            verification = json.loads((Path(tmp) / "verification.json").read_text())
+            self.assertEqual(verification["status"], "FAILED")
+            self.assertFalse(verification["passed"])
+
     def test_cut_levels_are_deterministic_fractions_of_mesh_extent(self):
         levels = cut_levels(self.mesh)
         self.assertEqual(len(levels), len(CUT_FRACTIONS))
@@ -85,6 +114,11 @@ class PipelineDiagnosticsTests(unittest.TestCase):
             summary = json.loads((Path(tmp) / "unstructured-summary.json").read_text())
             self.assertEqual(summary["schema"], "aeroforge.pipeline-diagnostics.v1")
             self.assertEqual(summary["topology"]["status"], "PASSED")
+            topology = json.loads((Path(tmp) / "topology-summary.json").read_text())
+            self.assertEqual(topology["schema"], "aeroforge.topology-summary.v1")
+            self.assertEqual(topology["status"], "PASSED")
+            self.assertTrue(topology["passed"])
+            self.assertFalse(topology["ordering_assumed"])
             verification = json.loads((Path(tmp) / "verification.json").read_text())
             self.assertEqual(verification["status"], "NOT_RUN")
             self.assertFalse(verification["passed"])

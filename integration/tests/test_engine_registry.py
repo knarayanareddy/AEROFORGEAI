@@ -4,6 +4,7 @@ from __future__ import annotations
 import unittest
 
 from aeroforge_integration.engines import (
+    CAD_ENGINE_SPEC,
     DEFAULT_ENGINE_REGISTRY,
     WEDGE_ENGINE_SPEC,
     WEDGE_REQUEST_SCHEMA,
@@ -46,14 +47,21 @@ def cad_spec() -> EngineSpec:
 
 
 class EngineRegistryTests(unittest.TestCase):
-    def test_default_registry_exposes_only_the_validated_wedge_engine(self):
-        self.assertEqual(DEFAULT_ENGINE_REGISTRY.list_ids(), ("su2-wedge",))
+    def test_default_registry_exposes_wedge_and_cad_engines(self):
+        self.assertEqual(DEFAULT_ENGINE_REGISTRY.list_ids(), ("su2-wedge", "cad-parametric"))
         spec = DEFAULT_ENGINE_REGISTRY.require("su2-wedge")
         self.assertIs(spec, WEDGE_ENGINE_SPEC)
         self.assertEqual(spec.version, "1")
         self.assertEqual(spec.request_schema, WEDGE_REQUEST_SCHEMA)
         self.assertEqual(spec.resources, EngineResources())
         self.assertIsNone(spec.image_ref)
+        cad_spec = DEFAULT_ENGINE_REGISTRY.require("cad-parametric")
+        self.assertIs(cad_spec, CAD_ENGINE_SPEC)
+        self.assertEqual(cad_spec.version, "1")
+        self.assertEqual(cad_spec.runner_entrypoint, "aeroforge_integration.cad_runner:run_cad_engine")
+        self.assertEqual(cad_spec.runner_command, ("python", "-m", "aeroforge_integration.solver_runner"))
+        self.assertEqual(cad_spec.resources, EngineResources())
+        self.assertIsNone(cad_spec.image_ref)
         self.assertIsNone(DEFAULT_ENGINE_REGISTRY.get("browser-euler"))
         with self.assertRaises(UnknownEngineError):
             DEFAULT_ENGINE_REGISTRY.require("not-registered")

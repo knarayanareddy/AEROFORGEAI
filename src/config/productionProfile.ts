@@ -1,17 +1,25 @@
 import type { AppSection } from '../types/aeroforge';
 
 /**
- * The first supported release is intentionally narrow: an offline, deterministic
- * wedge/Euler verification cockpit. It does not claim CAD-kernel, external-CFD,
- * FEA, retrieval, optimization, or multi-tenant service capabilities.
+ * The production release contains the deterministic browser wedge/Euler
+ * benchmark plus the browser-local CAD Studio, geometry, and export panels.
+ * CAD Studio sketching and DXF/SVG/JSON exports run entirely in the browser.
+ * External CAD job execution is not part of this static release; the job panel
+ * works only when a same-origin job service is connected and configured.
  *
  * `AEROFORGE_PROFILE=production` is a build-time boundary, not a security
  * boundary. The API and worker must still be deployed separately with their own
  * authentication and sandbox controls.
  */
-export const PRODUCTION_SCOPE_ID = 'validated-wedge-euler-v1' as const;
+export const PRODUCTION_SCOPE_ID = 'cad-studio-v2' as const;
 
-export const PRODUCTION_SECTIONS = ['dashboard', 'phase1-wedge'] as const satisfies readonly AppSection[];
+export const PRODUCTION_SECTIONS = [
+  'dashboard',
+  'phase1-wedge',
+  'cad-agent',
+  'geometry-engine',
+  'export',
+] as const satisfies readonly AppSection[];
 
 export const DEMO_SECTIONS = [
   'cad-agent',
@@ -39,5 +47,5 @@ export function isAllowedInProfile(section: AppSection): boolean {
 }
 
 export function profileLabel(): string {
-  return isProductionProfile ? 'PRODUCTION · VALIDATED WEDGE / EULER ONLY' : 'DEMO · EXTENDED COCKPIT';
+  return isProductionProfile ? 'PRODUCTION · CAD STUDIO / WEDGE RELEASE' : 'DEMO · EXTENDED COCKPIT';
 }

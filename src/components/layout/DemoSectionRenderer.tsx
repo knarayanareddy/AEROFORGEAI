@@ -13,15 +13,15 @@ import type { AppSection } from '../../types/aeroforge';
 const DEMO_PROVENANCE: Partial<Record<AppSection, { source: DataSource; detail: string }>> = {
   'cad-agent': {
     source: 'mixed',
-    detail: 'Engineering KPIs are derived from tested physics; CAD geometry and agent activity are illustrative. No CAD kernel or LLM is connected.',
+    detail: 'CAD Studio sketches, deterministic prompts, DXF/SVG/JSON exports, and the local CAD job panel run on real code. The legacy inlet KPIs below are derived physics; no LLM is called.',
   },
   'cfd-agent': {
     source: 'mixed',
     detail: 'Some inlet KPIs are derived; CFD fields, residuals and convergence displays are simulated. No external CFD solver is connected.',
   },
   'geometry-engine': {
-    source: 'simulated',
-    detail: 'Geometry controls and tool labels are a UI preview; this panel does not invoke a production CAD kernel.',
+    source: 'mixed',
+    detail: 'Shows the real browser sketch and manifest-verified CAD job artifacts; no static preview sketches are used.',
   },
   'knowledge-graph': {
     source: 'simulated',
@@ -37,7 +37,7 @@ const DEMO_PROVENANCE: Partial<Record<AppSection, { source: DataSource; detail: 
   },
   export: {
     source: 'mixed',
-    detail: 'The policy preview runs local demonstration rules with illustrative thresholds; the adjacent handoff panel disables its download actions until a real export pipeline is attached.',
+    detail: 'Sketch DXF/SVG/JSON exports and manifest-verified CAD job downloads are real; the adjacent export-control policy remains an illustrative preview, not a legal determination.',
   },
 };
 

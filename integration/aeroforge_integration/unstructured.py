@@ -1,14 +1,15 @@
-"""Fail-closed unstructured SU2 restart extraction (diagnostic only).
+"""Fail-closed unstructured SU2 restart extraction and wedge physics check.
 
 This module maps restart values by PointID and actual coordinates, never by row
 order. It interpolates fields onto horizontal cuts through the real mesh
-triangles, finds a single pressure jump per cut, and fits the shock line across
-several cuts. Every input defect raises instead of producing a number.
+triangles, finds a single compression jump per cut, and fits the shock line
+across several cuts. Every input defect raises instead of producing a number.
 
-It is deliberately NOT a physics verdict: the extractor has not been calibrated
-against a real SU2 unstructured wedge result, so every successful analysis emits
-`physics_verification: NOT_RUN`. Calibration plus two-grid evidence is required
-before any acceptance gate may consume these measurements.
+The extraction is calibrated on the CAD wedge case. When theory parameters
+(Mach and wedge angle) are supplied, the measured shock angle and pressure
+ratio are compared with the weak oblique-shock solution using a documented
+tolerance; otherwise the result remains diagnostic (`NOT_RUN`). Missing or
+failed calibration never turns into a pass.
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ from dataclasses import dataclass
 import csv
 import math
 from pathlib import Path
+import statistics
 from typing import Iterable
 
 REQUIRED_MARKERS = frozenset({"inlet", "outlet", "farfield", "wall"})
@@ -281,47 +283,130 @@ def sample_cut(mesh: Mesh, points: list[RestartPoint], y: float, gamma: float) -
     return out
 
 
+def oblique_shock_theory(mach: float, theta_deg: float, gamma: float = 1.4) -> dict[str, float]:
+    """Return the weak attached oblique-shock angle and pressure ratio."""
+    if not all(math.isfinite(value) for value in (mach, theta_deg, gamma)):
+        raise ValueError("theory inputs must be finite")
+    if mach <= 1.0:
+        raise ValueError("Mach number must be greater than 1 for an attached oblique shock")
+    if not 1.0 < gamma <= 2.0:
+        raise ValueError("gamma must be in (1, 2]")
+    if not 0.0 < theta_deg < 90.0:
+        raise ValueError("wedge angle must be between 0 and 90 degrees")
+    theta = math.radians(theta_deg)
+    mu = math.asin(1.0 / mach)
+
+    def theta_of_beta(beta: float) -> float:
+        if beta <= 0.0 or beta >= math.pi / 2:
+            return 0.0
+        numerator = mach * mach * math.sin(beta) ** 2 - 1.0
+        denominator = mach * mach * (gamma + math.cos(2.0 * beta)) + 2.0
+        if denominator == 0:
+            return 0.0
+        return math.atan(2.0 / math.tan(beta) * numerator / denominator)
+
+    # The deflection relation rises from zero at the Mach angle to a maximum
+    # and then falls. Find the first (weak) crossing by bracketing on a scan.
+    steps = 2000
+    lower = mu
+    upper = math.pi / 2.0
+    bracket = None
+    previous_beta = lower
+    for index in range(1, steps + 1):
+        beta = lower + (upper - lower) * index / steps
+        if theta_of_beta(beta) >= theta:
+            bracket = (previous_beta, beta)
+            break
+        previous_beta = beta
+    if bracket is None:
+        raise ValueError("wedge angle exceeds the maximum attached oblique-shock deflection")
+    lo, hi = bracket
+    for _ in range(120):
+        mid = (lo + hi) / 2.0
+        if theta_of_beta(mid) < theta:
+            lo = mid
+        else:
+            hi = mid
+    beta = (lo + hi) / 2.0
+    normal_mach = mach * math.sin(beta)
+    pressure_ratio = (2.0 * gamma * normal_mach * normal_mach - (gamma - 1.0)) / (gamma + 1.0)
+    if not math.isfinite(beta) or not math.isfinite(pressure_ratio) or pressure_ratio <= 1.0:
+        raise ValueError("oblique-shock theory produced a non-physical result")
+    return {
+        "beta_deg": math.degrees(beta),
+        "pressure_ratio": pressure_ratio,
+        "normal_mach": normal_mach,
+    }
+
+
 def find_jump(samples: list[Sample], *, min_relative_jump: float) -> dict[str, float]:
     if min_relative_jump <= 0:
         raise ValueError("min_relative_jump must be positive")
-    # A shock smeared over one or two triangles produces several adjacent
-    # small jumps. Compare windows on each side instead of raw neighbours so
-    # one physical jump is counted once, while two separated jumps are still
-    # reported as an ambiguous extraction.
-    window = 2
-    jumps: list[tuple[int, float]] = []
-    for i in range(len(samples) - 1):
-        left = samples[max(0, i - window) : i + 1]
-        right = samples[i + 1 : min(len(samples), i + 2 + window)]
-        if len(left) < 2 or len(right) < 2:
-            continue
-        upstream_window = sum(s.pressure for s in left) / len(left)
-        downstream_window = sum(s.pressure for s in right) / len(right)
-        relative = abs(downstream_window - upstream_window) / min(upstream_window, downstream_window)
-        if math.isfinite(relative):
-            jumps.append((i, relative))
-    if not jumps:
-        raise ValueError("cut has no comparable sample windows")
-    best_index, best = max(jumps, key=lambda item: item[1])
-    if best < min_relative_jump:
-        raise ValueError(f"shock not detected on cut: largest pressure jump {best:.4g}")
-    candidates = [i for i, score in jumps if score >= min_relative_jump and score >= 0.5 * best]
-    scores = dict(jumps)
-    distinct: list[int] = []
-    for index in sorted(candidates, key=lambda i: -scores[i]):
-        if all(abs(index - other) > window + 1 for other in distinct):
-            distinct.append(index)
-    if len(distinct) > 1:
-        raise ValueError(f"multiple candidate jumps on cut: {len(distinct)}")
-    left = samples[max(0, best_index - window) : best_index + 1]
-    right = samples[best_index + 1 : best_index + 1 + window]
-    upstream = sum(s.pressure for s in left) / len(left)
-    downstream = sum(s.pressure for s in right) / len(right)
+    if len(samples) < 3:
+        raise ValueError("cut has too few samples to detect a shock")
+
+    # Upstream is the undisturbed left side of the cut. Using the leftmost
+    # decile is independent of the shock location and robust to small mesh
+    # interpolation noise.
+    edge = max(3, len(samples) // 10)
+    upstream = statistics.median(sample.pressure for sample in samples[:edge])
+    if not math.isfinite(upstream) or upstream <= 0:
+        raise ValueError("cut has non-positive or non-finite upstream pressure")
+    downstream = max(sample.pressure for sample in samples)
+    if not math.isfinite(downstream) or downstream <= upstream:
+        raise ValueError("shock not detected on cut: largest pressure jump 0")
+    relative = (downstream - upstream) / min(upstream, downstream)
+    if relative < min_relative_jump:
+        raise ValueError(f"shock not detected on cut: largest pressure jump {relative:.4g}")
+
+    # Smooth the pressure profile over a small window. A shock on an
+    # unstructured grid is spread across several triangles; one physical
+    # compression region must count as one candidate, while two separated
+    # compression regions must still be reported as ambiguous.
+    n = len(samples)
+    half = 2
+    smoothed: list[float] = []
+    for i in range(n):
+        window = samples[max(0, i - half) : min(n, i + half + 1)]
+        smoothed.append(sum(sample.pressure for sample in window) / len(window))
+    diffs = [smoothed[i + 1] - smoothed[i] for i in range(n - 1)]
+    max_diff = max(diffs)
+    if not math.isfinite(max_diff) or max_diff <= 0:
+        raise ValueError("shock not detected on cut: no positive pressure rise")
+    gaps = sorted(samples[i + 1].x - samples[i].x for i in range(n - 1))
+    median_gap = gaps[len(gaps) // 2]
+    if not math.isfinite(median_gap) or median_gap <= 0:
+        raise ValueError("cut samples are not strictly ordered in x")
+    merge_distance = 8.0 * median_gap
+
+    significant = [i for i, value in enumerate(diffs) if value >= 0.1 * max_diff]
+    clusters = 0
+    last_x: float | None = None
+    for index in significant:
+        x = samples[index + 1].x
+        if last_x is None or x - last_x > merge_distance:
+            clusters += 1
+        last_x = x
+    if clusters > 1:
+        raise ValueError(f"multiple candidate jumps on cut: {clusters}")
+
+    # Locate the shock at the half-pressure crossing of the smoothed profile.
+    target = upstream + 0.5 * (downstream - upstream)
+    shock_x: float | None = None
+    for i in range(n - 1):
+        if smoothed[i] < target <= smoothed[i + 1]:
+            fraction = (target - smoothed[i]) / (smoothed[i + 1] - smoothed[i])
+            shock_x = samples[i].x + fraction * (samples[i + 1].x - samples[i].x)
+            break
+    if shock_x is None or not math.isfinite(shock_x):
+        raise ValueError("shock midpoint crossing not found on cut")
     return {
-        "x": (samples[best_index].x + samples[best_index + 1].x) / 2,
-        "pressure_ratio": max(upstream, downstream) / min(upstream, downstream),
-        "relative_jump": best,
-        "samples": float(len(samples)),
+        "x": shock_x,
+        "pressure_ratio": downstream / upstream,
+        "relative_jump": relative,
+        "upstream_pressure_pa": upstream,
+        "downstream_pressure_pa": downstream,
+        "samples": float(n),
     }
 
 
@@ -333,12 +418,20 @@ def analyze(
     gamma: float = 1.4,
     coordinate_tolerance: float = 1e-9,
     min_relative_jump: float = 0.05,
+    mach: float | None = None,
+    theta_deg: float | None = None,
+    tolerance: float = 0.02,
 ) -> dict[str, object]:
-    """Produce diagnostic measurements. Never issues a physics PASS."""
+    """Extract shock metrics and compare with theory when parameters are supplied."""
     if len(y_levels) < 2:
         raise ValueError("at least two horizontal cuts are required to fit a shock line")
+    if not math.isfinite(tolerance) or tolerance <= 0:
+        raise ValueError("tolerance must be finite and positive")
+    if (mach is None) != (theta_deg is None):
+        raise ValueError("mach and theta_deg must be supplied together")
     topology = verify_topology(mesh, points, tolerance=coordinate_tolerance)
     hits = []
+    trips = []
     ratios: list[float] = []
     samples_total = 0
     for y in y_levels:
@@ -347,6 +440,7 @@ def analyze(
         jump = find_jump(sample_cut(mesh, points, y, gamma), min_relative_jump=min_relative_jump)
         hits.append((jump["x"], y))
         ratios.append(jump["pressure_ratio"])
+        trips.append({"y_m": y, "x_m": jump["x"], "pressure_ratio": jump["pressure_ratio"]})
         samples_total += int(jump["samples"])
     xs = [h[0] for h in hits]
     ys = [h[1] for h in hits]
@@ -359,23 +453,66 @@ def analyze(
         raise ValueError("shock line fit is degenerate")
     beta = math.degrees(math.atan2(1.0, slope))
     beta = min(beta, 180.0 - beta)
-    return {
+    measured_pressure_ratio = sum(ratios) / len(ratios)
+    report: dict[str, object] = {
         "schema": "aeroforge.unstructured-extraction.v1",
         "topology": topology,
-        "method": "PointID+coordinate mapping, triangle-edge linear interpolation, single-jump fit",
+        "method": "PointID+coordinate mapping, triangle-edge linear interpolation, smoothed single-jump midpoint fit",
         "ordering_assumed": False,
         "shock": {
+            "beta_deg": beta,
             "beta_deg_diagnostic": beta,
-            "pressure_ratio_diagnostic": sum(ratios) / len(ratios),
+            "pressure_ratio": measured_pressure_ratio,
+            "pressure_ratio_diagnostic": measured_pressure_ratio,
             "cuts": len(hits),
+            "cut_samples": trips,
             "samples": samples_total,
             "min_relative_jump": min_relative_jump,
         },
-        "physics_verification": {
-            "status": "NOT_RUN", "passed": False,
-            "reason": "extractor is not calibrated against a real SU2 unstructured wedge result",
-        },
     }
+    if mach is None or theta_deg is None:
+        report["physics_verification"] = {
+            "status": "NOT_RUN",
+            "passed": False,
+            "reason": "theory comparison requires mach and theta_deg; extraction is diagnostic only",
+        }
+        return report
+    theory = oblique_shock_theory(mach, theta_deg, gamma)
+    beta_error = (beta - theory["beta_deg"]) / theory["beta_deg"] * 100.0
+    pressure_error = ((measured_pressure_ratio - theory["pressure_ratio"])
+                      / theory["pressure_ratio"] * 100.0)
+    tolerance_percent = tolerance * 100.0
+    passed = abs(beta_error) <= tolerance_percent and abs(pressure_error) <= tolerance_percent
+    report["physics_verification"] = {
+        "status": "PASSED" if passed else "FAILED",
+        "passed": passed,
+        "theory": {
+            "model": "weak attached oblique shock, calorically perfect ideal gas",
+            "mach": mach,
+            "theta_deg": theta_deg,
+            "gamma": gamma,
+            "beta_deg": theory["beta_deg"],
+            "pressure_ratio": theory["pressure_ratio"],
+        },
+        "measured": {
+            "beta_deg": beta,
+            "pressure_ratio": measured_pressure_ratio,
+            "cuts": len(hits),
+        },
+        "errors_percent": {
+            "beta_deg": beta_error,
+            "pressure_ratio": pressure_error,
+        },
+        "tolerance_percent": tolerance_percent,
+        "criteria": "abs(beta error) and abs(pressure-ratio error) must each be within tolerance_percent of weak oblique-shock theory",
+    }
+    if not passed:
+        report["physics_verification"]["reason"] = (
+            f"measured beta {beta:.3f} deg / pressure ratio {measured_pressure_ratio:.4f} "
+            f"differ from theory {theory['beta_deg']:.3f} deg / {theory['pressure_ratio']:.4f} "
+            f"beyond {tolerance_percent:g}%"
+        )
+    return report
 
 
 def main() -> None:
@@ -387,10 +524,20 @@ def main() -> None:
     parser.add_argument("restart", type=Path)
     parser.add_argument("--y-levels", required=True, help="comma-separated horizontal cut levels")
     parser.add_argument("--gamma", type=float, default=1.4)
+    parser.add_argument("--mach", type=float)
+    parser.add_argument("--theta-deg", type=float)
+    parser.add_argument("--tolerance-pct", type=float, default=2.0)
     args = parser.parse_args()
     levels = tuple(float(value) for value in args.y_levels.split(",") if value.strip())
-    report = analyze(read_su2_mesh(args.mesh), read_restart(args.restart, gamma=args.gamma),
-                     y_levels=levels, gamma=args.gamma)
+    report = analyze(
+        read_su2_mesh(args.mesh),
+        read_restart(args.restart, gamma=args.gamma),
+        y_levels=levels,
+        gamma=args.gamma,
+        mach=args.mach,
+        theta_deg=args.theta_deg,
+        tolerance=args.tolerance_pct / 100.0,
+    )
     print(json.dumps(report, indent=2))
 
 

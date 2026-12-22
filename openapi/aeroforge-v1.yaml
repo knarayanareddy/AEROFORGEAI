@@ -25,9 +25,9 @@ paths:
       tags: [jobs]
       description: |
         Submit one job for a registered engine. The server validates the engine
-        ID and engine-specific request against its registry (`su2-wedge` is the
-        built-in engine in this repository); unknown engines or invalid requests
-        return 422. The OIDC bearer token must name exactly one project in its
+        ID and engine-specific request against its registry (`su2-wedge` and
+        `cad-parametric` are the registered engines in this repository); unknown
+        engines or invalid requests return 422. The OIDC bearer token must name exactly one project in its
         `project_ids` claim, and the required `X-Project-ID` header must equal
         that project. Zero projects, several projects, or a mismatched header
         are refused with 403.
@@ -62,6 +62,30 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/ValidationError' }
         '429': { $ref: '#/components/responses/Capacity' }
+  /v1/cad/intent:
+    post:
+      operationId: parseCadIntent
+      tags: [jobs]
+      description: |
+        Local-harness helper that parses a deterministic natural-language prompt
+        into a validated `CadRequest` using the built-in parser. It never calls
+        an LLM or executes generated code. This endpoint is not exposed by the
+        production API.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CadIntentRequest'
+      responses:
+        '200':
+          description: Parsed typed CAD request with evidence and defaults.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CadIntentResult'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
   /v1/jobs/{jobId}:
     parameters:
       - $ref: '#/components/parameters/JobId'
@@ -228,7 +252,10 @@ components:
           type: object
           description: |
             Engine-specific request object validated by the registered engine.
-            The built-in `su2-wedge` request schema is `WedgeJobRequest`.
+            The `su2-wedge` request schema is `WedgeJobRequest`. The
+            `cad-parametric` request schema is `CadRequest` (deterministic
+            CadQuery/OpenCASCADE geometry, STEP re-import QA, and tagged
+            exports for the `wedge-2d` and `mounting-bracket-3d` templates).
     WedgeJobRequest:
       type: object
       additionalProperties: false
@@ -238,6 +265,42 @@ components:
         mach: { type: number, exclusiveMinimum: 1, maximum: 10 }
         theta_deg: { type: number, exclusiveMinimum: 0, maximum: 20 }
         target_mesh_size_m: { type: number, minimum: 0.005, maximum: 0.25 }
+    CadRequest:
+      type: object
+      additionalProperties: false
+      required: [template, parameters]
+      description: |
+        Typed CAD request validated by `cad_contract.validate_cad_request`.
+        Parameters must be in metres and match the selected template.
+      properties:
+        schema: { type: string, const: aeroforge.cad-request.v1 }
+        template: { type: string, enum: [wedge-2d, mounting-bracket-3d] }
+        units: { type: string, const: m }
+        parameters:
+          type: object
+          description: |
+            `wedge-2d` requires `theta_deg` (0 < theta < 25).
+            `mounting-bracket-3d` requires `length_m`, `width_m`,
+            `thickness_m`, `hole_diameter_m`, `hole_inset_m`, and
+            `corner_radius_m` with the ranges enforced by the validator.
+    CadIntentRequest:
+      type: object
+      additionalProperties: false
+      required: [prompt]
+      properties:
+        prompt: { type: string, minLength: 1, maxLength: 1000 }
+    CadIntentResult:
+      type: object
+      required: [schema, prompt, request, evidence, defaults, rejected]
+      properties:
+        schema: { type: string, const: aeroforge.cad-intent.v1 }
+        prompt: { type: string }
+        request: { $ref: '#/components/schemas/CadRequest' }
+        evidence: { type: object, additionalProperties: { type: string } }
+        defaults: { type: object, additionalProperties: { type: string } }
+        rejected:
+          type: array
+          items: { type: object, additionalProperties: true }
     PublishedArtifact:
       type: object
       additionalProperties: false

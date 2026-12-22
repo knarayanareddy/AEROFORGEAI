@@ -14,7 +14,7 @@ const AeroForgeNavbar: React.FC<AeroForgeNavbarProps> = ({ activeSection }) => {
   const sectionLabels: Record<string, string> = {
     dashboard: 'Mission Control',
     'phase1-wedge': 'Wedge Verification — Phase 1',
-    'cad-agent': 'CAD Agent — Phase 1',
+    'cad-agent': 'CAD Studio — Phase 1',
     'cfd-agent': 'CFD Agent — Phase 2',
     'geometry-engine': 'Geometry Engine',
     'knowledge-graph': 'Knowledge Graph',

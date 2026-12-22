@@ -6,15 +6,18 @@ checklist, not a production approval.
 
 ## Current release profile
 
-The first browser release is `validated-wedge-euler-v1`. Build it with:
+The current browser release is `cad-studio-v2` (CAD Studio, geometry, export, and wedge verification). Build it with:
 
 ```sh
 npm run build:production
 ```
 
-It exposes only Mission Control and the deterministic browser Wedge Verification
-panel. It does not expose external CAD/CFD/FEA, retrieval, optimization, or
-multi-tenant job panels.
+It exposes Mission Control, Wedge Verification, CAD Studio, Geometry, and Export.
+CAD Studio sketching, deterministic prompt/JSON agent control, and DXF/SVG/JSON
+exports run locally in the browser. The static release does not execute external
+CAD/CFD/FEA engines; the CAD job panel downloads artifacts only when a
+same-origin job service is connected and the SHA-256 matches the manifest. It
+does not expose retrieval, optimization, or multi-tenant job panels.
 
 ## Engine runner last mile
 
@@ -47,7 +50,7 @@ job engine ID and request against the server-side registry in
 `integration/aeroforge_integration/engines.py`, then creates one namespaced
 Kubernetes Job, polls it, and deletes it after completion. Only registered
 engines are accepted; the built-in registry currently contains only
-`su2-wedge`. The Job uses the engine's pinned immutable `image_ref` when its
+`su2-wedge` and `cad-parametric`. The Job uses the engine's pinned immutable `image_ref` when its
 `EngineSpec` declares one; otherwise it uses the immutable
 `AEROFORGE_WORKER_IMAGE` digest shared with the worker. `EngineSpec` also
 controls the runner command, static environment, and CPU/memory requests and
@@ -161,8 +164,10 @@ These limits apply until a real-cluster run is recorded:
   object store, API ingress, artifact upload, backups, OIDC, or physics
   validation. NetworkPolicy enforcement depends on the cluster CNI. The probe
   fails if the CNI does not enforce policy.
-- `verification.json` stays `NOT_RUN`. A successful solver exit and a valid
-  bundle are not physics validation.
+- `verification.json` now reports the calibrated wedge physics gates for the
+M=5.5, theta=10 deg case used by the smoke test. A successful solver exit alone
+is still not physics validation; the bundle must also pass topology, residual,
+and physics checks.
 
 Do not treat local tests or CI as evidence that the solver pod boundary is
 enforced on a cluster. Record the smoke-test output and the cluster/CNI version
@@ -178,7 +183,7 @@ AEROFORGE_RUNNER_IDENTITY=/path/to/runner-identity.json \
 SU2_BIN=/absolute/path/to/SU2_CFD \
 ./integration/run_wedge_matrix.sh \
   --workdir-root build/integration-wedge-matrix \
-  --sizes 0.08,0.04
+  --sizes 0.04,0.02
 ```
 
 The matrix runner retains every work directory and writes a matrix summary. It
@@ -190,17 +195,22 @@ fails unless every grid has:
 - a passed residual gate; and
 - a calibrated physics verification record with `status=PASSED`.
 
-The existing extractor is deliberately still `NOT_RUN` until calibration is
-reviewed. Do not change that status only to make the matrix green.
+The calibrated unstructured extractor now reports `PASSED` for the M=5.5,
+theta=10 deg wedge on the 0.04 m and 0.02 m grids, with topology, residual, and
+physics gates checked (see `docs/unstructured-wedge-run-2026-12-22.md`). The
+matrix still requires a reviewed immutable runner identity and image digest to
+reach overall `PASSED`; do not invent those values or change a status only to
+make the matrix green.
 
 ## Durable service last mile
 
 The repository provides:
 
-- `integration/migrations/001_initial.sql`, `002_contract_alignment.sql`, and
-  `003_generic_engines_and_artifacts.sql` for tenants, users, projects,
-  memberships, jobs, events, idempotency, artifacts, audit records, queue claim,
-  stale-worker recovery, registry-backed engine IDs, and safe artifact names;
+- `integration/migrations/001_initial.sql`, `002_contract_alignment.sql`,
+  `003_generic_engines_and_artifacts.sql`, and `004_cad_engine.sql` for tenants,
+  users, projects, memberships, jobs, events, idempotency, artifacts, audit
+  records, queue claim, stale-worker recovery, registry-backed engine IDs,
+  `cad-parametric` acceptance, and safe artifact names;
 - `integration/aeroforge_integration/postgres_store.py` for tenant/project-scoped
   PostgreSQL operations;
 - `integration/aeroforge_integration/engines.py` for the server-side engine
@@ -211,7 +221,8 @@ The repository provides:
   artifact contract, local test implementation, and S3-compatible store;
 - `integration/aeroforge_integration/production_api.py`, the durable OIDC route
   layer, and `worker.py`, the PostgreSQL worker loop and isolated solver-pod
-  executor. Only `su2-wedge` is registered today;
+  executor. `su2-wedge` and the deterministic `cad-parametric` engine are
+  registered today;
 - `openapi/aeroforge-v1.yaml` for the versioned API contract;
 - `integration/aeroforge_integration/production_app.py`, which mounts the
   durable OIDC job API only when `AEROFORGE_ENABLE_PRODUCTION_API=true` and

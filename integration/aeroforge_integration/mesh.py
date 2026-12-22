@@ -47,7 +47,14 @@ def _section(lines: list[str], name: str) -> list[str]:
     return lines[start + 1 : stop]
 
 
-def parse_msh22(path: Path) -> tuple[list[tuple[float, float]], list[tuple[int, int, int]], dict[str, list[tuple[int, int]]]]:
+def parse_msh22(
+    path: Path,
+    *,
+    required_markers: set[str] | None = None,
+) -> tuple[list[tuple[float, float]], list[tuple[int, int, int]], dict[str, list[tuple[int, int]]]]:
+    selected_markers = set(REQUIRED_MARKERS) if required_markers is None else set(required_markers)
+    if not selected_markers or any(not isinstance(name, str) or not name.strip() for name in selected_markers):
+        raise ValueError("required physical markers must be non-empty names")
     lines = path.read_text(encoding="utf-8").splitlines()
     try:
         fmt = _section(lines, "MeshFormat")
@@ -126,7 +133,7 @@ def parse_msh22(path: Path) -> tuple[list[tuple[float, float]], list[tuple[int, 
     for name, edges in boundaries.items():
         if not edges:
             raise ValueError(f"physical marker {name!r} has no boundary edges")
-    missing = REQUIRED_MARKERS - boundaries.keys()
+    missing = selected_markers - boundaries.keys()
     if missing:
         raise ValueError(f"required physical markers missing: {', '.join(sorted(missing))}")
 
@@ -172,8 +179,14 @@ def _triangle_quality(nodes: list[tuple[float, float]], tri: tuple[int, int, int
     return min(angles), area
 
 
-def convert_msh22_to_su2(source: Path, destination: Path, *, minimum_angle_deg: float = 5.0) -> MeshGate:
-    nodes, triangles, boundaries = parse_msh22(source)
+def convert_msh22_to_su2(
+    source: Path,
+    destination: Path,
+    *,
+    minimum_angle_deg: float = 5.0,
+    required_markers: set[str] | None = None,
+) -> MeshGate:
+    nodes, triangles, boundaries = parse_msh22(source, required_markers=required_markers)
     oriented: list[tuple[int, int, int]] = []
     for a, b, c in triangles:
         pa, pb, pc = nodes[a], nodes[b], nodes[c]

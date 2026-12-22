@@ -1,6 +1,6 @@
 # ADR-001: Initial production scope
 
-**Status:** Accepted for the first release boundary
+**Status:** Historical first release boundary; expanded for the browser release by ADR-002 (`cad-studio-v2`). The promotion gates below still apply.
 **Date:** 2026-12-13
 **Scope identifier:** `validated-wedge-euler-v1`
 

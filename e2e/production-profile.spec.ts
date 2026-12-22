@@ -54,15 +54,38 @@ test('production build serves CSP headers and runs the worker under them', async
   // The release banner and scope identifier must be present.
   const notice = page.getByRole('note', { name: 'Production scope notice' });
   await expect(notice).toContainText('PRODUCTION SCOPE');
-  await expect(page.getByText('validated-wedge-euler-v1').first()).toBeVisible();
+  await expect(page.getByText('cad-studio-v2').first()).toBeVisible();
   await expect(page.getByTestId('panel-provenance')).toContainText('UNAVAILABLE');
 
-  // Only the two release sections exist; demo panels are not reachable.
+  // The release exposes CAD Studio, geometry, export, and wedge verification.
   const nav = page.getByRole('navigation');
-  await expect(nav.getByRole('button')).toHaveCount(2);
+  await expect(nav.getByRole('button')).toHaveCount(5);
   await expect(nav.getByRole('button', { name: /Wedge Verification/ })).toBeVisible();
+  await expect(nav.getByRole('button', { name: /CAD Studio/ })).toBeVisible();
+  await expect(nav.getByRole('button', { name: /Geometry/ })).toBeVisible();
+  await expect(nav.getByRole('button', { name: /Export/ })).toBeVisible();
   await expect(nav.getByRole('button', { name: /CAD Agent/ })).toHaveCount(0);
 
+  // CAD Studio works offline: run a deterministic prompt and confirm the
+  // sketch document is persisted for geometry and export panels.
+  await nav.getByRole('button', { name: /CAD Studio/ }).click();
+  await expect(page.getByTestId('cad-studio-panel')).toBeVisible();
+  await expect(page.getByTestId('cad-job-panel')).toBeVisible();
+  await page.getByTestId('cad-studio-prompt').fill('rectangle 120 x 80 at 10, 20');
+  await page.getByTestId('cad-studio-run-prompt').click();
+  await expect(page.getByTestId('cad-studio-status')).toContainText('applied 1 operation');
+  const savedSketch = await page.evaluate(() => localStorage.getItem('aeroforge.cad.latestSketch.v1'));
+  expect(savedSketch ?? '').toContain('"type":"rectangle"');
+
+  await nav.getByRole('button', { name: /Geometry/ }).click();
+  await expect(page.getByTestId('geometry-sketch-preview')).toBeVisible();
+  await expect(page.getByTestId('geometry-panel')).toContainText('rectangle');
+
+  await nav.getByRole('button', { name: /Export/ }).click();
+  await expect(page.getByTestId('export-handoff-panel')).toBeVisible();
+  await expect(page.getByTestId('export-sketch-dxf')).toBeEnabled();
+
+  // Wedge Verification still runs the deterministic inline worker.
   await nav.getByRole('button', { name: /Wedge Verification/ }).click();
   await expect(page.getByTestId('panel-provenance')).toContainText('SOLVED');
   await page.getByRole('button', { name: 'Run verification' }).click();
