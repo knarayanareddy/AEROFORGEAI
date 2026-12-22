@@ -1,6 +1,7 @@
 # AeroForge mock and scaffold inventory
 
 **Reviewed:** 2026-12-13  
+**Updated:** 2026-12-22 for the deterministic CAD backend vertical
 **Purpose:** keep the current prototype honest while the external-engine path is built.
 
 This inventory reconciles the repository with the production-integration plan in the
@@ -32,15 +33,15 @@ been exercised.
 | --- | --- | --- | --- |
 | `src/components/dashboard/` | Runtime telemetry, saved designs and active jobs are `UNAVAILABLE`; no backend is connected. | **KEEP shell / REPLACE data source** | Authenticated session and design/job store with run IDs and artifact hashes. |
 | `src/components/phase1/WedgeVerificationPanel.tsx` | Browser finite-volume Euler solve; exact wedge comparison; STEP/report/CEP export after a real run. | **KEEP offline tier** | Browser worker/fallback tests plus the existing physics and bundle tests. This is not SU2, RANS or certification analysis. |
-| `src/components/cad/CADAgentPanel.tsx` | Derived KPI chain mixed with illustrative agent activity; no CAD kernel or LLM gateway. | **REPLACE agent activity** | Schema-constrained intent → typed CAD IR → deterministic CadQuery adapter, with STEP QA and provenance. Never execute model-written code. |
+| `src/components/cad/CADAgentPanel.tsx` | Demo wrapper: keeps the legacy derived KPI chain and local inlet regex parser below the real CAD Studio and CAD Job panels. `CADStudioPanel` is the browser-local 2D drafting workspace with typed JSON and deterministic prompt control, undo/redo, layers, and DXF/SVG/JSON export; it is now in the production profile `cad-studio-v2` together with the CAD Job panel. There is no LLM gateway or general B-rep CAD. | **KEEP demo wrapper / KEEP CAD Studio in production** | Add production job-service wiring and authorization before external engine execution; keep model-written code out of execution. |
 | `src/components/cfd/CFDAgentPanel.tsx` | Derived inlet values mixed with local solver/residual/field fixtures. | **REPLACE field data** | A real job result from SU2 (or another approved solver), convergence gates, mesh/settings provenance and independently graded metrics. |
-| `src/components/geometry/GeometryEnginePanel.tsx` | Geometry controls and tool cards are a UI preview; no production CAD call. | **REPLACE preview** | A versioned geometry request, deterministic compiler, valid STEP/glTF artifact and re-import/QA report. |
+| `src/components/geometry/GeometryEnginePanel.tsx` | Real data view: renders the saved CAD Studio sketch entities, reads the latest manifest-published CAD job, fetches hash-verified QA/mesh/faces data, and shows an interactive STL wireframe preview when a connected job service provides `part.stl`. Shows honest empty states when no sketch or job exists. Included in production `cad-studio-v2`. | **KEEP real view** | Job-service data still requires a configured same-origin service; no certified B-rep editor is claimed. |
 | `src/components/knowledge/KnowledgeGraphPanel.tsx` | Local examples; retrieval backend is unavailable and references are visibly unverified. | **REPLACE retrieval** | Licensed/indexed corpus, source/page citations and an explicit unanswered path. |
 | `src/components/validation/ValidationEnginePanel.tsx` | Deterministic engineering heuristics; standards cards are `UNVERIFIED`. | **KEEP heuristic screen / REPLACE claims** | Controlled source, edition, clause, assumptions and independent review for every claimed requirement. No standards pass from this UI alone. |
 | `src/components/optimization/OptimizationPanel.tsx` | Deterministic demo activity; no solver-backed optimizer. | **REPLACE evaluator** | Cached, resource-bounded `evaluate(inputHash, solverSettings, imageDigest)` and repeatable DOE/search evidence. |
-| `src/components/export/ExportHandoffPanel.tsx` | Legacy format actions are disabled/previews; no general external export pipeline. | **REPLACE buttons one format at a time** | Tested exporter and hash-verified artifact for each enabled format. Remove any format without an exporter. |
+| `src/components/export/ExportHandoffPanel.tsx` | Real export center: generates client-side DXF/SVG/JSON sketch downloads with SHA-256 notes, and lists/copies latest manifest-declared CAD job artifacts with SHA-256 verification when the same-origin job service is connected. No disabled preview-only actions; unsupported formats stay absent. Included in production `cad-studio-v2`. | **KEEP real export center** | CAD job artifact downloads require the connected job service; sketch exports are not certified B-rep geometry. |
 | `src/data/aeroforgeSimulationData.ts` | Intentionally labelled demo fixtures used by legacy panels. | **REPLACE or retain only offline** | Real service responses with provenance. No fixture may be presented as solver output. |
-| `integration/aeroforge_integration/` | CadQuery/Gmsh/SU2 adapter and FastAPI/SQLite job harness with contract tests. | **KEEP as local scaffold** | A clean, pinned external-engine run; then durable storage, identity, authorization, worker isolation and retention before remote use. |
+| `integration/aeroforge_integration/` | CadQuery/Gmsh/SU2 wedge pipeline, FastAPI/SQLite job harness, and deterministic CAD backend (typed CAD request, CadQuery templates, STEP re-import QA, DXF/STL exports, tag-driven Gmsh 2-D/3-D meshing, prompt-to-request parser, and `cad-parametric` durable engine) with contract tests. Unstructured SU2 wedge is calibrated and passes topology, residual, and physics gates on 0.04 m and 0.02 m grids (matrix still needs reviewed runner identity). Local CAD jobs run end to end; production CAD Studio is browser-local and the CAD Job panel requires a connected same-origin service. | **KEEP as local/scaffold; promote job service only after gates** | Run a real-cluster solver-pod smoke test; complete identity, authorization, worker isolation, licensing, retention, and deployment gates before external engine execution in production. |
 | `integration/container/Dockerfile` | Fixed Python/SU2/package versions and required GL libraries; base image and OS package digest are not immutable in the repository. | **REPLACE deployment pin** | Registry image digest, OS inventory/SBOM, non-root/no-network worker configuration and captured command/runtime identity. |
 | `policy/export_control.rego` and `src/lib/exportPolicy.ts` | Conformance-tested demonstration rules with invented thresholds and an adjacent legal disclaimer. | **KEEP as test fixture only** | Counsel-supplied rules evaluated by the authoritative server-side policy service. Never use the browser verdict for an export decision. |
 | `deploy/k8s/` and `deploy/slurm/` | Deployment/submission scaffolds; no cluster execution evidence. | **KEEP as scaffold** | One measured real run per supported target, including resource use, cancellation, failure retention and runbook evidence. |
@@ -61,12 +62,17 @@ been exercised.
 
 ## Next proof gates
 
-1. Run the CadQuery → Gmsh → SU2 chain in a pinned Linux environment and keep raw
-   inputs, logs, restart fields, mesh, history and image identity together.
-2. Calibrate the unstructured shock extractor against the analytic wedge before
-   changing `physics_verification` from `NOT_RUN`.
-3. Add the first real-run fixture to PR grading and keep the full external run in
-   an opt-in/nightly job if it is too expensive for every pull request.
+1. Run the deterministic CAD backend and CadQuery → Gmsh → SU2 chain in a pinned
+   Linux/CI runner with a reviewed image digest and runner identity, then run the
+   staging-cluster smoke test and keep raw inputs, logs, restart fields, mesh,
+   history and image identity together. The calibrated unstructured wedge passes
+   topology, residual, and physics gates on 0.04 m and 0.02 m grids locally
+   (`docs/unstructured-wedge-run-2026-12-22.md`), but the matrix overall remains
+   blocked on missing immutable runner identity.
+2. Run the production solver-pod smoke on a real cluster (kind or staging) and
+   attach its output; no cluster execution has been recorded yet.
+3. Add the calibrated real-run fixture to CI grading and keep the full external
+   run in an opt-in/nightly job if it is too expensive for every pull request.
 4. Decide whether structural analysis and fabrication export are in scope before
    adding CalculiX/FEniCSx or an AGPL slicer. Do not add those engines merely
    because they appear in the review catalogue.

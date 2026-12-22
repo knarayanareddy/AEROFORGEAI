@@ -1,10 +1,11 @@
-"""Single-user, localhost-only FastAPI job service for the reviewed wedge pipeline.
+"""Single-user, localhost-only FastAPI job service for registered local engines.
 
 This is an integration harness, not a multi-tenant or production service. It
 requires an explicitly supplied bearer secret and an opt-in solver flag; remote
 binding is refused unless an additional unsafe-deployment acknowledgement is
 set. Commands, executable path, environment, working directory and output paths
-are server-controlled, never supplied by a request.
+are server-controlled, never supplied by a request. The local harness supports
+the reviewed `su2-wedge` pipeline and the deterministic `cad-parametric` engine.
 """
 from __future__ import annotations
 
@@ -49,6 +50,11 @@ class EngineJobSubmission(BaseModel):
     request: dict[str, Any]
 
 
+class CadIntentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    prompt: str = Field(min_length=1, max_length=1000)
+
+
 class JobStore:
     def __init__(self, database: Path):
         database.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -60,7 +66,8 @@ class JobStore:
                 PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS jobs (
                     id TEXT PRIMARY KEY, status TEXT NOT NULL, request_json TEXT NOT NULL,
-                    created REAL NOT NULL, updated REAL NOT NULL, error TEXT, workdir TEXT NOT NULL
+                    created REAL NOT NULL, updated REAL NOT NULL, error TEXT, workdir TEXT NOT NULL,
+                    engine TEXT NOT NULL DEFAULT 'su2-wedge'
                 );
                 CREATE TABLE IF NOT EXISTS events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL,
@@ -72,6 +79,11 @@ class JobStore:
                     key TEXT PRIMARY KEY, job_id TEXT NOT NULL, response_json TEXT NOT NULL
                 );
             """)
+            # Existing local databases predate per-job engines. Add the column
+            # in place so old jobs remain readable as su2-wedge.
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
+            if "engine" not in columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN engine TEXT NOT NULL DEFAULT 'su2-wedge'")
         if self.database.exists():
             os.chmod(self.database, 0o600)
 
@@ -86,15 +98,29 @@ class JobStore:
             db.execute("INSERT INTO events(job_id,event,payload,created) VALUES(?,?,?,?)", (job_id, event, json.dumps(payload), now))
             db.execute("UPDATE jobs SET updated=? WHERE id=?", (now, job_id))
 
-    def create(self, job_id: str, request: WedgeJob, workdir: Path) -> bool:
+    def create(
+        self,
+        job_id: str,
+        request: WedgeJob | dict[str, Any],
+        workdir: Path,
+        *,
+        engine: str = "su2-wedge",
+    ) -> bool:
         now = time.time()
+        if isinstance(request, BaseModel):
+            request_json = request.model_dump_json()
+        else:
+            request_json = json.dumps(request, separators=(",", ":"), allow_nan=False)
         with self.lock, self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             active = int(db.execute("SELECT count(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0])
             if active >= 1:
                 db.rollback()
                 return False
-            db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?)", (job_id, "queued", request.model_dump_json(), now, now, None, str(workdir)))
+            db.execute(
+                "INSERT INTO jobs(id,status,request_json,created,updated,error,workdir,engine) VALUES(?,?,?,?,?,?,?,?)",
+                (job_id, "queued", request_json, now, now, None, str(workdir), engine),
+            )
             db.execute("INSERT INTO events(job_id,event,payload,created) VALUES(?,?,?,?)", (job_id, "queued", "{}", now))
             db.commit()
             return True
@@ -115,7 +141,7 @@ class JobStore:
             row = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             if row is None:
                 return None
-            return {"id": row["id"], "status": row["status"], "engine": "su2-wedge", "request": json.loads(row["request_json"]), "created": row["created"], "updated": row["updated"], "error": row["error"], "workdir": row["workdir"]}
+            return {"id": row["id"], "status": row["status"], "engine": row["engine"], "request": json.loads(row["request_json"]), "created": row["created"], "updated": row["updated"], "error": row["error"], "workdir": row["workdir"]}
 
     def transition(self, job_id: str, status: str, *, error: str | None = None) -> None:
         now = time.time()
@@ -192,7 +218,7 @@ def create_app(*, data_dir: Path | None = None, token: str | None = None, runner
         if not hmac.compare_digest(supplied, configured_token):
             raise HTTPException(status_code=401, detail="invalid bearer token", headers={"WWW-Authenticate": "Bearer"})
 
-    def run_job(job_id: str, params: WedgeJob, workdir: Path) -> None:
+    def run_job(job_id: str, request: dict[str, Any], engine: str, workdir: Path) -> None:
         if (store.get(job_id) or {}).get("status") != "queued":
             return
         process: subprocess.Popen[bytes] | None = None
@@ -202,28 +228,85 @@ def create_app(*, data_dir: Path | None = None, token: str | None = None, runner
             timeout_seconds = int(os.getenv("AEROFORGE_SU2_TIMEOUT", "1800"))
             if not 30 <= timeout_seconds <= 7200:
                 raise ValueError("AEROFORGE_SU2_TIMEOUT must be in [30, 7200]")
-            su2_bin = Path(os.getenv("SU2_BIN", ""))
-            if not enabled or not su2_bin.is_absolute() or not su2_bin.is_file() or not os.access(su2_bin, os.X_OK):
-                store.transition(job_id, "failed", error="runner disabled or configured SU2 binary is not an executable absolute path")
-                return
-            # Optional operator-pinned Python for the pipeline steps (CAD/Gmsh).
+            # Optional operator-pinned Python for pipeline/engine execution.
             # Not request-controlled: absolute path validated like SU2_BIN.
             python_bin = os.getenv("AEROFORGE_PYTHON", "")
             python_path = Path(python_bin) if python_bin else None
             if python_path is not None and (not python_path.is_absolute() or not python_path.is_file() or not os.access(python_path, os.X_OK)):
                 store.transition(job_id, "failed", error="configured AEROFORGE_PYTHON is not an executable absolute path")
                 return
-            env = {
-                "PATH": "/usr/local/bin:/usr/bin:/bin",
-                "HOME": str(workdir),
-                "LANG": "C.UTF-8",
-                "PYTHONPATH": str(root / "integration"),
-                "PYTHONNOUSERSITE": "1",
-                "PYTHONDONTWRITEBYTECODE": "1",
-                "AEROFORGE_SU2_TIMEOUT": str(timeout_seconds),
-                "PYTHON": str(python_path) if python_path else "python3",
-            }
-            command = [sys.executable, "-m", "aeroforge_integration.exec_limited", "--", str(root / "integration" / "run_wedge_pipeline.sh"), "--workdir", str(workdir), "--su2-bin", str(su2_bin), "--theta-deg", str(params.theta_deg), "--mach", str(params.mach), "--target-size-m", str(params.target_mesh_size_m)]
+            try:
+                spec = DEFAULT_ENGINE_REGISTRY.require(engine)
+            except ValueError:
+                store.transition(job_id, "failed", error="engine is not registered")
+                return
+            if engine == "su2-wedge":
+                su2_bin = Path(os.getenv("SU2_BIN", ""))
+                if not enabled or not su2_bin.is_absolute() or not su2_bin.is_file() or not os.access(su2_bin, os.X_OK):
+                    store.transition(job_id, "failed", error="runner disabled or configured SU2 binary is not an executable absolute path")
+                    return
+                if python_path is not None and (not python_path.is_absolute() or not python_path.is_file() or not os.access(python_path, os.X_OK)):
+                    store.transition(job_id, "failed", error="configured AEROFORGE_PYTHON is not an executable absolute path")
+                    return
+                params = WedgeJob.model_validate(request)
+                env = {
+                    "PATH": "/usr/local/bin:/usr/bin:/bin",
+                    "HOME": str(workdir),
+                    "LANG": "C.UTF-8",
+                    "PYTHONPATH": str(root / "integration"),
+                    "PYTHONNOUSERSITE": "1",
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                    "AEROFORGE_SU2_TIMEOUT": str(timeout_seconds),
+                    "PYTHON": str(python_path) if python_path else "python3",
+                }
+                command = [sys.executable, "-m", "aeroforge_integration.exec_limited", "--", str(root / "integration" / "run_wedge_pipeline.sh"), "--workdir", str(workdir), "--su2-bin", str(su2_bin), "--theta-deg", str(params.theta_deg), "--mach", str(params.mach), "--target-size-m", str(params.target_mesh_size_m)]
+            elif engine == "cad-parametric":
+                if not enabled:
+                    store.transition(job_id, "failed", error="runner disabled; set AEROFORGE_ENABLE_RUNNER=true explicitly")
+                    return
+                cad_python = python_path if python_path is not None else Path(sys.executable)
+                if not cad_python.is_absolute() or not cad_python.is_file() or not os.access(cad_python, os.X_OK):
+                    store.transition(job_id, "failed", error="configured CAD Python is not an executable absolute path")
+                    return
+                request_path = workdir / "request.json"
+                if request_path.is_symlink():
+                    raise ValueError("request.json must not be a symlink")
+                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
+                fd = os.open(str(request_path), flags, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    json.dump(request, stream, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                    stream.write("\n")
+                env = {
+                    "PATH": "/usr/local/bin:/usr/bin:/bin",
+                    "HOME": str(workdir),
+                    "LANG": "C.UTF-8",
+                    "PYTHONPATH": str(root / "integration"),
+                    "PYTHONNOUSERSITE": "1",
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                    "AEROFORGE_SU2_TIMEOUT": str(timeout_seconds),
+                    "AEROFORGE_ENGINE_TIMEOUT": str(timeout_seconds),
+                    "AEROFORGE_SOLVER_WORKDIR": str(workdir),
+                    "AEROFORGE_ENGINE_ID": spec.engine_id,
+                    "AEROFORGE_ENGINE_VERSION": spec.version,
+                    "AEROFORGE_ENGINE_REQUEST_PATH": str(request_path),
+                    # Keep numeric libraries single-threaded: the CAD runner does
+                    # not need BLAS/OpenMP workers, and thread creation can fail
+                    # under the exec_limited process-count cap on busy hosts.
+                    "OPENBLAS_NUM_THREADS": "1",
+                    "OMP_NUM_THREADS": "1",
+                    "MKL_NUM_THREADS": "1",
+                    "NUMEXPR_NUM_THREADS": "1",
+                }
+                # Needed by sandbox/CI Wheels shared libraries; server-provided,
+                # never request-controlled.
+                if os.environ.get("LD_LIBRARY_PATH"):
+                    env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
+                command = [sys.executable, "-m", "aeroforge_integration.exec_limited", "--", str(cad_python), "-m", "aeroforge_integration.solver_runner"]
+            else:
+                store.transition(job_id, "failed", error="local harness does not support this engine")
+                return
             raw_log = workdir / "api-runner-raw.log"
             with raw_log.open("wb") as log_stream:
                 with proc_lock:
@@ -258,8 +341,8 @@ def create_app(*, data_dir: Path | None = None, token: str | None = None, runner
                 try:
                     _, resolved = load_publication_artifacts(
                         workdir,
-                        expect_engine="su2-wedge",
-                        expect_engine_version="1",
+                        expect_engine=engine,
+                        expect_engine_version=spec.version,
                     )
                 except Exception as exc:
                     store.transition(
@@ -278,7 +361,7 @@ def create_app(*, data_dir: Path | None = None, token: str | None = None, runner
                 )
                 store.transition(job_id, "succeeded")
             else:
-                store.transition(job_id, "failed", error=f"fixed integration runner exited with status {return_code}; inspect api-runner.log")
+                store.transition(job_id, "failed", error=f"{engine} runner exited with status {return_code}; inspect api-runner.log")
         except Exception as exc:
             store.transition(job_id, "failed", error=f"runner exception: {type(exc).__name__}")
         finally:
@@ -289,6 +372,15 @@ def create_app(*, data_dir: Path | None = None, token: str | None = None, runner
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok", "mode": "local-only-harness"}
+
+    @app.post("/v1/cad/intent", dependencies=[Depends(authenticate)])
+    def parse_cad_intent(body: CadIntentRequest) -> dict[str, object]:
+        from .cad_intent import parse_cad_prompt
+
+        try:
+            return parse_cad_prompt(body.prompt)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/metrics", dependencies=[Depends(authenticate)])
     def metrics_endpoint() -> PlainTextResponse:
@@ -314,13 +406,18 @@ def create_app(*, data_dir: Path | None = None, token: str | None = None, runner
                 spec = DEFAULT_ENGINE_REGISTRY.require(body.engine)
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail="engine is not registered") from exc
-            if spec.engine_id != "su2-wedge":
-                raise HTTPException(status_code=422, detail="local harness supports only su2-wedge")
+            if spec.engine_id not in {"su2-wedge", "cad-parametric"}:
+                raise HTTPException(status_code=422, detail="local harness supports only su2-wedge and cad-parametric")
             try:
                 validated = spec.validate_request(body.request)
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
-            body = WedgeJob.model_validate(validated)
+            engine = spec.engine_id
+            if engine == "su2-wedge":
+                validated = WedgeJob.model_validate(validated).model_dump()
+        else:
+            engine = "su2-wedge"
+            validated = body.model_dump()
         prior = store.idempotency_get(idempotency_key)
         if prior is not None:
             return JSONResponse(content=prior, status_code=200, headers={"Idempotency-Replayed": "true"})
@@ -328,12 +425,12 @@ def create_app(*, data_dir: Path | None = None, token: str | None = None, runner
             raise HTTPException(status_code=409, detail="Idempotency-Key is already in use for an unfinished submission")
         job_id = uuid4().hex
         workdir = base / "runs" / job_id
-        if not store.create(job_id, body, workdir):
+        if not store.create(job_id, validated, workdir, engine=engine):
             store.idempotency_release(idempotency_key)
             raise HTTPException(status_code=429, detail="single-runner capacity is full")
         response = {"id": job_id, "status": "queued", "events_url": f"/v1/jobs/{job_id}/events"}
         store.idempotency_commit(idempotency_key, job_id, response)
-        executor.submit(run_job, job_id, body, workdir)
+        executor.submit(run_job, job_id, validated, engine, workdir)
         return response
 
     @app.get("/v1/jobs/{job_id}", dependencies=[Depends(authenticate)])
@@ -399,10 +496,11 @@ def create_app(*, data_dir: Path | None = None, token: str | None = None, runner
             raise HTTPException(status_code=404, detail="job artifact not available")
         root_dir = Path(str(job["workdir"])).resolve(strict=True)
         try:
+            spec = DEFAULT_ENGINE_REGISTRY.require(str(job["engine"]))
             _, resolved = load_publication_artifacts(
                 root_dir,
-                expect_engine="su2-wedge",
-                expect_engine_version="1",
+                expect_engine=str(job["engine"]),
+                expect_engine_version=spec.version,
             )
         except Exception as exc:
             raise HTTPException(status_code=409, detail="artifact manifest is invalid") from exc

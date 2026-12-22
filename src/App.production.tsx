@@ -5,19 +5,35 @@ import MissionControlDashboard from '@aeroforge-dashboard';
 import { ProfileBanner } from '@aeroforge-profile-banner';
 import { ProvenanceChip, type DataSource } from '@aeroforge-provenance';
 import { WedgeVerificationPanel } from '@aeroforge-wedge';
+import { CADStudioPanel } from './components/cad/CADStudioPanel';
+import CADJobPanel from './components/cad/CADJobPanel';
+import GeometryEnginePanel from './components/geometry/GeometryEnginePanel';
+import ExportHandoffPanel from './components/export/ExportHandoffPanel';
 import type { AppSection } from './types/aeroforge';
 
-const CORE_SECTIONS = ['dashboard', 'phase1-wedge'] as const;
+const CORE_SECTIONS = ['dashboard', 'phase1-wedge', 'cad-agent', 'geometry-engine', 'export'] as const;
 type CoreSection = (typeof CORE_SECTIONS)[number];
 
 const PROVENANCE: Record<CoreSection, { source: DataSource; detail: string }> = {
   dashboard: {
     source: 'unavailable',
-    detail: 'No runtime service or persistent session backend is connected to this browser release.',
+    detail: 'No runtime telemetry or durable session backend is connected to this static release.',
   },
   'phase1-wedge': {
     source: 'solved',
     detail: 'The deterministic browser benchmark solver runs on demand and is compared with exact oblique-shock theory. It is not a measured or externally hosted result.',
+  },
+  'cad-agent': {
+    source: 'mixed',
+    detail: 'CAD Studio sketching, deterministic prompt parsing, and DXF/SVG/JSON exports run locally in the browser. The adjacent CAD job panel is real only when a configured same-origin job service is connected; no LLM is called and no external engine runs in this static release.',
+  },
+  'geometry-engine': {
+    source: 'mixed',
+    detail: 'Sketch geometry is authored locally in the browser. CAD job geometry and QA data are shown only when a connected job service returns manifest-verified files.',
+  },
+  export: {
+    source: 'mixed',
+    detail: 'Sketch exports are generated locally and hashed in the browser. CAD job artifact downloads require a connected same-origin job service and are accepted only when their SHA-256 matches the manifest.',
   },
 };
 
@@ -37,7 +53,16 @@ const App: React.FC = () => {
           <div className="mb-3 flex justify-end" data-testid="panel-provenance">
             <ProvenanceChip source={PROVENANCE[activeSection].source} detail={PROVENANCE[activeSection].detail} />
           </div>
-          {activeSection === 'dashboard' ? <MissionControlDashboard onNavigate={navigate} /> : <WedgeVerificationPanel />}
+          {activeSection === 'dashboard' && <MissionControlDashboard onNavigate={navigate} />}
+          {activeSection === 'phase1-wedge' && <WedgeVerificationPanel />}
+          {activeSection === 'cad-agent' && (
+            <div className="space-y-4" data-testid="cad-production-workspace">
+              <CADStudioPanel />
+              <CADJobPanel />
+            </div>
+          )}
+          {activeSection === 'geometry-engine' && <GeometryEnginePanel onOpenStudio={() => navigate('cad-agent')} />}
+          {activeSection === 'export' && <ExportHandoffPanel />}
         </div>
       </main>
       <div className="fixed inset-0 pointer-events-none" style={{ zIndex: -1 }}>

@@ -19,6 +19,7 @@ const option = (name, fallback) => {
 };
 const dir = resolve(root, option('dir', process.env.AEROFORGE_OUT_DIR || 'dist-production'));
 const port = Number(option('port', '4174'));
+const host = option('host', '127.0.0.1');
 
 const CONTENT_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -74,6 +75,6 @@ const server = createServer(async (req, res) => {
   res.end(body);
 });
 
-server.listen(port, '127.0.0.1', () => {
-  console.log(`serving ${dir} with _headers on http://127.0.0.1:${port}`);
+server.listen(port, host, () => {
+  console.log(`serving ${dir} with _headers on http://${host}:${port}`);
 });

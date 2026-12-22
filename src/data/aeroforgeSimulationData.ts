@@ -235,10 +235,10 @@ export const CFD_AGENT_STEPS: AgentStep[] = [
     id: 'cfd-03',
     phase: 'simulation-running',
     label: 'Solver Run',
-    description: 'RC-physics solve — WP1 ran and residuals did NOT reach −8; classification remains uncalibrated; physics NOT_RUN',
+    description: 'RC-physics solve — not run in this panel; external wedge calibration is recorded in docs/unstructured-wedge-run-2026-12-22.md',
     status: 'pending',
     progress: 0,
-    output: 'No solve has run in this panel; see docs/external-agent-run-status.md',
+    output: 'No solve has run in this panel; see docs/unstructured-wedge-run-2026-12-22.md',
   },
   {
     id: 'cfd-04',

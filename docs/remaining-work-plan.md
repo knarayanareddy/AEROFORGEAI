@@ -7,9 +7,12 @@
 > store, isolated solver-pod executor, server-side engine registry
 > (`engines.py`), multi-engine `{engine, request}` schema, and manifest-driven
 > artifact contract (`artifact_contract.py`, manifest schema
-> `aeroforge.run-bundle.v2`). Only `su2-wedge` is registered. `production_app.py`
-> remains fail-closed; the real-cluster solver-pod smoke run and external
-> CAD/CFD engine integration remain open. Current scope is in `README.md` and
+> `aeroforge.run-bundle.v2`). The durable registry now includes `su2-wedge` and
+> the deterministic constrained `cad-parametric` engine (migration 004); the
+> CAD contract/QA/mesh vertical is described in `docs/cad-vertical-status.md`.
+> `production_app.py` remains fail-closed; the real-cluster solver-pod smoke
+> run, production UI CAD wiring, general CAD, and CFD/FEA physics validation
+> remain open. Current scope is in `README.md` and
 > `docs/production-operator-handoff.md`.
 
 **Baseline:** PR #12 is merged. The production browser-worker failure was fixed by keeping callback functions out of structured-clone worker events; the regression test and production browser CI pass. This plan covers the remaining execution, validation, deployment, and due-diligence gates. It does not upgrade any existing result's provenance.
@@ -33,7 +36,7 @@ LLM, RAG, and optimization remain optional later capabilities. They are not prer
 
 ### 0. Obtain a reproducible engine environment
 
-**Current state:** The sandbox contains a usable SU2 v8.6.0 executable at `/tmp/SU2-install/bin/SU2_CFD` (not on `PATH`), and the locked CadQuery 2.5.2 / Gmsh 4.13.1 Python packages are in `.venv`. The SU2 structured wedge and first-order inlet baselines were rerun successfully as recorded below. However, CadQuery import fails on missing `libGL.so.1`; Gmsh import fails on missing `libGLU.so.1`; Docker/Podman are absent; and the SU2 binary/source location is ephemeral. Thus the full CadQuery → Gmsh → SU2 path is still blocked and has not been run.
+**Current state (updated 2026-12-22):** The locked CadQuery 2.5.2 / Gmsh 4.13.1 packages are in `.venv`; CI installs the required Ubuntu GL/X11 libraries and runs real CAD contract/adapter/mesh tests, and this sandbox can import them when the same libraries are supplied (for example via an extracted `LD_LIBRARY_PATH`). The deterministic constrained CAD backend for `wedge-2d` and `mounting-bracket-3d` is implemented in this branch with STEP re-import QA, DXF/STL/STEP exports, stable tags, and tag-driven Gmsh 2-D/3-D meshing (`docs/cad-vertical-status.md`). The full CadQuery → Gmsh → SU2 physics run still needs a pinned runner and remains `NOT_RUN`; no production cluster or UI wiring is claimed.
 
 **Actions**
 
@@ -46,7 +49,7 @@ LLM, RAG, and optimization remain optional later capabilities. They are not prer
 
 ### 1. Prove CAD → Gmsh → SU2 on the simple wedge
 
-**Current state:** The adapter chain and mesh/case contract tests are implemented. The mesh tests use fixtures; the unstructured-grid physics verdict remains `NOT_RUN`.
+**Current state (updated 2026-12-22):** The CAD adapter performs typed template builds and STEP re-import QA, and the Gmsh adapter maps entities from staged tag descriptors for 2-D and 3-D meshes. The unstructured SU2 wedge now uses a dedicated config (MUSCL + Van Albada, CFL 2) and a calibrated extractor. Local 2026-12-22 runs pass topology, residual, and physics gates on 0.04 m and 0.02 m grids (beta errors +1.37% and +0.79%, pressure-ratio errors +1.19% and +1.10%); evidence is in `docs/unstructured-wedge-run-2026-12-22.md`. The matrix overall still needs a reviewed immutable runner identity and image digest; no cluster run is claimed.
 
 **Actions**
 
@@ -76,7 +79,7 @@ LLM, RAG, and optimization remain optional later capabilities. They are not prer
 
 ### 3. Connect the proven job path to the cockpit, then harden for deployment
 
-**Current state (updated 2026-12-22):** The local bearer-protected single-user FastAPI/SQLite harness and shared typed job contract remain in place. The cockpit's opt-in engine panel uses the same `{engine, request}` contract and manifest-driven artifact descriptor for `su2-wedge`. Durable PostgreSQL routes, OIDC/RBAC, worker loop, object store, and solver-pod contracts are wired into `production_app.py` and the worker behind explicit enable flags (`AEROFORGE_ENABLE_PRODUCTION_API=true` and `AEROFORGE_ENABLE_WORKER=true`) plus complete production configuration; both stay fail-closed without them, local contract tests cover the authenticated `su2-wedge` flow, and a real-cluster smoke test is still required. External engines are not integrated; only `su2-wedge` is registered.
+**Current state (updated 2026-12-22):** The local bearer-protected single-user FastAPI/SQLite harness and shared typed job contract remain in place. The production browser profile `cad-studio-v2` now includes CAD Studio, Geometry, Export, and Wedge Verification; CAD Studio sketching/exports run locally in the browser, and CAD job artifact downloads require a connected same-origin job service (`docs/adr-002-cad-studio-v2.md`). External engine execution remains disabled in the static release. Durable PostgreSQL routes, OIDC/RBAC, worker loop, object store, and solver-pod contracts are wired into `production_app.py` and the worker behind explicit enable flags (`AEROFORGE_ENABLE_PRODUCTION_API=true` and `AEROFORGE_ENABLE_WORKER=true`) plus complete production configuration; both stay fail-closed without them. The durable registry includes `su2-wedge` and the deterministic constrained `cad-parametric` engine (migration 004); a real-cluster smoke test remains open.
 
 **3A — Local transport integration (after Workstream 1 passes)**
 

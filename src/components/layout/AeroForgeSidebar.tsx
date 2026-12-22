@@ -32,8 +32,8 @@ const SIDEBAR_ITEMS: SidebarItem[] = [
   },
   {
     id: 'cad-agent',
-    label: 'CAD Agent',
-    sublabel: 'NL → Geometry',
+    label: 'CAD Studio',
+    sublabel: 'Sketch + agent control',
     icon: <Layers size={16} />,
     phase: 'P1',
     badge: 'DEMO',

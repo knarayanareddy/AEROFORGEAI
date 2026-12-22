@@ -1,6 +1,6 @@
 import React from 'react';
 import { motion } from 'framer-motion';
-import { Activity, Archive, CheckCircle2, ShieldCheck } from 'lucide-react';
+import { Activity, Archive, Box, CheckCircle2, Download, Layers, ShieldCheck } from 'lucide-react';
 import { ProvenanceChip } from '@aeroforge-provenance';
 import type { AppSection } from '../../types/aeroforge';
 
@@ -36,22 +36,45 @@ const MissionControlDashboard: React.FC<Props> = ({ onNavigate }) => (
       <div className="relative">
         <div className="flex items-center gap-3 mb-2">
           <h1 className="text-2xl font-bold af-gradient-text">AeroForge AI</h1>
-          <span className="af-badge-pass">validated-wedge-euler-v1</span>
+          <span className="af-badge-pass">cad-studio-v2</span>
         </div>
-        <p className="text-sm mb-1" style={{ color: '#8ba8cc' }}>Deterministic engineering benchmark cockpit</p>
-        <p className="text-xs" style={{ color: '#7688a6' }}>Inputs → Euler wedge solve → exact comparison → local artifacts</p>
-        <button
-          onClick={() => onNavigate('phase1-wedge')}
-          className="mt-4 text-xs font-semibold px-3 py-2 rounded-lg"
-          style={{ background: 'rgba(0,212,255,0.12)', border: '1px solid rgba(0,212,255,0.28)', color: '#00d4ff' }}
-        >
-          Open verification →
-        </button>
+        <p className="text-sm mb-1" style={{ color: '#8ba8cc' }}>CAD Studio, geometry, export, and wedge verification</p>
+        <p className="text-xs" style={{ color: '#7688a6' }}>Sketch with typed agent control → real geometry views → local exports · deterministic Euler wedge solve → theory comparison</p>
+        <div className="mt-4 flex flex-wrap gap-2">
+          <button
+            onClick={() => onNavigate('phase1-wedge')}
+            className="text-xs font-semibold px-3 py-2 rounded-lg"
+            style={{ background: 'rgba(0,212,255,0.12)', border: '1px solid rgba(0,212,255,0.28)', color: '#00d4ff' }}
+          >
+            Open wedge verification →
+          </button>
+          <button
+            onClick={() => onNavigate('cad-agent')}
+            className="text-xs font-semibold px-3 py-2 rounded-lg"
+            style={{ background: 'rgba(0,255,136,0.10)', border: '1px solid rgba(0,255,136,0.26)', color: '#00ff88' }}
+          >
+            Open CAD Studio →
+          </button>
+          <button
+            onClick={() => onNavigate('geometry-engine')}
+            className="text-xs font-semibold px-3 py-2 rounded-lg"
+            style={{ background: 'rgba(0,212,255,0.08)', border: '1px solid rgba(0,212,255,0.20)', color: '#8ba8cc' }}
+          >
+            Open geometry →
+          </button>
+          <button
+            onClick={() => onNavigate('export')}
+            className="text-xs font-semibold px-3 py-2 rounded-lg"
+            style={{ background: 'rgba(0,212,255,0.08)', border: '1px solid rgba(0,212,255,0.20)', color: '#8ba8cc' }}
+          >
+            Open export →
+          </button>
+        </div>
       </div>
     </motion.div>
 
     <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-      <UnavailableCard label="Persisted runs" detail="No durable metadata service is connected in this browser release." icon={<Archive size={16} />} color="#00d4ff" />
+      <UnavailableCard label="Persisted runs" detail="No durable metadata service is connected in this static browser release." icon={<Archive size={16} />} color="#00d4ff" />
       <UnavailableCard label="Runtime telemetry" detail="No runtime telemetry service is connected." icon={<Activity size={16} />} color="#0066ff" />
       <UnavailableCard label="Signed release records" detail="Release signing and external evidence storage are operator-managed and unavailable here." icon={<ShieldCheck size={16} />} color="#9f5ffb" />
       <div className="af-glass-card p-4" style={{ borderColor: 'rgba(0,255,136,0.20)' }}>
@@ -64,17 +87,32 @@ const MissionControlDashboard: React.FC<Props> = ({ onNavigate }) => (
       </div>
     </div>
 
+    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <button onClick={() => onNavigate('cad-agent')} className="af-glass-card p-4 text-left" data-testid="dashboard-open-cad-studio">
+        <div className="flex items-center gap-2 mb-2"><Layers size={14} style={{ color: '#00d4ff' }} /><span className="text-sm font-semibold" style={{ color: '#e8f4ff' }}>CAD Studio</span></div>
+        <p className="text-xs" style={{ color: '#7688a6', lineHeight: 1.55 }}>Draw with snap and layers, run typed JSON or deterministic prompt commands, undo and redo, and export DXF, SVG, or JSON. Runs offline in this browser.</p>
+      </button>
+      <button onClick={() => onNavigate('geometry-engine')} className="af-glass-card p-4 text-left" data-testid="dashboard-open-geometry">
+        <div className="flex items-center gap-2 mb-2"><Box size={14} style={{ color: '#00d4ff' }} /><span className="text-sm font-semibold" style={{ color: '#e8f4ff' }}>Geometry</span></div>
+        <p className="text-xs" style={{ color: '#7688a6', lineHeight: 1.55 }}>View the real saved sketch and any manifest-verified CAD job geometry, QA, mesh, and STL data when a job service is connected.</p>
+      </button>
+      <button onClick={() => onNavigate('export')} className="af-glass-card p-4 text-left" data-testid="dashboard-open-export">
+        <div className="flex items-center gap-2 mb-2"><Download size={14} style={{ color: '#00d4ff' }} /><span className="text-sm font-semibold" style={{ color: '#e8f4ff' }}>Export</span></div>
+        <p className="text-xs" style={{ color: '#7688a6', lineHeight: 1.55 }}>Download sketch files with browser-side SHA-256 checks, or download manifest-declared CAD job artifacts when the job service is connected.</p>
+      </button>
+    </div>
+
     <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
       <div className="lg:col-span-2 af-glass-card p-4">
         <div className="flex items-center gap-2 mb-3"><CheckCircle2 size={14} style={{ color: '#00ff88' }} /><span className="text-sm font-semibold" style={{ color: '#e8f4ff' }}>Release boundary</span></div>
         <p className="text-xs" style={{ color: '#7688a6', lineHeight: 1.65 }}>
-          This build exposes one deterministic benchmark: a browser Euler wedge solve graded against exact oblique-shock theory. A completed run is a reproducible software result, not an external solver record, certification, or measured result.
+          This build exposes the browser-local CAD Studio sketch workspace, real geometry and export views, and the deterministic browser Euler wedge solve graded against exact oblique-shock theory. It does not run external CAD/CFD/FEA engines in the static release, store drawings on a server, or certify a design. A connected same-origin job service is required for server CAD job artifacts.
         </p>
       </div>
       <div className="af-glass-card p-4">
         <div className="flex items-center gap-2 mb-3"><Activity size={14} style={{ color: '#00d4ff' }} /><span className="text-sm font-semibold" style={{ color: '#e8f4ff' }}>Operational state</span></div>
         <ProvenanceChip source="unavailable" detail="No service backend is attached to this static release." />
-        <p className="mt-3 text-xs" style={{ color: '#7688a6', lineHeight: 1.55 }}>Jobs, storage, identity, telemetry and external evidence are not connected.</p>
+        <p className="mt-3 text-xs" style={{ color: '#7688a6', lineHeight: 1.55 }}>Durable jobs, identity, telemetry, and external evidence are not connected. Sketches stay in this browser's local storage.</p>
       </div>
     </div>
   </div>

@@ -1,10 +1,10 @@
 {
-  "scopeId": "validated-wedge-euler-v1",
+  "scopeId": "cad-studio-v2",
   "profile": "production",
-  "sections": ["dashboard", "phase1-wedge"],
-  "allowedArtifacts": ["wedge.step", "report.md", "cep.bundle.zip"],
+  "sections": ["dashboard", "phase1-wedge", "cad-agent", "geometry-engine", "export"],
+  "allowedArtifacts": ["wedge.step", "report.md", "cep.bundle.zip", "sketch.dxf", "sketch.svg", "sketch.json"],
   "externalEngineExecution": false,
   "simulatedPanels": false,
   "scaffoldPanels": false,
-  "unsupportedFormats": ["IGES", "STL", "BREP", "OBJ", "DXF", "VTK", "OpenFOAM", "PDF"]
+  "unsupportedFormats": ["IGES", "DWG", "BREP", "OBJ", "VTK", "OpenFOAM", "PDF"]
 }

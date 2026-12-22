@@ -1,6 +1,6 @@
 import React from 'react';
 import { motion } from 'framer-motion';
-import { Activity, LayoutDashboard, ShieldCheck } from 'lucide-react';
+import { Activity, Box, Download, Layers, LayoutDashboard, ShieldCheck } from 'lucide-react';
 import type { AppSection } from '../../types/aeroforge';
 
 interface AeroForgeSidebarProps {
@@ -9,9 +9,17 @@ interface AeroForgeSidebarProps {
   visibleSections?: readonly AppSection[];
 }
 
-const ITEMS: Array<{ id: 'dashboard' | 'phase1-wedge'; label: string; sublabel: string; icon: React.ReactNode }> = [
+const ITEMS: Array<{
+  id: 'dashboard' | 'phase1-wedge' | 'cad-agent' | 'geometry-engine' | 'export';
+  label: string;
+  sublabel: string;
+  icon: React.ReactNode;
+}> = [
   { id: 'dashboard', label: 'Mission Control', sublabel: 'Release overview', icon: <LayoutDashboard size={16} /> },
   { id: 'phase1-wedge', label: 'Wedge Verification', sublabel: 'Deterministic benchmark', icon: <Activity size={16} /> },
+  { id: 'cad-agent', label: 'CAD Studio', sublabel: 'Sketch + agent control', icon: <Layers size={16} /> },
+  { id: 'geometry-engine', label: 'Geometry', sublabel: 'Sketch + CAD artifacts', icon: <Box size={16} /> },
+  { id: 'export', label: 'Export', sublabel: 'DXF / SVG / JSON + jobs', icon: <Download size={16} /> },
 ];
 
 const AeroForgeSidebar: React.FC<AeroForgeSidebarProps> = ({ activeSection, onSectionChange }) => (
@@ -51,9 +59,9 @@ const AeroForgeSidebar: React.FC<AeroForgeSidebarProps> = ({ activeSection, onSe
       })}
     </nav>
     <div className="mx-3 mb-3 p-3 rounded-lg" style={{ background: 'rgba(0, 255, 136, 0.06)', border: '1px solid rgba(0, 255, 136, 0.16)' }}>
-      <div className="text-xs font-semibold" style={{ color: '#b8f7d7' }}>Validated wedge / Euler</div>
+      <div className="text-xs font-semibold" style={{ color: '#b8f7d7' }}>CAD Studio / wedge release</div>
       <div className="text-xs mt-1" style={{ color: '#7688a6', lineHeight: 1.45 }}>
-        Browser benchmark only. External services and persistent runtime data are not connected.
+        Browser sketch workspace and wedge benchmark. External engine jobs need a connected job service.
       </div>
     </div>
   </aside>

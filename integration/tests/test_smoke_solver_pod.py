@@ -434,7 +434,7 @@ class SmokeSolverPodStubTests(unittest.TestCase):
         self.assertIn("PASS solver rejects a missing request file before running SU2", output)
         self.assertIn("PASS negative solver Jobs created no bundle or solver files on the shared PVC", output)
         self.assertIn("PASS solver Job completed with real SU2 on the shared PVC", output)
-        self.assertIn("PASS verifier Job verified the bundle, manifest, SU2 exit 0, and NOT_RUN physics status", output)
+        self.assertIn("PASS verifier Job verified the bundle, manifest, SU2 exit 0, and passed residual/physics gates", output)
         self.assertIn("PASS solver-labeled Jobs cannot connect to each other or the Kubernetes API", output)
         self.assertIn("PASS cleanup Job removed the smoke directory from the shared PVC", output)
         self.assertIn("PASS cleanup left no smoke Jobs or pods", output)

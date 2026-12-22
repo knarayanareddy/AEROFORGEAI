@@ -1,22 +1,22 @@
 # AeroForge AI
 
-AeroForge is a React/TypeScript engineering cockpit with a tested analytical core and a deterministic in-browser 2-D Euler wedge benchmark. The first release profile is intentionally narrow: `validated-wedge-euler-v1` exposes only Mission Control and Wedge Verification. It is **not** a connected CAD/CFD platform, a certification tool, or a multi-tenant service.
+AeroForge is a React/TypeScript engineering cockpit with a tested analytical core, a deterministic in-browser 2-D Euler wedge benchmark, and a browser-local CAD Studio workspace with typed agent control. The current production profile is `cad-studio-v2`: it exposes Mission Control, Wedge Verification, CAD Studio, Geometry, and Export. It is **not** a hosted external CAD/CFD platform, a certified CAD kernel, a certification tool, or a multi-tenant service.
 
-The extended cockpit remains available only as an explicitly labelled demo build. Its local integration harness, durable-service contracts, and deployment manifests are scaffolds for operator review; none are production, compliance, or physics-validation evidence. Read [`docs/adr-001-initial-production-scope.md`](docs/adr-001-initial-production-scope.md) for the release decision and [`docs/production-operator-handoff.md`](docs/production-operator-handoff.md) for the blocked last-mile gates. The Drive roadmap reconciliation is in [`docs/review-implementation-2026-12-13.md`](docs/review-implementation-2026-12-13.md).
+The extended demo build keeps additional panels and the local integration harness, durable-service contracts, and deployment manifests as scaffolds for operator review; none are production, compliance, or physics-validation evidence by themselves. Read [`docs/adr-002-cad-studio-v2.md`](docs/adr-002-cad-studio-v2.md) for the current release decision, [`docs/cad-studio-research.md`](docs/cad-studio-research.md) for the OpenCADStudio research, and [`docs/production-operator-handoff.md`](docs/production-operator-handoff.md) for the blocked last-mile gates. The original wedge-only decision is [`docs/adr-001-initial-production-scope.md`](docs/adr-001-initial-production-scope.md).
 
 ## Capability status
 
 | Area | Current status | Boundary |
 | --- | --- | --- |
 | Wedge benchmark | Browser finite-volume Euler solve, exact oblique-shock comparison, deterministic tests, cancellation and hash-manifested local downloads | A reproducible browser software result is not an external solver record, measurement, certification, or production CFD evidence |
-| External CFD / CAD / FEA | `UNAVAILABLE` in the production profile; immutable-runner, provenance, evidence, API interfaces, a server-side engine registry, and a manifest-driven artifact contract exist as fail-closed foundations | Only `su2-wedge` is registered; no external CAD/CFD/FEA engine is connected or promoted, and no RANS, structural, general CAD, or measured result is claimed |
-| Geometry / export | Production downloads are limited to `wedge.step`, `report.md`, and `cep.bundle.zip` from the browser wedge run | No general STEP/IGES/STL/BREP/OBJ/DXF/VTK/OpenFOAM/PDF export service exists |
-| Durable service | PostgreSQL schema/repository (migrations through 003), content-addressed store contract and S3 adapter, OpenAPI, OIDC/RBAC, durable route layer, worker loop with isolated solver Job executor, and manifest-driven artifact publication | `production_app.py` mounts the durable OIDC job API only with `AEROFORGE_ENABLE_PRODUCTION_API=true` and complete production configuration; otherwise it stays fail-closed. The worker still needs `AEROFORGE_ENABLE_WORKER=true`. A real-cluster smoke run is still required. Only `su2-wedge` is registered; no external engine is promoted |
+| External CFD / CAD / FEA | External engine execution is disabled in the static production release. Immutable-runner, provenance, evidence, API interfaces, a server-side engine registry, and a manifest-driven artifact contract exist as fail-closed foundations. The constrained CAD backend (CadQuery/OpenCascade + Gmsh) supports `wedge-2d` and `mounting-bracket-3d` with STEP re-import QA, stable tags, STEP/DXF/STL exports, tag-driven Gmsh meshing, and hash-verified downloads. CAD Studio in production is an original browser-local 2D sketch workspace with typed JSON/prompt control; the CAD Job panel works only when a same-origin job service is connected. See [`docs/cad-vertical-status.md`](docs/cad-vertical-status.md) and [`docs/unstructured-wedge-run-2026-12-22.md`](docs/unstructured-wedge-run-2026-12-22.md) | Registered durable engines are `su2-wedge` and `cad-parametric`; the calibrated unstructured wedge passes topology, residual, and physics gates on 0.04 m and 0.02 m grids, but the matrix needs reviewed runner identity. No FEA, general arbitrary CAD, RANS, structural, or measured result is claimed |
+| Geometry / export | Production CAD Studio exports DXF, SVG, and JSON locally from the saved browser sketch. Geometry and Export panels show the real sketch and manifest-verified CAD job artifacts (STEP, DXF/STL, MSH, QA) when a same-origin job service is connected; wedge downloads remain `wedge.step`, `report.md`, and `cep.bundle.zip` | No DWG/IGES/BREP/OBJ/VTK/OpenFOAM/PDF editing/export, general STEP import, certified B-rep kernel, drawings, or GD&T exists |
+| Durable service | PostgreSQL schema/repository (migrations through 004), content-addressed store contract and S3 adapter, OpenAPI, OIDC/RBAC, durable route layer, worker loop with isolated solver Job executor, deterministic CAD engine, and manifest-driven artifact publication | `production_app.py` mounts the durable OIDC job API only with `AEROFORGE_ENABLE_PRODUCTION_API=true` and complete production configuration; otherwise it stays fail-closed. The worker still needs `AEROFORGE_ENABLE_WORKER=true`. A real-cluster smoke run is still required. Registered engines: `su2-wedge` and `cad-parametric` |
 | Compliance / policy | Deterministic policy, audit, signature, and readiness checks are available for development | Thresholds and labels are illustrative; there is no legal, export-control, standards, or security certification |
 | Knowledge / optimization / LLM | Demo-only panels are excluded from the production build | No connected graph/retrieval service, optimizer, Ollama, or remote LLM gateway |
 | Deployment | Production build scope check, image-lock/SBOM/scan contract, evidence matrix, and hardened Kubernetes skeleton | No immutable runner, registry, cluster, Slurm host, object store, identity provider, or production deployment is available in this sandbox |
 
-The durable integration boundary uses a server-side engine registry (`integration/aeroforge_integration/engines.py`): jobs use the envelope `{engine, request}`, and unknown engines fail closed before storage. The artifact contract (`artifact_contract.py`) requires `manifest.json` schema `aeroforge.run-bundle.v2` with a `published_artifacts` list; every descriptor must declare `bytes` and `sha256`, or a `checksum_sidecar`. The worker validates declared names, media types, sizes, hashes, paths, symlinks, and sidecar digests before publishing only `manifest.json`, declared artifacts, and any named checksum sidecar companion. Unlisted files are never published. Current registered engine: `su2-wedge`.
+The durable integration boundary uses a server-side engine registry (`integration/aeroforge_integration/engines.py`): jobs use the envelope `{engine, request}`, and unknown engines fail closed before storage. The artifact contract (`artifact_contract.py`) requires `manifest.json` schema `aeroforge.run-bundle.v2` with a `published_artifacts` list; every descriptor must declare `bytes` and `sha256`, or a `checksum_sidecar`. The worker validates declared names, media types, sizes, hashes, paths, symlinks, and sidecar digests before publishing only `manifest.json`, declared artifacts, and any named checksum sidecar companion. Unlisted files are never published. Current registered engines: `su2-wedge` and `cad-parametric` (deterministic constrained CAD artifacts).
 
 **Provenance labels:** `DERIVED` means computed from tested relations; `SOLVED` means produced by the browser benchmark solver or an actually executed tool, without implying validation; `EVALUATED` means deterministic software rules ran, without implying their authority; `SIMULATED` means fixtures/timers; `SCAFFOLD` means prepared for an external engine but not executed by it; `UNAVAILABLE` means no defensible value exists yet; `MIXED SOURCES` indicates a panel combines categories. A valid case file is not a solver run, and convergence alone is not validation.
 
@@ -39,35 +39,37 @@ npm run preview
 ```
 
 `npm run build` retains the extended demo profile for local review; it is not the
-production release artifact. `npm run build:production` selects a separate
-production entrypoint, bundles only the two allowed sections, and fails if the
+production release artifact. `npm run build:production` selects the separate
+production entrypoint, bundles only the five allowed sections, and fails if the
 built HTML contains demo/scaffold panels or unsupported capability labels. The
 browser worker remains inline and the demo-profile CI browser test exercises both
 normal execution and fallback when a worker fails.
 
-## Static release (`validated-wedge-euler-v1`)
+## Static release (`cad-studio-v2`)
 
-The first release is a static single-file browser app. Its scope is limited to
-Mission Control and Wedge Verification; it has no backend, accounts, data
-storage, or external engine. Read
-[`docs/adr-001-initial-production-scope.md`](docs/adr-001-initial-production-scope.md)
-for the full boundary.
+The current release is a static single-file browser app covering Mission
+Control, Wedge Verification, CAD Studio, Geometry, and Export. CAD Studio
+sketching, deterministic prompt/JSON agent control, and DXF/SVG/JSON exports
+run locally in the browser. The static release has no backend, accounts, server
+data storage, or external engine execution; CAD job artifact downloads require a
+connected same-origin job service. Read
+[`docs/adr-002-cad-studio-v2.md`](docs/adr-002-cad-studio-v2.md) for the full
+boundary.
 
 Stage the release artifact and checksums:
 
 ```bash
 npm run release:stage
-(cd release/validated-wedge-euler-v1 && sha256sum -c SHA256SUMS)
+(cd release/cad-studio-v2 && sha256sum -c SHA256SUMS)
 ```
 
-`release/validated-wedge-euler-v1/` contains `index.html`, the generated
-`_headers` and `vercel.json` security headers (including the build-specific CSP
-hashes), and `SHA256SUMS`. Host the folder on a static host over HTTPS that
-applies `_headers` (Netlify, Cloudflare Pages) or `vercel.json` (Vercel). The
-CSP hashes belong to the exact `index.html`; rebuild and restage after a change.
-Follow [`docs/release-checklist.md`](docs/release-checklist.md) before tagging
-or publishing. A public release is blocked until the owner adds a `LICENSE`
-file.
+`release/cad-studio-v2/` contains `index.html`, the generated `_headers` and
+`vercel.json` security headers (including the build-specific CSP hashes), and
+`SHA256SUMS`. Host the folder on a static host over HTTPS that applies `_headers`
+(Netlify, Cloudflare Pages) or `vercel.json` (Vercel). The CSP hashes belong to
+the exact `index.html`; rebuild and restage after a change. Follow
+[`docs/release-checklist.md`](docs/release-checklist.md) before tagging or
+publishing. A public release is blocked until the owner adds a `LICENSE` file.
 
 ## Quality checks
 
@@ -82,7 +84,9 @@ npm run test:e2e     # Playwright against the production build (Chromium require
 npm audit --audit-level=high
 ```
 
-Optional Python integration-contract checks (Python 3.11):
+Optional Python integration-contract checks (Python 3.11). On Debian/Ubuntu
+install the GL/X11 libraries for CadQuery/Gmsh first: `libgl1 libglu1-mesa
+libopengl0 libxrender1 libxext6 libsm6 libxft2 libfontconfig1`.
 
 ```bash
 python3 -m venv .venv
@@ -92,7 +96,7 @@ python3 -m venv .venv
 .venv/bin/pip-audit -r integration/requirements.lock
 ```
 
-CI runs typechecking, lint, the default tests, both build profiles, dependency audits for the Node and Python locks, browser worker/fallback tests, physics goldens, CEP bundle verification, SU2 input/schema and synthetic-parser checks, integration contract tests, and policy/signature/Kubernetes checks. Synthetic SU2 fixtures are explicitly labeled and are not treated as evidence of a real run. The CadQuery/Gmsh/SU2 end-to-end toolchain is optional and is not claimed to have run in CI.
+CI runs typechecking, lint, the default tests, both build profiles, dependency audits for the Node and Python locks, browser worker/fallback tests, physics goldens, CEP bundle verification, SU2 input/schema and synthetic-parser checks, integration contract tests, and policy/signature/Kubernetes checks. Synthetic SU2 fixtures are explicitly labeled and are not treated as evidence of a real run. The integration job installs Ubuntu GL/X11 libraries and runs real CadQuery/Gmsh CAD contract and mesh tests; the full SU2 solver image/run remains a separate gated gate, not a physics-validation claim.
 
 Production promotion is intentionally fail-closed until an operator supplies the immutable image lock, signed provenance, SBOM, vulnerability scan, Kubernetes substitutions, approved KMS/HSM reference, tenant identity/storage configuration, a real-cluster solver-pod smoke run, and a real two-grid calibrated evidence matrix. Local checks report those missing inputs as `INCOMPLETE` rather than silently passing.
 

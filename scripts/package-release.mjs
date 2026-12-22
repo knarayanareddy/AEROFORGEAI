@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Stage the static production release and write SHA-256 checksums.
-// Output: release/validated-wedge-euler-v1/{index.html,_headers,vercel.json,SHA256SUMS}
+// Output: release/<scopeId>/{index.html,_headers,vercel.json,SHA256SUMS}
 // Run after `npm run build:production`.
 /* global console, process */
 import { spawnSync } from 'node:child_process';
@@ -10,7 +10,12 @@ import { resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '..');
 const outDir = resolve(root, process.env.AEROFORGE_OUT_DIR || 'dist');
-const scope = 'validated-wedge-euler-v1';
+const scopeConfig = JSON.parse(await readFile(resolve(root, 'config/production-scope.json'), 'utf8'));
+const scope = String(scopeConfig.scopeId || '');
+if (!/^[a-z0-9][a-z0-9-]{1,63}$/.test(scope)) {
+  console.error(`package release: FAIL — invalid scope identifier ${JSON.stringify(scope)}`);
+  process.exit(1);
+}
 const releaseDir = resolve(root, 'release', scope);
 const files = ['index.html', '_headers', 'vercel.json'];
 

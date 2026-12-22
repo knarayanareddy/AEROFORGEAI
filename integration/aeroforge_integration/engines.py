@@ -15,6 +15,7 @@ import math
 import re
 from typing import Any, Callable, Iterable
 
+from .cad_contract import CAD_REQUEST_SCHEMA, validate_cad_request
 from .provenance import is_immutable_image_ref
 
 ENGINE_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$")
@@ -235,4 +236,15 @@ WEDGE_ENGINE_SPEC = EngineSpec(
     image_ref=None,
     description="Offline CAD/Gmsh/SU2 wedge pipeline with bundle evidence.",
 )
-DEFAULT_ENGINE_REGISTRY = EngineRegistry((WEDGE_ENGINE_SPEC,))
+CAD_ENGINE_SPEC = EngineSpec(
+    engine_id="cad-parametric",
+    display_name="Parametric CAD generation",
+    version="1",
+    request_schema=CAD_REQUEST_SCHEMA,
+    request_validator=validate_cad_request,
+    runner_entrypoint="aeroforge_integration.cad_runner:run_cad_engine",
+    runner_command=("python", "-m", "aeroforge_integration.solver_runner"),
+    image_ref=None,
+    description="Deterministic CadQuery/OpenCASCADE CAD generation with STEP re-import QA, stable face tags, and tagged exports.",
+)
+DEFAULT_ENGINE_REGISTRY = EngineRegistry((WEDGE_ENGINE_SPEC, CAD_ENGINE_SPEC))

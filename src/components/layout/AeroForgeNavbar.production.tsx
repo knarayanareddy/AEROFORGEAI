@@ -13,6 +13,9 @@ const AeroForgeNavbar: React.FC<AeroForgeNavbarProps> = ({ activeSection }) => {
   const sectionLabels: Record<string, string> = {
     dashboard: 'Mission Control',
     'phase1-wedge': 'Wedge Verification',
+    'cad-agent': 'CAD Studio',
+    'geometry-engine': 'Geometry',
+    export: 'Export & Handoff',
   };
 
   return (
@@ -34,7 +37,7 @@ const AeroForgeNavbar: React.FC<AeroForgeNavbarProps> = ({ activeSection }) => {
             }}
           >
             <svg width="18" height="18" viewBox="0 0 24 24" fill="white">
-              <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" stroke="white" strokeWidth="1.5" fill="none" strokeLinecap="round" strokeLinejoin="round" />
+              <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5z" stroke="white" strokeWidth="1.5" fill="none" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
           </div>
           <div>
@@ -42,13 +45,14 @@ const AeroForgeNavbar: React.FC<AeroForgeNavbarProps> = ({ activeSection }) => {
               className="text-sm font-bold tracking-wide"
               style={{
                 background: 'linear-gradient(135deg, #00d4ff, #0066ff)',
-                WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent',
+                WebkitBackgroundClip: 'text',
+                WebkitTextFillColor: 'transparent',
               }}
             >
               AEROFORGE AI
             </div>
             <div className="text-xs" style={{ color: '#7688a6', marginTop: '-2px' }}>
-              Validated wedge / Euler release
+              CAD Studio / wedge release
             </div>
           </div>
         </div>

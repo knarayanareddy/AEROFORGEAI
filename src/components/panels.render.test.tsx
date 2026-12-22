@@ -10,7 +10,9 @@ import { readFileSync } from 'node:fs';
 import { renderToStaticMarkup } from 'react-dom/server';
 import CFDAgentPanel from '../components/cfd/CFDAgentPanel';
 import ExportHandoffPanel from '../components/export/ExportHandoffPanel';
+import GeometryEnginePanel from '../components/geometry/GeometryEnginePanel';
 import CADAgentPanel from '../components/cad/CADAgentPanel';
+import CADJobPanel from '../components/cad/CADJobPanel';
 import KnowledgeGraphPanel from '../components/knowledge/KnowledgeGraphPanel';
 
 const strip = (h: string) => h.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
@@ -66,19 +68,42 @@ describe('Export panel', () => {
   it('does not assert a certification it does not hold', () => {
     expect(text).not.toContain('AS9100D COMPLIANT');
     expect(text).not.toContain('ITAR/EAR compliant');
-    // The compliance table is on the ITAR tab, so check the source too.
-    expect(exportSource).toContain('NOT ENFORCED');
     expect(exportSource).not.toContain('Category VIII');
+    expect(exportSource).not.toContain('Preview Only');
   });
 
-  it('does not show the old validation score or recovery', () => {
+  it('shows honest empty states instead of fake export data', () => {
     expect(text).not.toContain('7/8 VALIDATED');
     expect(text).not.toContain('87.3%');
-    expect(text).toContain('π=0.905');
+    expect(text).toContain('No sketch yet');
+    expect(text).toContain('No CAD job yet');
+    expect(text).not.toContain('no file has been generated');
   });
 
-  it('does not name a model that does not exist', () => {
+  it('offers real sketch formats and manifest job downloads', () => {
+    expect(text).toContain('DXF sketch');
+    expect(text).toContain('SVG sketch');
+    expect(text).toContain('Sketch JSON');
+    expect(text).toContain('CAD job artifacts');
     expect(text).not.toContain('llama3.2');
+  });
+});
+
+describe('Geometry panel', () => {
+  const text = strip(renderToStaticMarkup(<GeometryEnginePanel />));
+
+  it('shows real-data empty states, not static preview claims', () => {
+    expect(text).toContain('No CAD Studio sketch yet');
+    expect(text).toContain('No CAD job yet');
+    expect(text).not.toContain('Illustrative sketches');
+    expect(text).not.toContain('No model, mesh or data exists in this build');
+    expect(text).not.toContain('no CAD kernel attached');
+  });
+
+  it('names the real sketch and CAD job sources', () => {
+    expect(text).toContain('CAD Studio Sketch');
+    expect(text).toContain('CAD Job Geometry');
+    expect(text).toContain('manifest-verified');
   });
 });
 
@@ -109,5 +134,25 @@ describe('CAD panel', () => {
   it('shows the Ti-6Al-4V failure rather than a pass', () => {
     expect(text).toContain('1443 K');
     expect(text).toContain('870 K');
+  });
+
+  it('embeds the real CAD job panel with both constrained templates', () => {
+    expect(text).toContain('CAD job');
+    expect(text).toContain('wedge-2d');
+    expect(text).toContain('mounting-bracket-3d');
+    expect(text).not.toContain('no CAD kernel attached');
+  });
+});
+
+describe('CAD job panel', () => {
+  const html = renderToStaticMarkup(<CADJobPanel />);
+  const text = strip(html);
+
+  it('starts bounded and does not claim a result before a job runs', () => {
+    expect(html).toContain('data-testid="cad-job-panel"');
+    expect(text).toContain('STEP QA waiting for job artifacts');
+    expect(text).toContain('Mesh gate waiting for job artifacts');
+    expect(text).toContain('Submit CAD job');
+    expect(text).not.toContain('hash verified');
   });
 });

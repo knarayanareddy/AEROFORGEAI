@@ -98,7 +98,7 @@ export async function buildCepBundle(input: BundleInput): Promise<CepBundle> {
     cep_version: '1.1',
     generator: {
       name: 'AeroForge',
-      version: 'validated-wedge-euler-v1',
+      version: 'cad-studio-v2',
       method: 'deterministic browser Euler benchmark with exact oblique-shock comparison',
     },
     created_utc: input.createdUtc ?? new Date().toISOString(),
