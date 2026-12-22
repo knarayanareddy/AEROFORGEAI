@@ -29,7 +29,7 @@ from uuid import UUID
 from .artifact_contract import load_publication_artifacts
 from .config import Settings, require_production
 from .engines import DEFAULT_ENGINE_REGISTRY, EngineRegistry, EngineSpec
-from .object_store import ArtifactStore, S3ContentAddressedStore
+from .object_store import ArtifactStore, S3ContentAddressedStore, artifact_store_from_env
 from .postgres_store import PostgresJobStore
 
 logger = logging.getLogger(__name__)
@@ -657,24 +657,7 @@ def _env_float(name: str, default: float) -> float:
 
 
 def _artifact_store_from_env(url: str) -> S3ContentAddressedStore:
-    endpoint = os.getenv("AEROFORGE_S3_ENDPOINT") or None
-    region = (
-        os.getenv("AEROFORGE_S3_REGION")
-        or os.getenv("AWS_REGION")
-        or os.getenv("AWS_DEFAULT_REGION")
-        or "us-east-1"
-    )
-    access_key = os.getenv("AEROFORGE_S3_ACCESS_KEY") or os.getenv("AWS_ACCESS_KEY_ID") or ""
-    secret_key = os.getenv("AEROFORGE_S3_SECRET_KEY") or os.getenv("AWS_SECRET_ACCESS_KEY") or ""
-    session_token = os.getenv("AEROFORGE_S3_SESSION_TOKEN") or os.getenv("AWS_SESSION_TOKEN") or None
-    return S3ContentAddressedStore.from_url(
-        url,
-        endpoint=endpoint,
-        region=region,
-        access_key=access_key,
-        secret_key=secret_key,
-        session_token=session_token,
-    )
+    return artifact_store_from_env(url)
 
 
 def _kubernetes_namespace() -> str:

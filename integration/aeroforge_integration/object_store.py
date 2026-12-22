@@ -322,3 +322,25 @@ class S3ContentAddressedStore:
             self._request("DELETE", self._object_key(digest))
         except FileNotFoundError:
             pass
+
+
+def artifact_store_from_env(url: str) -> S3ContentAddressedStore:
+    """Build the S3-compatible artifact store from deployment environment values."""
+    endpoint = os.getenv("AEROFORGE_S3_ENDPOINT") or None
+    region = (
+        os.getenv("AEROFORGE_S3_REGION")
+        or os.getenv("AWS_REGION")
+        or os.getenv("AWS_DEFAULT_REGION")
+        or "us-east-1"
+    )
+    access_key = os.getenv("AEROFORGE_S3_ACCESS_KEY") or os.getenv("AWS_ACCESS_KEY_ID") or ""
+    secret_key = os.getenv("AEROFORGE_S3_SECRET_KEY") or os.getenv("AWS_SECRET_ACCESS_KEY") or ""
+    session_token = os.getenv("AEROFORGE_S3_SESSION_TOKEN") or os.getenv("AWS_SESSION_TOKEN") or None
+    return S3ContentAddressedStore.from_url(
+        url,
+        endpoint=endpoint,
+        region=region,
+        access_key=access_key,
+        secret_key=secret_key,
+        session_token=session_token,
+    )

@@ -1,10 +1,11 @@
 """Durable production API routes for PostgresJobStore and OIDC principals.
 
 This is the route layer for the PostgreSQL-backed service. `production_app.py`
-is not wired to it yet; that entrypoint must stay fail-closed until the durable
-adapter, object store, and worker are enabled together after review. Job
-submission validates the engine ID and request against the server-side engine
-registry; artifacts are published only from the worker-validated manifest.
+mounts it only when `AEROFORGE_ENABLE_PRODUCTION_API=true` and all production
+readiness checks pass; otherwise that entrypoint stays fail-closed and returns
+503. Job submission validates the engine ID and request against the server-side
+engine registry; artifacts are published only from the worker-validated
+manifest.
 
 Identity mapping is explicit and fail-closed:
 

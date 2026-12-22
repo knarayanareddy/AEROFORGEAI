@@ -11,6 +11,9 @@ Required operator inputs:
 - API and worker image digests, built from the immutable runner process. The
   worker uses the same immutable runner image for worker-created solver Jobs.
 - Secret references for OIDC/JWKS, PostgreSQL, object storage, and KMS/HSM.
+- Explicit enable gates after review: `AEROFORGE_ENABLE_PRODUCTION_API=true`
+  for the API and `AEROFORGE_ENABLE_WORKER=true` for the worker. The manifests
+  keep the API gate false by default.
 - Reviewed PostgreSQL, object-store, and Kubernetes API server endpoint CIDRs
   and ports to replace the documentation ranges in `networkpolicy.yaml`.
 - A reviewed ReadWriteMany storage class and backend for `aeroforge-work` in

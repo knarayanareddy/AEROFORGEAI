@@ -76,7 +76,7 @@ LLM, RAG, and optimization remain optional later capabilities. They are not prer
 
 ### 3. Connect the proven job path to the cockpit, then harden for deployment
 
-**Current state (updated 2026-12-22):** The local bearer-protected single-user FastAPI/SQLite harness and shared typed job contract remain in place. The cockpit's opt-in engine panel uses the same `{engine, request}` contract and manifest-driven artifact descriptor for `su2-wedge`. Durable PostgreSQL routes, OIDC/RBAC, worker loop, object store, and solver-pod contracts exist behind a fail-closed `production_app.py` and explicit worker enable flag, but are not wired for production traffic and have not passed a real-cluster smoke test. External engines are not integrated; only `su2-wedge` is registered.
+**Current state (updated 2026-12-22):** The local bearer-protected single-user FastAPI/SQLite harness and shared typed job contract remain in place. The cockpit's opt-in engine panel uses the same `{engine, request}` contract and manifest-driven artifact descriptor for `su2-wedge`. Durable PostgreSQL routes, OIDC/RBAC, worker loop, object store, and solver-pod contracts are wired into `production_app.py` and the worker behind explicit enable flags (`AEROFORGE_ENABLE_PRODUCTION_API=true` and `AEROFORGE_ENABLE_WORKER=true`) plus complete production configuration; both stay fail-closed without them, local contract tests cover the authenticated `su2-wedge` flow, and a real-cluster smoke test is still required. External engines are not integrated; only `su2-wedge` is registered.
 
 **3A — Local transport integration (after Workstream 1 passes)**
 

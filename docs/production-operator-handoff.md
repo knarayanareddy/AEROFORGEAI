@@ -213,8 +213,10 @@ The repository provides:
   layer, and `worker.py`, the PostgreSQL worker loop and isolated solver-pod
   executor. Only `su2-wedge` is registered today;
 - `openapi/aeroforge-v1.yaml` for the versioned API contract;
-- `integration/aeroforge_integration/production_app.py`, which is deliberately
-  unavailable and fail-closed until the durable adapter is wired after review.
+- `integration/aeroforge_integration/production_app.py`, which mounts the
+  durable OIDC job API only when `AEROFORGE_ENABLE_PRODUCTION_API=true` and
+  every production readiness check passes; otherwise it stays fail-closed and
+  returns 503.
 
 Before enabling it:
 
@@ -222,8 +224,11 @@ Before enabling it:
    restore procedure.
 2. Provision encrypted object storage with tenant-scoped access, retention,
    deletion/legal-hold rules, and lifecycle logging.
-3. Wire the PostgreSQL adapter and object-store implementation into the API and
-   worker. Do not route production traffic to `server.py`; that file is the
+3. Provide the PostgreSQL DSN, S3-compatible store credentials, OIDC issuer,
+   audience, and JWKS file to the API and worker. Set
+   `AEROFORGE_ENABLE_PRODUCTION_API=true` for the API and
+   `AEROFORGE_ENABLE_WORKER=true` for the worker only after the other steps are
+   complete. Do not route production traffic to `server.py`; that file is the
    SQLite local harness.
 4. Generate the TypeScript client from the OpenAPI contract or keep the existing
    typed transport contract synchronized by CI.
