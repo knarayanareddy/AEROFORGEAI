@@ -7,8 +7,9 @@ info:
     service. Jobs use a registry envelope (`engine` plus engine-specific
     `request`); the server validates both against its engine registry. The
     production API uses OIDC bearer tokens and an explicit `X-Project-ID`
-    project scope header. `production_app.py` stays fail-closed until the
-    durable adapters and worker are wired after review.
+    project scope header. `production_app.py` mounts this durable OIDC route
+    layer only when `AEROFORGE_ENABLE_PRODUCTION_API=true` and production
+    configuration is complete; otherwise it stays fail-closed and returns 503.
 servers:
   - url: https://api.example.invalid
     description: Operator must replace with the reviewed staging/production origin.
