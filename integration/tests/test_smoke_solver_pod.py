@@ -52,6 +52,10 @@ def fail(message, code=1):
 
 def role_for(name):
     for prefix, role in (
+        ("aeroforge-smoke-worker-gate-", "worker_gate"),
+        ("aeroforge-smoke-neg-version-", "neg_version"),
+        ("aeroforge-smoke-neg-request-", "neg_request"),
+        ("aeroforge-smoke-neg-verify-", "neg_verify"),
         ("aeroforge-smoke-setup-", "setup"),
         ("aeroforge-smoke-solver-", "solver"),
         ("aeroforge-smoke-verify-", "verify"),
@@ -83,8 +87,13 @@ if command and command[0] == "version":
 
 if command[:2] == ["auth", "can-i"]:
     verb, resource = command[2], command[3]
-    key = f"{verb} {resource}"
-    allowed = resource == "jobs" and verb in {"create", "get", "list", "watch", "delete"}
+    all_namespaces = "--all-namespaces" in command
+    key = f"{verb} {resource}" + (" --all-namespaces" if all_namespaces else "")
+    allowed = (
+        resource == "jobs"
+        and verb in {"create", "get", "list", "watch", "delete"}
+        and not all_namespaces
+    )
     allowed = bool(state.get("auth_overrides", {}).get(key, allowed))
     sys.stdout.write("yes\n" if allowed else "no\n")
     save()
@@ -238,7 +247,10 @@ if command[:1] == ["get"]:
             if remaining > 0:
                 state.setdefault("active_polls", {})[role] = remaining - 1
                 status = {"active": 1}
-            elif role in state.get("fail_roles", []):
+            elif role in state.get("fail_roles", []) or (
+                role in {"worker_gate", "neg_version", "neg_request"}
+                and role not in state.get("unexpected_success_roles", [])
+            ):
                 status = {
                     "failed": 1,
                     "conditions": [
@@ -268,6 +280,20 @@ if command[:1] == ["get"]:
     if kind == "pods":
         items = []
         jobs = state.get("jobs", {})
+        if selector == "app.kubernetes.io/name=aeroforge,app.kubernetes.io/component=api":
+            api_pods = state.get("api_pods")
+            if api_pods is None:
+                api_pods = [{
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {"name": "aeroforge-api-pod", "namespace": namespace},
+                    "status": {
+                        "phase": "Running",
+                        "conditions": [{"type": "Ready", "status": "False"}],
+                    },
+                }]
+            items = api_pods
+            emit_json({"apiVersion": "v1", "kind": "List", "items": items})
         if selector.startswith("job-name="):
             target = selector.split("=", 1)[1]
             record = jobs.get(target)
@@ -318,6 +344,14 @@ if command[:2] == ["delete", "job"]:
     state.setdefault("deleted", []).append(name)
     emit(f'job.batch "{name}" deleted\n')
 
+if command[:1] == ["exec"]:
+    if state.get("api_exec_failure"):
+        fail("simulated API exec failure")
+    if state.get("api_probe_failure"):
+        fail("SMOKE_API_FAIL_CLOSED_ERROR simulated API mismatch")
+    state.setdefault("execs", []).append(command)
+    emit("SMOKE_API_FAIL_CLOSED_OK\n")
+
 if command[:1] == ["logs"]:
     reference = command[1]
     name = reference[4:] if reference.startswith("job/") else reference
@@ -325,10 +359,16 @@ if command[:1] == ["logs"]:
     if record is None:
         fail(f"Error from server (NotFound): pods for {name} not found")
     role = record["role"]
-    if role in state.get("fail_roles", []):
+    if role in state.get("log_overrides", {}):
+        message = state["log_overrides"][role]
+    elif role in state.get("fail_roles", []):
         message = "simulated failure\n"
     else:
         message = {
+            "worker_gate": "durable worker loop is disabled; set AEROFORGE_ENABLE_WORKER=true only after production configuration, migrations, object store, and sandbox review are complete\n",
+            "neg_version": "AEROFORGE_ENGINE_VERSION does not match the registered engine\n",
+            "neg_request": "AEROFORGE_ENGINE_REQUEST_PATH must be an existing file\n",
+            "neg_verify": "SMOKE_NEGATIVE_VERIFY_OK\n",
             "setup": "SMOKE_SETUP_OK\n",
             "solver": "solver complete\n",
             "verify": "SMOKE_VERIFY_OK deadbeef 123\n",
@@ -386,6 +426,13 @@ class SmokeSolverPodStubTests(unittest.TestCase):
         state = self.read_state()
         self.assertIn("PASS solver NetworkPolicy denies all ingress and egress", output)
         self.assertIn("PASS worker ServiceAccount cannot create pods", output)
+        self.assertIn("PASS worker ServiceAccount cannot get pods/log", output)
+        self.assertIn("PASS worker ServiceAccount cannot list jobs in all namespaces", output)
+        self.assertIn("PASS production API stays fail-closed for health and v1 routes", output)
+        self.assertIn("PASS worker startup gate fails closed without AEROFORGE_ENABLE_WORKER=true", output)
+        self.assertIn("PASS solver rejects a mismatched engine version before running SU2", output)
+        self.assertIn("PASS solver rejects a missing request file before running SU2", output)
+        self.assertIn("PASS negative solver Jobs created no bundle or solver files on the shared PVC", output)
         self.assertIn("PASS solver Job completed with real SU2 on the shared PVC", output)
         self.assertIn("PASS verifier Job verified the bundle, manifest, SU2 exit 0, and NOT_RUN physics status", output)
         self.assertIn("PASS solver-labeled Jobs cannot connect to each other or the Kubernetes API", output)
@@ -394,7 +441,13 @@ class SmokeSolverPodStubTests(unittest.TestCase):
         self.assertIn("SMOKE PASSED namespace=aeroforge", output)
 
         roles = [entry["role"] for entry in state["created"]]
-        self.assertEqual(roles, ["setup", "solver", "verify", "listen", "client", "clean"])
+        self.assertEqual(
+            roles,
+            [
+                "worker_gate", "setup", "neg_version", "neg_request",
+                "neg_verify", "solver", "verify", "listen", "client", "clean",
+            ],
+        )
         created_names = {entry["name"] for entry in state["created"]}
         self.assertEqual(set(state["deleted"]), created_names)
         self.assertEqual(state.get("jobs", {}), {})
@@ -412,6 +465,52 @@ class SmokeSolverPodStubTests(unittest.TestCase):
         self.assertEqual(
             container["command"],
             ["python", "-m", "aeroforge_integration.solver_runner"],
+        )
+
+        self.assertEqual(len(state.get("execs", [])), 1)
+        exec_call = state["execs"][0]
+        self.assertEqual(exec_call[:6], [
+            "exec", "aeroforge-api-pod", "-c", "api", "--", "python",
+        ])
+
+        worker_gate_job = next(
+            entry for entry in state["created"] if entry["role"] == "worker_gate"
+        )
+        worker_gate_pod = worker_gate_job["manifest"]["spec"]["template"]["spec"]
+        worker_gate_container = worker_gate_pod["containers"][0]
+        worker_gate_env = {
+            item["name"]: item["value"] for item in worker_gate_container["env"]
+        }
+        self.assertEqual(worker_gate_env["AEROFORGE_ENABLE_WORKER"], "false")
+        self.assertEqual(
+            worker_gate_pod["automountServiceAccountToken"], False
+        )
+        self.assertEqual(
+            worker_gate_container["envFrom"],
+            [
+                {"configMapRef": {"name": "aeroforge-production-config"}},
+                {"secretRef": {"name": "aeroforge-production-secrets"}},
+            ],
+        )
+
+        neg_version_job = next(
+            entry for entry in state["created"] if entry["role"] == "neg_version"
+        )
+        neg_version_env = {
+            item["name"]: item["value"]
+            for item in neg_version_job["manifest"]["spec"]["template"]["spec"]["containers"][0]["env"]
+        }
+        self.assertEqual(neg_version_env["AEROFORGE_ENGINE_VERSION"], "2")
+
+        neg_request_job = next(
+            entry for entry in state["created"] if entry["role"] == "neg_request"
+        )
+        neg_request_env = {
+            item["name"]: item["value"]
+            for item in neg_request_job["manifest"]["spec"]["template"]["spec"]["containers"][0]["env"]
+        }
+        self.assertTrue(
+            neg_request_env["AEROFORGE_ENGINE_REQUEST_PATH"].endswith("/missing-request.json")
         )
 
         cleanup_job = next(entry for entry in state["created"] if entry["role"] == "clean")
@@ -453,12 +552,100 @@ class SmokeSolverPodStubTests(unittest.TestCase):
         self.assertIn("Job aeroforge-smoke-solver-", message)
         self.assertIn("failed", message)
         state = self.read_state()
-        self.assertEqual([entry["role"] for entry in state["created"]], ["setup", "solver", "clean"])
+        self.assertEqual(
+            [entry["role"] for entry in state["created"]],
+            [
+                "worker_gate", "setup", "neg_version", "neg_request",
+                "neg_verify", "solver", "clean",
+            ],
+        )
         self.assertEqual(
             set(state["deleted"]),
             {entry["name"] for entry in state["created"]},
         )
         self.assertEqual(state.get("jobs", {}), {})
+
+    def test_api_probe_failure_is_rejected_before_jobs(self):
+        with self.assertRaises(self.module.SmokeError) as context:
+            self.invoke({"api_probe_failure": True})
+        self.assertIn("API fail-closed check failed", str(context.exception))
+        state = self.read_state()
+        self.assertEqual(state.get("created", []), [])
+        self.assertEqual(state.get("jobs", {}), {})
+
+    def test_api_exec_failure_is_rejected(self):
+        with self.assertRaises(self.module.SmokeError) as context:
+            self.invoke({"api_exec_failure": True})
+        self.assertIn("simulated API exec failure", str(context.exception))
+        state = self.read_state()
+        self.assertEqual(state.get("created", []), [])
+
+    def test_api_requires_running_pod(self):
+        with self.assertRaises(self.module.SmokeError) as context:
+            self.invoke({"api_pods": []})
+        self.assertIn("no running API pod", str(context.exception))
+        state = self.read_state()
+        self.assertEqual(state.get("created", []), [])
+
+    def test_worker_gate_must_fail_closed(self):
+        with self.assertRaises(self.module.SmokeError) as context:
+            self.invoke({"unexpected_success_roles": ["worker_gate"]})
+        self.assertIn("must fail closed", str(context.exception))
+        state = self.read_state()
+        self.assertEqual(
+            [entry["role"] for entry in state["created"]],
+            ["worker_gate", "clean"],
+        )
+        self.assertEqual(state.get("jobs", {}), {})
+
+    def test_worker_gate_requires_disabled_message(self):
+        with self.assertRaises(self.module.SmokeError) as context:
+            self.invoke({"log_overrides": {"worker_gate": "wrong message\n"}})
+        self.assertIn("worker startup gate fails closed", str(context.exception))
+        state = self.read_state()
+        self.assertIn("clean", [entry["role"] for entry in state["created"]])
+        self.assertEqual(state.get("jobs", {}), {})
+
+    def test_negative_solver_version_must_fail(self):
+        with self.assertRaises(self.module.SmokeError) as context:
+            self.invoke({"unexpected_success_roles": ["neg_version"]})
+        self.assertIn("must fail closed", str(context.exception))
+        state = self.read_state()
+        self.assertIn("clean", [entry["role"] for entry in state["created"]])
+        self.assertEqual(state.get("jobs", {}), {})
+
+    def test_negative_solver_request_requires_expected_error(self):
+        with self.assertRaises(self.module.SmokeError) as context:
+            self.invoke({"log_overrides": {"neg_request": "wrong message\n"}})
+        self.assertIn("solver rejects a missing request file", str(context.exception))
+        state = self.read_state()
+        self.assertIn("clean", [entry["role"] for entry in state["created"]])
+        self.assertEqual(state.get("jobs", {}), {})
+
+    def test_negative_solver_output_check_must_pass(self):
+        with self.assertRaises(self.module.SmokeError) as context:
+            self.invoke({"fail_roles": ["neg_verify"]})
+        self.assertIn("Job aeroforge-smoke-neg-verify-", str(context.exception))
+        state = self.read_state()
+        self.assertIn("clean", [entry["role"] for entry in state["created"]])
+        self.assertEqual(state.get("jobs", {}), {})
+
+    def test_rbac_rejects_pod_logs_permission(self):
+        with self.assertRaises(self.module.SmokeError) as context:
+            self.invoke({"auth_overrides": {"get pods/log": True}})
+        self.assertIn("worker ServiceAccount cannot get pods/log", str(context.exception))
+        state = self.read_state()
+        self.assertEqual(state.get("created", []), [])
+
+    def test_rbac_rejects_cluster_wide_job_listing(self):
+        with self.assertRaises(self.module.SmokeError) as context:
+            self.invoke({"auth_overrides": {"list jobs --all-namespaces": True}})
+        self.assertIn(
+            "worker ServiceAccount cannot list jobs in all namespaces",
+            str(context.exception),
+        )
+        state = self.read_state()
+        self.assertEqual(state.get("created", []), [])
 
     def test_cleanup_failure_reports_manual_recovery(self):
         with self.assertRaises(self.module.SmokeError) as context:

@@ -107,9 +107,10 @@ python3 scripts/smoke-solver-pod.py --namespace aeroforge
 
 The script needs a kubeconfig that can read the namespace's Deployment,
 ConfigMap, PVC, NetworkPolicies, Role, RoleBinding, and Service objects, manage
-Jobs and Pods, and run `kubectl auth can-i --as` for the worker
-ServiceAccount. The script uses the deployed worker Deployment image and
-ConfigMap; it does not take an image or PVC override.
+Jobs and Pods, run `kubectl auth can-i --as` for the worker ServiceAccount, and
+run `kubectl exec` in a running API pod for the fail-closed HTTP checks. The
+script uses the deployed worker Deployment image and ConfigMap; it does not take
+an image or PVC override.
 
 The smoke test checks:
 
@@ -118,14 +119,23 @@ The smoke test checks:
 - the PVC is Bound and supports `ReadWriteMany`;
 - the solver NetworkPolicy selects `solver-sandbox` and denies all ingress and
   egress, and the default-deny policy exists;
+- the production API stays fail-closed: `/health/live` is live, `/health/ready`
+  and `/health` return 503 with the adapter-disabled finding, and `/v1/...`
+  returns 503 with `production_adapter_not_enabled`;
+- a temporary worker Job with `AEROFORGE_ENABLE_WORKER=false` exits non-zero
+  with the disabled-gate message and creates no solver Jobs;
+- negative solver Jobs with a mismatched engine version or a missing request
+  file exit non-zero with the expected error and leave no bundle or solver
+  files on the shared PVC;
 - a real solver Job has the expected pod spec and completes with SU2 exit 0,
   while setup and verifier Jobs read and write the same shared PVC and verify
   the bundle digest, v2 manifest publication descriptors, manifest entries, and
   `NOT_RUN` physics status;
 - a listener Job and client Job with the `solver-sandbox` label cannot connect
   to each other or to the Kubernetes API Service;
-- the worker ServiceAccount can manage Jobs but cannot manage pods, secrets,
-  service accounts, role bindings, or pod exec;
+- the worker ServiceAccount can manage Jobs but cannot manage pods, pod logs,
+  secrets, service accounts, role bindings, pod exec, or Jobs across all
+  namespaces;
 - cleanup deletes all smoke Jobs and pods and removes the smoke directory from
   the shared PVC.
 

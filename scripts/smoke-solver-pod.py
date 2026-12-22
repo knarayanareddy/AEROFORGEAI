@@ -4,12 +4,14 @@
 Run this on a staging or review cluster after applying the production
 kustomization with reviewed values. It checks the deployed worker image,
 ConfigMap, shared ReadWriteMany PVC, solver Job pod spec, live NetworkPolicy
-denial, worker ServiceAccount RBAC, and cleanup.
+denial, worker ServiceAccount RBAC, fail-closed API and worker startup checks,
+negative solver startup Jobs, and cleanup.
 
 It does not test worker egress to PostgreSQL or object storage, API ingress,
 artifact upload, or physics validation. It needs a kubeconfig that can manage
-Jobs and Pods in the namespace and run `kubectl auth can-i --as` for the worker
-ServiceAccount. The test fails closed when NetworkPolicy is missing or not
+Jobs and Pods in the namespace, run `kubectl auth can-i --as` for the worker
+ServiceAccount, and run `kubectl exec` in a running API pod for the fail-closed
+HTTP checks. The test fails closed when NetworkPolicy is missing or not
 enforced by the cluster CNI.
 """
 from __future__ import annotations
@@ -32,6 +34,9 @@ ROLE = "aeroforge-worker-solver-jobs"
 ROLE_BINDING = ROLE
 SANDBOX_POLICY = "aeroforge-solver-sandbox"
 DEFAULT_DENY_POLICY = "aeroforge-default-deny"
+PRODUCTION_SECRET = "aeroforge-production-secrets"
+API_CONTAINER = "api"
+API_LABELS = "app.kubernetes.io/name=aeroforge,app.kubernetes.io/component=api"
 SMOKE_LABEL = "aeroforge.dev/smoke-run"
 IMMUTABLE_IMAGE = re.compile(r"^\S+@sha256:[0-9a-f]{64}$")
 
@@ -154,6 +159,75 @@ for name, host, port in targets:
 print("SMOKE_NETWORK_DENIED_OK", flush=True)
 '''
 
+API_PROBE_SCRIPT = r'''
+import json
+import urllib.error
+import urllib.request
+
+base = "http://127.0.0.1:8000"
+
+
+def fetch(path):
+    request = urllib.request.Request(base + path, method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            status = response.status
+            body = response.read()
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        body = exc.read()
+    try:
+        data = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        data = {}
+    return status, data
+
+
+status, body = fetch("/health/live")
+if status != 200 or body.get("status") != "ok":
+    raise SystemExit(f"/health/live is not live: {status} {body}")
+
+status, body = fetch("/health/ready")
+findings = body.get("findings")
+finding = "durable API adapter is not enabled; local harness cannot serve production traffic"
+if status != 503 or body.get("ready") is not False or not isinstance(findings, list) or finding not in findings:
+    raise SystemExit(f"/health/ready is not fail-closed: {status} {body}")
+
+status, body = fetch("/health")
+if status != 503 or body.get("ready") is not False:
+    raise SystemExit(f"/health is not fail-closed: {status} {body}")
+
+status, body = fetch("/v1/smoke")
+detail = body.get("detail") if isinstance(body.get("detail"), dict) else {}
+if status != 503 or detail.get("code") != "production_adapter_not_enabled":
+    raise SystemExit(f"/v1 route is not fail-closed: {status} {body}")
+
+print("SMOKE_API_FAIL_CLOSED_OK", flush=True)
+'''
+
+NEGATIVE_VERIFY_SCRIPT = r'''
+from pathlib import Path
+import os
+
+workdir = Path(os.environ["AEROFORGE_SMOKE_WORKDIR"])
+forbidden = (
+    "aeroforge-run.zip",
+    "aeroforge-run.zip.sha256",
+    "manifest.json",
+    "solver.json",
+    "verification.json",
+    "case.json",
+)
+present = sorted(
+    str(path.relative_to(workdir))
+    for name in forbidden
+    for path in workdir.rglob(name)
+)
+if present:
+    raise SystemExit("negative solver Job wrote outputs: " + ", ".join(present))
+print("SMOKE_NEGATIVE_VERIFY_OK", flush=True)
+'''
+
 CLEANUP_SCRIPT = r'''
 from pathlib import Path
 import os
@@ -215,10 +289,13 @@ class SmokeTest:
         result = self.kubectl("-n", self.ns, "get", kind, "-l", selector, "-o", "json")
         return json.loads(result.stdout).get("items", [])
 
-    def can_i(self, verb: str, resource: str, user: str) -> bool:
-        result = self.kubectl(
-            "auth", "can-i", verb, resource, f"--as={user}", "-n", self.ns, check=False
-        )
+    def can_i(self, verb: str, resource: str, user: str, *, all_namespaces: bool = False) -> bool:
+        args = ["auth", "can-i", verb, resource, f"--as={user}"]
+        if all_namespaces:
+            args.append("--all-namespaces")
+        else:
+            args.extend(["-n", self.ns])
+        result = self.kubectl(*args, check=False)
         answer = result.stdout.strip().lower()
         if result.returncode not in (0, 1) or answer not in ("yes", "no"):
             detail = result.stderr.strip() or result.stdout.strip()
@@ -279,6 +356,7 @@ class SmokeTest:
         for verb, resource in (
             ("create", "pods"),
             ("get", "pods"),
+            ("get", "pods/log"),
             ("get", "secrets"),
             ("create", "pods/exec"),
             ("create", "serviceaccounts"),
@@ -288,6 +366,10 @@ class SmokeTest:
                 not self.can_i(verb, resource, user),
                 f"worker ServiceAccount cannot {verb} {resource}",
             )
+        self.check(
+            not self.can_i("list", "jobs", user, all_namespaces=True),
+            "worker ServiceAccount cannot list jobs in all namespaces",
+        )
 
     def preflight(self) -> None:
         self.kubectl("version", "--client")
@@ -389,6 +471,8 @@ class SmokeTest:
         *,
         deadline: int | None = None,
         lightweight: bool = False,
+        env_from: list[dict[str, str]] | None = None,
+        container_name: str = "solver",
     ):
         labels = {
             "app.kubernetes.io/name": "aeroforge",
@@ -400,6 +484,28 @@ class SmokeTest:
             if lightweight
             else {"requests": {"cpu": "1", "memory": "1Gi"}, "limits": {"cpu": "4", "memory": "8Gi"}}
         )
+        container = {
+            "name": container_name,
+            "image": self.image,
+            "imagePullPolicy": "IfNotPresent",
+            "command": command,
+            "env": [
+                {"name": key, "value": str(value)}
+                for key, value in (env or {}).items()
+            ],
+            "resources": resources,
+            "securityContext": {
+                "allowPrivilegeEscalation": False,
+                "readOnlyRootFilesystem": True,
+                "capabilities": {"drop": ["ALL"]},
+            },
+            "volumeMounts": [
+                {"name": "work", "mountPath": self.work_mount},
+                {"name": "tmp", "mountPath": "/tmp"},
+            ],
+        }
+        if env_from:
+            container["envFrom"] = env_from
         return {
             "apiVersion": "batch/v1",
             "kind": "Job",
@@ -422,28 +528,7 @@ class SmokeTest:
                             "fsGroupChangePolicy": "OnRootMismatch",
                             "seccompProfile": {"type": "RuntimeDefault"},
                         },
-                        "containers": [
-                            {
-                                "name": "solver",
-                                "image": self.image,
-                                "imagePullPolicy": "IfNotPresent",
-                                "command": command,
-                                "env": [
-                                    {"name": key, "value": str(value)}
-                                    for key, value in (env or {}).items()
-                                ],
-                                "resources": resources,
-                                "securityContext": {
-                                    "allowPrivilegeEscalation": False,
-                                    "readOnlyRootFilesystem": True,
-                                    "capabilities": {"drop": ["ALL"]},
-                                },
-                                "volumeMounts": [
-                                    {"name": "work", "mountPath": self.work_mount},
-                                    {"name": "tmp", "mountPath": "/tmp"},
-                                ],
-                            }
-                        ],
+                        "containers": [container],
                         "volumes": [
                             {"name": "work", "persistentVolumeClaim": {"claimName": self.pvc_name}},
                             {"name": "tmp", "emptyDir": {"sizeLimit": "2Gi"}},
@@ -486,6 +571,23 @@ class SmokeTest:
                 )
             time.sleep(1)
         raise SmokeError(f"Job {name} did not finish within {limit}s\n{self.job_logs(name)}")
+
+    def wait_job_failed(self, name: str, timeout: int | None = None):
+        limit = self.args.timeout if timeout is None else timeout
+        deadline = time.monotonic() + limit
+        while time.monotonic() < deadline:
+            job = self.get_json("job", name)
+            status = job.get("status") or {}
+            if int(status.get("succeeded") or 0) >= 1:
+                raise SmokeError(
+                    f"Job {name} succeeded but must fail closed\n{self.job_logs(name)}"
+                )
+            if int(status.get("failed") or 0) >= 1:
+                return job
+            time.sleep(1)
+        raise SmokeError(
+            f"Job {name} did not fail within {limit}s\n{self.job_logs(name)}"
+        )
 
     def wait_listener(self, name: str, timeout: int = 120) -> str:
         deadline = time.monotonic() + timeout
@@ -600,6 +702,127 @@ class SmokeTest:
             "solver pod uses the shared PVC and bounded tmp volume",
         )
 
+    def wait_api_pod(self) -> str:
+        result = self.kubectl(
+            "-n", self.ns, "get", "pods", "-l", API_LABELS, "-o", "json", check=False
+        )
+        if result.returncode != 0:
+            detail = result.stderr.strip() or result.stdout.strip()
+            raise SmokeError(f"could not list API pods: {detail}")
+        try:
+            items = json.loads(result.stdout).get("items", [])
+        except json.JSONDecodeError as exc:
+            raise SmokeError("kubectl returned invalid JSON for API pods") from exc
+        for pod in items:
+            name = (pod.get("metadata") or {}).get("name")
+            phase = (pod.get("status") or {}).get("phase")
+            if name and phase == "Running":
+                return str(name)
+        raise SmokeError("no running API pod found for fail-closed checks")
+
+    def run_api_checks(self) -> None:
+        pod = self.wait_api_pod()
+        result = self.kubectl(
+            "-n", self.ns, "exec", pod, "-c", API_CONTAINER, "--",
+            "python", "-c", API_PROBE_SCRIPT, check=False,
+        )
+        output = (result.stdout + result.stderr).strip()
+        if result.returncode != 0 or "SMOKE_API_FAIL_CLOSED_OK" not in result.stdout:
+            raise SmokeError(f"API fail-closed check failed: {output[:1200]}")
+        self.check(True, "production API stays fail-closed for health and v1 routes")
+
+    def run_worker_gate_check(self) -> None:
+        name = f"aeroforge-smoke-worker-gate-{self.run_id}"
+        limit = min(self.args.timeout, 120)
+        self.create_job(
+            self.job_manifest(
+                name,
+                ["python", "-m", "aeroforge_integration.worker"],
+                {"AEROFORGE_ENABLE_WORKER": "false"},
+                deadline=limit,
+                lightweight=True,
+                env_from=[
+                    {"configMapRef": {"name": CONFIGMAP}},
+                    {"secretRef": {"name": PRODUCTION_SECRET}},
+                ],
+                container_name="worker",
+            )
+        )
+        self.wait_job_failed(name, timeout=limit)
+        self.check(
+            "durable worker loop is disabled" in self.job_logs(name),
+            "worker startup gate fails closed without AEROFORGE_ENABLE_WORKER=true",
+        )
+
+    def run_negative_solver_checks(self) -> None:
+        limit = min(self.args.timeout, 120)
+        base_env = {
+            "AEROFORGE_SOLVER_WORKDIR": self.workdir,
+            "AEROFORGE_ENGINE_ID": "su2-wedge",
+            "AEROFORGE_ENGINE_TIMEOUT": "300",
+            "SU2_BIN": self.su2_bin,
+            "AEROFORGE_REPO_ROOT": self.repo_root,
+        }
+        command = ["python", "-m", "aeroforge_integration.solver_runner"]
+
+        wrong_version = f"aeroforge-smoke-neg-version-{self.run_id}"
+        self.create_job(
+            self.job_manifest(
+                wrong_version,
+                command,
+                {
+                    **base_env,
+                    "AEROFORGE_ENGINE_VERSION": "2",
+                    "AEROFORGE_ENGINE_REQUEST_PATH": f"{self.workdir}/request.json",
+                },
+                deadline=limit,
+                lightweight=True,
+            )
+        )
+        self.wait_job_failed(wrong_version, timeout=limit)
+        self.check(
+            "AEROFORGE_ENGINE_VERSION does not match the registered engine"
+            in self.job_logs(wrong_version),
+            "solver rejects a mismatched engine version before running SU2",
+        )
+
+        missing_request = f"aeroforge-smoke-neg-request-{self.run_id}"
+        self.create_job(
+            self.job_manifest(
+                missing_request,
+                command,
+                {
+                    **base_env,
+                    "AEROFORGE_ENGINE_VERSION": "1",
+                    "AEROFORGE_ENGINE_REQUEST_PATH": f"{self.workdir}/missing-request.json",
+                },
+                deadline=limit,
+                lightweight=True,
+            )
+        )
+        self.wait_job_failed(missing_request, timeout=limit)
+        self.check(
+            "AEROFORGE_ENGINE_REQUEST_PATH must be an existing file"
+            in self.job_logs(missing_request),
+            "solver rejects a missing request file before running SU2",
+        )
+
+        verifier = f"aeroforge-smoke-neg-verify-{self.run_id}"
+        self.create_job(
+            self.job_manifest(
+                verifier,
+                ["python", "-c", NEGATIVE_VERIFY_SCRIPT],
+                {"AEROFORGE_SMOKE_WORKDIR": self.workdir},
+                deadline=limit,
+                lightweight=True,
+            )
+        )
+        self.wait_job(verifier, timeout=limit)
+        self.check(
+            "SMOKE_NEGATIVE_VERIFY_OK" in self.job_logs(verifier),
+            "negative solver Jobs created no bundle or solver files on the shared PVC",
+        )
+
     def run_solver_job(self) -> None:
         nonce = secrets.token_hex(16)
         setup = f"aeroforge-smoke-setup-{self.run_id}"
@@ -618,6 +841,7 @@ class SmokeTest:
             "SMOKE_SETUP_OK" in self.job_logs(setup),
             "setup Job created the shared work directory without a service account token",
         )
+        self.run_negative_solver_checks()
         solver = f"aeroforge-smoke-solver-{self.run_id}"
         self.create_job(
             self.job_manifest(
@@ -736,6 +960,8 @@ class SmokeTest:
         failure = None
         try:
             self.preflight()
+            self.run_api_checks()
+            self.run_worker_gate_check()
             self.run_solver_job()
             self.run_network_probe()
         except Exception as exc:
