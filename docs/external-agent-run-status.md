@@ -15,7 +15,7 @@ BLOCKED. Jobs remain `SCAFFOLD`/`NOT_RUN`. WP6 is out of scope by the handoff.
 
 ## Baseline and source state
 
-- Repository: `https://github.com/knarayanareddy/AEROFORGEAI-`
+- Repository: `https://github.com/knarayanareddy/AEROFORGEAI`
 - Confirmed `main` commit: `e67ca03b9beb6753ad125424c246659b38087a2c`
   (`Merge pull request #13 ...`, 2026-12-08 16:59:15 +0100). The handoff text says
   "PR #12 merged"; PR #13 was already merged when work started, so this status
