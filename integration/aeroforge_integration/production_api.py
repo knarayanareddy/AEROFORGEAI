@@ -36,6 +36,12 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .artifact_contract import is_valid_artifact_name
+from .cad_editor_bridge import (
+    CadEditorBridge,
+    CadEditorNotFoundError,
+    CadEditorUpstreamError,
+    CadEditorValidationError,
+)
 from .cad_intent import parse_cad_prompt
 from .config import Settings, readiness_report
 from .engines import DEFAULT_ENGINE_REGISTRY, EngineRegistry, UnknownEngineError
@@ -67,6 +73,26 @@ class EngineJobSubmission(BaseModel):
 class CadIntentSubmission(BaseModel):
     model_config = ConfigDict(extra="forbid")
     prompt: str = Field(min_length=1, max_length=1000)
+
+
+class CadEditorSessionSubmission(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    jobId: str = Field(min_length=1, max_length=128)
+    artifactName: str = Field(min_length=1, max_length=128)
+
+
+class CadEditorEditSubmission(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    op: str = Field(min_length=1, max_length=32)
+    handles: list[str] | None = None
+    action: str | None = None
+    vector: list[float] | None = None
+    entities: list[dict[str, Any]] | None = None
+
+
+class CadEditorExportSubmission(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    format: str = Field(min_length=1, max_length=8)
 
 
 def _project_ids(principal: Principal) -> frozenset[UUID]:
@@ -200,6 +226,7 @@ def create_production_api_app(
     authenticator: OidcAuthenticator,
     artifact_store: ArtifactStore,
     registry: EngineRegistry | None = None,
+    cad_editor: CadEditorBridge | None = None,
 ) -> FastAPI:
     if not isinstance(settings, Settings):
         raise TypeError("settings must be a Settings instance")
@@ -213,7 +240,10 @@ def create_production_api_app(
         raise TypeError("artifact_store must implement ArtifactStore")
     if registry is not None and not isinstance(registry, EngineRegistry):
         raise TypeError("registry must be an EngineRegistry")
+    if cad_editor is not None and not isinstance(cad_editor, CadEditorBridge):
+        raise TypeError("cad_editor must be a CadEditorBridge")
     engines = registry if registry is not None else DEFAULT_ENGINE_REGISTRY
+    editor_bridge = cad_editor
 
     app = FastAPI(
         title="AeroForge durable production API",
@@ -227,6 +257,8 @@ def create_production_api_app(
     app.state.authenticator = authenticator
     app.state.artifact_store = artifact_store
     app.state.engines = engines
+    if editor_bridge is not None:
+        app.state.cad_editor = editor_bridge
     app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(RequestSizeLimitMiddleware, max_bytes=settings.request_max_bytes)
     app.add_middleware(
@@ -237,7 +269,7 @@ def create_production_api_app(
         CORSMiddleware,
         allow_origins=[settings.public_origin] if settings.public_origin.startswith("https://") else [],
         allow_credentials=False,
-        allow_methods=["GET", "POST"],
+        allow_methods=["GET", "POST", "DELETE"],
         allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "Last-Event-ID", PROJECT_HEADER],
     )
 
@@ -939,5 +971,509 @@ def create_production_api_app(
                 "Content-Disposition": f'attachment; filename="{name}"',
             },
         )
+
+    if editor_bridge is not None:
+        def _authorize_editor(
+            request: Request,
+            principal: Principal,
+            *,
+            action: str,
+        ) -> tuple[UUID, UUID, UUID]:
+            """Apply the same OIDC, project, role, and membership gates to editor routes."""
+            tenant_id, user_id = _resolve_identity(store, principal)
+            project_header = _parse_project_header(request)
+            if project_header is None:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=str(tenant_id),
+                    detail={"reason": "project_header"},
+                )
+                raise HTTPException(status_code=400, detail=f"{PROJECT_HEADER} must be a project UUID")
+            projects = _project_ids(principal)
+            if len(projects) != 1:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=str(tenant_id),
+                    detail={"reason": "project_scope"},
+                )
+                raise HTTPException(
+                    status_code=403,
+                    detail="token must name exactly one project for CAD editor access",
+                )
+            project_id = next(iter(projects))
+            if project_header != project_id:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=str(project_id),
+                    detail={"reason": "project_header_mismatch"},
+                )
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"{PROJECT_HEADER} does not match the token project scope",
+                )
+            try:
+                _require_project_scope(principal, project_id, required_role="engineer")
+            except PermissionError as exc:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=str(project_id),
+                    detail={"reason": "role"},
+                )
+                raise HTTPException(status_code=403, detail="role authorization failed") from exc
+            if not store.is_project_engineer(
+                tenant_id=tenant_id,
+                project_id=project_id,
+                user_id=user_id,
+            ):
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=str(project_id),
+                    detail={"reason": "membership"},
+                )
+                raise HTTPException(
+                    status_code=403,
+                    detail="user is not an engineer/admin member of the project",
+                )
+            return tenant_id, user_id, project_id
+
+        @app.get("/v1/cad/editor/ready")
+        def cad_editor_ready(
+            request: Request,
+            principal: Principal = Depends(authenticate),
+        ) -> dict[str, Any]:
+            tenant_id, _user_id, project_id = _authorize_editor(request, principal, action="cad.editor.ready")
+            result = editor_bridge.ready()
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action="cad.editor.ready",
+                outcome="allow",
+                subject=str(project_id),
+                detail={
+                    "enabled": bool(result.get("enabled")),
+                    "available": bool(result.get("available")),
+                },
+            )
+            return result
+
+        @app.post("/v1/cad/editor/sessions", status_code=201, response_model=None)
+        def cad_editor_open_session(
+            payload: CadEditorSessionSubmission,
+            request: Request,
+            principal: Principal = Depends(authenticate),
+        ) -> JSONResponse:
+            action = "cad.editor.open"
+            tenant_id, user_id, project_id = _authorize_editor(request, principal, action=action)
+            if not editor_bridge.enabled:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=str(project_id),
+                    detail={"reason": "editor_unavailable"},
+                )
+                raise HTTPException(status_code=503, detail=editor_bridge.unavailable_reason)
+            parsed_job_id = _parse_job_id(payload.jobId)
+            if not is_valid_artifact_name(payload.artifactName):
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=str(parsed_job_id),
+                    detail={"reason": "invalid_artifact_name"},
+                )
+                raise HTTPException(status_code=400, detail="artifactName is invalid")
+            state = store.get_authorized(
+                tenant_id=tenant_id,
+                project_id=project_id,
+                job_id=parsed_job_id,
+                user_id=user_id,
+            )
+            if state is None:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=str(parsed_job_id),
+                    detail={"reason": "job_access"},
+                )
+                raise HTTPException(status_code=404, detail="job not found")
+            if state["status"] != "succeeded":
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=str(parsed_job_id),
+                    detail={"reason": "job_not_succeeded"},
+                )
+                raise HTTPException(status_code=404, detail="job artifact not available")
+            try:
+                metadata, data = _load_artifact_bytes(
+                    store=store,
+                    artifact_store=artifact_store,
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                    job_id=parsed_job_id,
+                    name=payload.artifactName,
+                )
+            except LookupError as exc:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=str(parsed_job_id),
+                    detail={"reason": "not_found_or_expired"},
+                )
+                raise HTTPException(status_code=404, detail="artifact not found") from exc
+            except ValueError as exc:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=str(parsed_job_id),
+                    detail={"reason": "integrity"},
+                )
+                raise HTTPException(status_code=409, detail="artifact bytes failed integrity verification") from exc
+            try:
+                result = editor_bridge.open_session(
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                    user_id=user_id,
+                    job_id=parsed_job_id,
+                    artifact_name=payload.artifactName,
+                    data=data,
+                    artifact_sha256=str(metadata["sha256"]),
+                )
+            except CadEditorValidationError as exc:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=str(parsed_job_id),
+                    detail={"reason": "invalid_artifact"},
+                )
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            except CadEditorUpstreamError as exc:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=str(parsed_job_id),
+                    detail={"reason": "upstream"},
+                )
+                raise HTTPException(status_code=502, detail="CAD editor sidecar request failed") from exc
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action=action,
+                outcome="allow",
+                subject=str(result["sessionId"]),
+                detail={"job_id": str(parsed_job_id), "artifact": payload.artifactName},
+            )
+            return JSONResponse(status_code=201, content=result)
+
+        @app.get("/v1/cad/editor/sessions/{session_id}")
+        def cad_editor_session_state(
+            session_id: str,
+            request: Request,
+            principal: Principal = Depends(authenticate),
+        ) -> dict[str, Any]:
+            action = "cad.editor.read"
+            tenant_id, user_id, project_id = _authorize_editor(request, principal, action=action)
+            if not editor_bridge.enabled:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=str(project_id),
+                    detail={"reason": "editor_unavailable"},
+                )
+                raise HTTPException(status_code=503, detail=editor_bridge.unavailable_reason)
+            try:
+                result = editor_bridge.get_session_state(
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                    user_id=user_id,
+                    session_id=session_id,
+                )
+            except CadEditorNotFoundError as exc:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=session_id[:64],
+                    detail={"reason": "session_not_found"},
+                )
+                raise HTTPException(status_code=404, detail="editor session not found") from exc
+            except CadEditorUpstreamError as exc:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=session_id[:64],
+                    detail={"reason": "upstream"},
+                )
+                raise HTTPException(status_code=502, detail="CAD editor sidecar request failed") from exc
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action=action,
+                outcome="allow",
+                subject=session_id,
+                detail={"job_id": result["jobId"]},
+            )
+            return result
+
+        @app.post("/v1/cad/editor/sessions/{session_id}/edits")
+        def cad_editor_apply_edit(
+            session_id: str,
+            payload: CadEditorEditSubmission,
+            request: Request,
+            principal: Principal = Depends(authenticate),
+        ) -> dict[str, Any]:
+            action = "cad.editor.edit"
+            tenant_id, user_id, project_id = _authorize_editor(request, principal, action=action)
+            if not editor_bridge.enabled:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=str(project_id),
+                    detail={"reason": "editor_unavailable"},
+                )
+                raise HTTPException(status_code=503, detail=editor_bridge.unavailable_reason)
+            edit = payload.model_dump(exclude_unset=True)
+            try:
+                result = editor_bridge.apply_edit(
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                    user_id=user_id,
+                    session_id=session_id,
+                    edit=edit,
+                )
+            except CadEditorValidationError as exc:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=session_id[:64],
+                    detail={"reason": "invalid_edit"},
+                )
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            except CadEditorNotFoundError as exc:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=session_id[:64],
+                    detail={"reason": "session_not_found"},
+                )
+                raise HTTPException(status_code=404, detail="editor session not found") from exc
+            except CadEditorUpstreamError as exc:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=session_id[:64],
+                    detail={"reason": "upstream"},
+                )
+                raise HTTPException(status_code=502, detail="CAD editor sidecar request failed") from exc
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action=action,
+                outcome="allow",
+                subject=session_id,
+                detail={"op": payload.op},
+            )
+            return result
+
+        @app.post("/v1/cad/editor/sessions/{session_id}/export", status_code=201, response_model=None)
+        def cad_editor_export(
+            session_id: str,
+            payload: CadEditorExportSubmission,
+            request: Request,
+            principal: Principal = Depends(authenticate),
+        ) -> JSONResponse:
+            action = "cad.editor.export"
+            tenant_id, user_id, project_id = _authorize_editor(request, principal, action=action)
+            if not editor_bridge.enabled:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=str(project_id),
+                    detail={"reason": "editor_unavailable"},
+                )
+                raise HTTPException(status_code=503, detail=editor_bridge.unavailable_reason)
+            try:
+                result = editor_bridge.export_session(
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                    user_id=user_id,
+                    session_id=session_id,
+                    format=payload.format,
+                )
+            except CadEditorValidationError as exc:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=session_id[:64],
+                    detail={"reason": "invalid_format"},
+                )
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            except CadEditorNotFoundError as exc:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=session_id[:64],
+                    detail={"reason": "session_not_found"},
+                )
+                raise HTTPException(status_code=404, detail="editor session not found") from exc
+            except CadEditorUpstreamError as exc:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=session_id[:64],
+                    detail={"reason": "upstream"},
+                )
+                raise HTTPException(status_code=502, detail="CAD editor sidecar request failed") from exc
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action=action,
+                outcome="allow",
+                subject=session_id,
+                detail={
+                    "format": result["format"],
+                    "sha256": result["sha256"],
+                    "changed": result["changed"],
+                },
+            )
+            return JSONResponse(status_code=201, content=result)
+
+        @app.delete("/v1/cad/editor/sessions/{session_id}")
+        def cad_editor_close_session(
+            session_id: str,
+            request: Request,
+            principal: Principal = Depends(authenticate),
+        ) -> dict[str, Any]:
+            action = "cad.editor.close"
+            tenant_id, user_id, project_id = _authorize_editor(request, principal, action=action)
+            if not editor_bridge.enabled:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=str(project_id),
+                    detail={"reason": "editor_unavailable"},
+                )
+                raise HTTPException(status_code=503, detail=editor_bridge.unavailable_reason)
+            try:
+                result = editor_bridge.close_session(
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                    user_id=user_id,
+                    session_id=session_id,
+                )
+            except CadEditorNotFoundError as exc:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=session_id[:64],
+                    detail={"reason": "session_not_found"},
+                )
+                raise HTTPException(status_code=404, detail="editor session not found") from exc
+            except CadEditorUpstreamError as exc:
+                _audit(
+                    store,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    action=action,
+                    outcome="deny",
+                    subject=session_id[:64],
+                    detail={"reason": "upstream"},
+                )
+                raise HTTPException(status_code=502, detail="CAD editor sidecar request failed") from exc
+            _audit(
+                store,
+                tenant_id=tenant_id,
+                principal=principal,
+                action=action,
+                outcome="allow",
+                subject=session_id,
+            )
+            return result
 
     return app
