@@ -11,6 +11,8 @@ from typing import Any
 
 from .cad_contract import validate_cad_request
 
+_OCC_POOL_CONFIGURED = False
+
 
 def _require_cadquery():
     try:
@@ -21,6 +23,16 @@ def _require_cadquery():
         ) from exc
     if getattr(cq, "__version__", None) != "2.5.2":
         raise RuntimeError(f"expected pinned CadQuery 2.5.2, got {getattr(cq, '__version__', 'unknown')}")
+    # Keep OpenCASCADE boolean and parallel helpers single-threaded. The engine
+    # runs under a per-UID process/thread cap (exec_limited RLIMIT_NPROC=64),
+    # where OCC can block if it cannot create worker threads. Initializing the
+    # default OSD pool with one thread avoids that thread creation entirely.
+    global _OCC_POOL_CONFIGURED
+    if not _OCC_POOL_CONFIGURED:
+        from OCP.OSD import OSD_ThreadPool
+        pool = OSD_ThreadPool.DefaultPool_s(1)
+        pool.SetNbDefaultThreadsToLaunch(1)
+        _OCC_POOL_CONFIGURED = True
     return cq
 
 
