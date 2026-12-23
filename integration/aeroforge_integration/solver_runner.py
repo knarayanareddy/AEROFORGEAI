@@ -9,6 +9,7 @@ remain supported only when no request file is supplied, for direct image smoke.
 """
 from __future__ import annotations
 
+import faulthandler
 import importlib
 import json
 import os
@@ -151,6 +152,9 @@ def _load_runner(spec: EngineSpec):
 
 
 def main() -> None:
+    # Temporary CI diagnostic: show where a stuck runner is blocked.
+    faulthandler.enable()
+    faulthandler.dump_traceback_later(10, repeat=True)
     registry: EngineRegistry = DEFAULT_ENGINE_REGISTRY
     engine_id = os.environ.get("AEROFORGE_ENGINE_ID", "").strip()
     engine_version = os.environ.get("AEROFORGE_ENGINE_VERSION", "").strip()

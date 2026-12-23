@@ -96,6 +96,30 @@ def stop_job(client: TestClient, job_id: str, timeout: float = 5.0) -> dict[str,
     return last
 
 
+def job_diagnostics(client: TestClient, job_id: str) -> str:
+    try:
+        job = client.app.state.store.get(job_id)
+        if job is None:
+            return "diagnostics: job missing"
+        workdir = Path(str(job["workdir"]))
+        if not workdir.is_dir():
+            return f"diagnostics: workdir missing: {workdir}"
+        files = sorted(
+            f"{item.name}={item.stat().st_size}"
+            for item in workdir.iterdir()
+            if item.is_file()
+        )
+        raw_log = workdir / "api-runner-raw.log"
+        tail = (
+            raw_log.read_text(encoding="utf-8", errors="replace")[-4000:]
+            if raw_log.is_file()
+            else "<missing>"
+        )
+        return f"files: {files}; raw log tail: {tail!r}"
+    except Exception as exc:  # noqa: BLE001 - keep the original timeout failure visible
+        return f"diagnostics failed: {type(exc).__name__}: {exc}"
+
+
 def wait_for_terminal(client: TestClient, job_id: str, timeout: float = 90.0) -> dict[str, object]:
     deadline = time.monotonic() + timeout
     last: dict[str, object] | None = None
@@ -104,10 +128,11 @@ def wait_for_terminal(client: TestClient, job_id: str, timeout: float = 90.0) ->
         if last is not None and last["status"] in TERMINAL_STATUSES:
             return last
         time.sleep(0.1)
+    diagnostics = job_diagnostics(client, job_id)
     after_cancel = stop_job(client, job_id)
     raise AssertionError(
         f"CAD job did not finish within {timeout}s; "
-        f"last state: {last!r}; after cancel: {after_cancel!r}"
+        f"last state: {last!r}; after cancel: {after_cancel!r}; {diagnostics}"
     )
 
 
