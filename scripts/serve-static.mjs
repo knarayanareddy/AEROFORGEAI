@@ -5,8 +5,16 @@
 // hosting.
 /* global console, process, URL */
 import { createServer } from 'node:http';
+import { createReadStream } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { extname, join, normalize, resolve, sep } from 'node:path';
+import {
+  OCS_MISSING_MESSAGE,
+  ocsRequestRelativePath,
+  ocsResponseHeaders,
+  resolveOcsFile,
+  resolveOcsWebDir,
+} from './ocstudio-web.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const args = process.argv.slice(2);
@@ -18,6 +26,7 @@ const option = (name, fallback) => {
   return args[index + 1] ?? fallback;
 };
 const dir = resolve(root, option('dir', process.env.AEROFORGE_OUT_DIR || 'dist-production'));
+const ocsDir = resolveOcsWebDir(root, option('ocs-dir', process.env.AEROFORGE_OCS_WEB_DIR || 'vendor/opencadstudio-web'));
 const port = Number(option('port', '4174'));
 const host = option('host', '127.0.0.1');
 
@@ -52,6 +61,25 @@ const server = createServer(async (req, res) => {
     res.writeHead(400).end('bad request');
     return;
   }
+  // Optional OpenCADStudio web build at /app/ (upstream path) and
+  // /opencadstudio/. It carries its own CSP meta tag, so AeroForge's single-file
+  // headers do not apply to these assets.
+  const ocsRelative = ocsRequestRelativePath(pathname);
+  if (ocsRelative !== null) {
+    const resolved = await resolveOcsFile(ocsDir, ocsRelative);
+    if (!resolved) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(OCS_MISSING_MESSAGE);
+      return;
+    }
+    res.writeHead(200, ocsResponseHeaders(resolved));
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    createReadStream(resolved.file).on('error', () => res.end()).pipe(res);
+    return;
+  }
   const rel = normalize(pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, ''));
   const file = resolve(dir, rel);
   if (file !== dir && !file.startsWith(dir + sep)) {
@@ -77,4 +105,5 @@ const server = createServer(async (req, res) => {
 
 server.listen(port, host, () => {
   console.log(`serving ${dir} with _headers on http://${host}:${port}`);
+  console.log(`OpenCADStudio web build directory: ${ocsDir}`);
 });

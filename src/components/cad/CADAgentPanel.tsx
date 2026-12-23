@@ -13,6 +13,11 @@ import {
 import { analyseInlet, DESIGN_POINT, evaluateInletRules } from '../../lib/inletDesign';
 import { ProvenanceChip } from '../common/Provenance';
 import { CADJobPanel } from './CADJobPanel';
+import CADCommandLinePanel from './CADCommandLinePanel';
+import CADLayoutPanel from './CADLayoutPanel';
+import OpenCADStudioWorkspace from './OpenCADStudioWorkspace';
+import { CAMPanel } from '../cam/CAMPanel';
+import { FEAPanel } from '../fea/FEAPanel';
 import { CADStudioPanel } from './CADStudioPanel';
 import { parseDesignIntent, describeIntent, type DesignIntent } from '../../lib/designIntent';
 import { getMaterial } from '../../lib/materials';
@@ -576,7 +581,14 @@ const CADAgentPanel: React.FC = () => {
 
         {/* Real browser CAD Studio workspace and deterministic CAD backend job */}
         <CADStudioPanel />
+        <OpenCADStudioWorkspace />
+        <CADCommandLinePanel />
+        <CADLayoutPanel />
         <CADJobPanel />
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-4" data-testid="cad-cam-fea-panels">
+          <CAMPanel />
+          <FEAPanel />
+        </div>
 
         {/* NL Input */}
         <div className="af-glass-card p-4">

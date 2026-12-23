@@ -1,13 +1,76 @@
 import path from "path";
+import { createReadStream } from "node:fs";
 import { fileURLToPath } from "url";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vitest/config";
-import type { ProxyOptions } from "vite";
+import type { Connect, Plugin, ProxyOptions } from "vite";
 import { viteSingleFile } from "vite-plugin-singlefile";
+import {
+  OCS_MISSING_MESSAGE,
+  ocsRequestRelativePath,
+  ocsResponseHeaders,
+  resolveOcsFile,
+  resolveOcsWebDir,
+} from "./scripts/ocstudio-web.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// Serve the optional, gitignored OpenCADStudio web build from /app/ and
+// /opencadstudio/ in dev and preview. Missing assets fail with a hint instead
+// of falling through to the AeroForge single-page app.
+function openCadStudioWebPlugin(): Plugin {
+  const ocsDir = resolveOcsWebDir(__dirname);
+  const middleware: Connect.NextHandleFunction = (req, res, next) => {
+    let pathname: string;
+    try {
+      pathname = decodeURIComponent(new URL(req.url ?? '/', 'http://127.0.0.1').pathname);
+    } catch {
+      next();
+      return;
+    }
+    const relative = ocsRequestRelativePath(pathname);
+    if (relative === null) {
+      next();
+      return;
+    }
+    void resolveOcsFile(ocsDir, relative).then((resolved) => {
+      if (!resolved) {
+        res.statusCode = 404;
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.end(OCS_MISSING_MESSAGE);
+        return;
+      }
+      res.writeHead(200, ocsResponseHeaders(resolved));
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      const stream = createReadStream(resolved.file);
+      stream.on('error', () => {
+        if (!res.headersSent) res.statusCode = 500;
+        res.end();
+      });
+      stream.pipe(res);
+    }).catch(() => {
+      if (!res.headersSent) {
+        res.statusCode = 500;
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      }
+      res.end('OpenCADStudio web build could not be read');
+    });
+  };
+  return {
+    name: 'aeroforge-opencadstudio-web',
+    configureServer(server) {
+      server.middlewares.use(middleware);
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use(middleware);
+    },
+  };
+}
 
 // Same-origin dev proxy for the local loopback job harness. The bearer token is
 // injected server-side from the operator's environment; it is never exported to
@@ -50,7 +113,7 @@ export default defineConfig({
     outDir,
     emptyOutDir: true,
   },
-  plugins: [react(), tailwindcss(), viteSingleFile()],
+  plugins: [openCadStudioWebPlugin(), react(), tailwindcss(), viteSingleFile()],
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "src"),

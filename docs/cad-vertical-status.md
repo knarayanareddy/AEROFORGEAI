@@ -136,6 +136,145 @@ general-purpose CAD.
   supplied, while the demo build keeps the local dev proxy. Deployment steps,
   proxy routing, and gates are in `docs/same-origin-job-service.md`.
 
+## Update 2026-12-23 — part preview, editable parameters, OpenCADStudio plugin assessment
+
+- **Preview:** the CAD Job panel now shows a preview of the created part after the
+  job succeeds. The 3-D mounting bracket uses the manifest-verified `part.stl`
+  wireframe when the hash checks pass; the 2-D wedge and a bracket without a
+  loaded STL use an SVG parametric preview derived from the saved parameters,
+  clearly labelled as not the manifest artifact. The Geometry panel uses the
+  same preview component.
+- **Editable saved part:** the latest job record now stores the submitted typed
+  parameters (`aeroforge.cad.latestJob.v1`). The CAD Job panel restores the last
+  part's template and inputs on mount, so the user can change the fields and
+  resubmit to create a new revision. Malformed stored parameters fail closed and
+  leave defaults in place.
+- **OpenCADStudio plugin assessment:**
+  `docs/opencadstudio-plugin-integration.md` compares a same-origin desktop
+  sidecar bridge, a separate `/app/` web iframe, a native Rust plugin, and
+  bundling. Recommended: optional sidecar bridge through the same-origin API;
+  no OpenCADStudio binary or plugin is bundled. GPL-3.0 review and binary
+  pinning remain gates.
+- **Editor bridge and panel (Phase 1 toward parity, not mounted):**
+  `cad_editor_bridge.py` adds optional, fail-closed bridge logic that proxies an
+  allowlisted edit session to a loopback OpenCADStudio REST sidecar with the
+  existing OIDC, project, role, membership, and audit gates. `CADEditorPanel.tsx`
+  and `cadEditorService.ts` exist as isolated client code. They were tested only
+  with a fake OpenCADStudio REST server. On 2026-12-23 the panel was unmounted
+  from both app views, `production_app.py` was returned to its pre-bridge state,
+  and `production_api.py` registers `/v1/cad/editor/*` only when a test caller
+  explicitly passes a bridge. Keep it out of the app until it is tested against
+  a real pinned OpenCADStudio binary. Parity roadmap:
+  `docs/cad-editor-parity-plan.md`; kernel options: `docs/cad-kernel-options.md`.
+
+## Update 2026-12-23 — OpenCADStudio assets, CAM plan, and 2-D FEA check
+
+- **OpenCADStudio reference assets:** ten unmodified reference files are vendored
+  under `third_party/opencadstudio/` from upstream commit
+  `c7165823ef078bdf88359cefcdc5b3467cd27bee` (including the GPL-3.0 LICENSE,
+  REST OpenAPI spec, automation docs, plugin architecture, and plugin registry).
+  The Rust workspace and the ~300 MB web/WASM build are not copied or compiled.
+  See `docs/opencadstudio-adopted-assets.md`. Bridge REST route assumptions were
+  checked against the copied OpenAPI spec; `open` and `new` rely on the generic
+  OpenCADStudio op passthrough and still need staging validation.
+- **CAM slice:** `src/lib/cam.ts` and `src/components/cam/CAMPanel.tsx` generate
+  deterministic 2.5D profile and hole toolpaths plus generic G-code from the
+  latest saved CAD part (or the default mounting bracket). Bracket profiles are
+  offset outward by the tool radius; holes are rejected when the tool is too
+  large. The 2-D wedge has a concave corner, so its toolpath follows the outline
+  with an explicit no-cutter-compensation warning. Output is not post-processed
+  or machine-validated.
+- **FEA slice:** `src/lib/feaPlate.ts` and `src/components/fea/FEAPanel.tsx` run
+  a deterministic 2-D plane-stress cantilever-triangle finite-element check with
+  a beam-theory comparison and 5% agreement gate. A slender 120 × 20 × 6 mm steel
+  strip gives 0.066189 mm tip deflection against 0.068571 mm beam theory (3.47%
+  difference). It is a simplified strip check; holes, fillets, 3-D bending,
+  contact, and plasticity are not modelled, and it is not certified FEA.
+- Both panels are mounted beside the CAD Job panel in the production and demo
+  views and read the latest saved CAD part, so a resubmitted CAD part updates
+  the CAM plan and FEA inputs.
+
+## Update 2026-12-23 — CAD-first parity slice
+
+- **Object snaps:** `src/lib/cadSnap.ts` adds endpoint, intersection, midpoint,
+  center, quadrant, and nearest snaps with a canvas marker. The CAD Studio
+  toolbar has an Object snap toggle; pointer placement uses object snap first,
+  then the grid snap. Ellipse curves support center and quadrant snaps only.
+- **Ellipse and spline entities:** `cadSketch.ts` now supports `ellipse` and
+  `spline` entities with validation, bounds, measurement, move/delete,
+  undo/redo, JSON/SVG export, and DXF ELLIPSE/SPLINE export and import. The
+  studio adds Ellipse and Spline tools, `cadStudioAgent` adds typed ops and
+  deterministic prompts, and Geometry preview renders both entity types. DXF
+  spline knots use a simple clamped approximation; partial DXF ellipses import
+  as polyline approximations.
+- **Command line:** `src/lib/cadCommandLine.ts` parses AutoCAD/OpenCADStudio-style
+  commands and aliases (LINE, PLINE, RECTANGLE, CIRCLE, ARC, TEXT, DIMENSION,
+  ELLIPSE, SPLINE, MOVE, ERASE, LAYER NEW, UNDO, REDO, STATE, PROMPT, EXPORT)
+  and runs them through `window.aeroforgeCadStudio`. `CADCommandLinePanel` is
+  mounted beside CAD Studio in production and demo views. It is a typed subset,
+  not the full 701-command OpenCADStudio command set; MOVE and ERASE take entity
+  ids or ALL because the host API does not expose selection.
+- **Shaded 3D mesh viewer:** `CADArtifactViewer` now uses Canvas 2D with shaded
+  and wireframe modes, perspective and orthographic projection, orbit drag,
+  wheel zoom, depth sorting, and a reset view. It is a mesh preview only, not a
+  certified geometry viewer. Not checked in a live browser.
+- **Parity matrix:** `docs/cad-parity-matrix.md` records the sourced
+  OpenCADStudio CAD surface (701 commands, 14 2D snap modes, entity/format/
+  solids coverage) against AeroForge and lists the next five CAD slices. The
+  command reference is vendored at
+  `third_party/opencadstudio/docs/commands-reference.md`.
+
+## Update 2026-12-23 — embedded OpenCADStudio web workspace, blocks, paper-space plot
+
+- **Real OpenCADStudio web workspace:** `OpenCADStudioWorkspace.tsx` embeds the
+  pinned OpenCADStudio v2026.52 web build (asset SHA-256
+  `4b3b8a747e2970527df5ad51bea52fed85b5c7d8d705d5e665d6aa0b2b8797e4`, 109,257,693
+  bytes) as a same-origin lazy iframe at `/app/?embed=1`. The fetch script
+  stores assets under gitignored `vendor/opencadstudio-web/`; Vite dev/preview
+  and `scripts/serve-static.mjs --ocs-dir` serve them with their own headers.
+  The app CSP adds `frame-src 'self'`. This gives the web build's DWG/DXF, 3D
+  solid, STEP, hatch, layout, and command features inside AeroForge; the desktop
+  plugins and REST/MCP sidecar still need the separate bridge. Not bundled in
+  the single-file release. Docs: `docs/opencadstudio-web-embed.md`.
+- **Blocks:** imports, block definitions, inserts, and explode are supported
+  in the CAD Studio model, agent API, canvas, and Geometry preview. Blocks are
+  single-level; nested blocks are rejected. DXF export flattens inserts, and
+  DXF import does not rebuild block definitions. Object snaps skip insert
+  entities.
+- **Layouts and plot:** `src/lib/cadLayout.ts` and `CADLayoutPanel.tsx` provide
+  paper-space sheet presets (A4/A3/Letter), fixed or fit scales, color/
+  monochrome/lineweight styles, title block fields, viewport clipping, and SVG
+  and minimal vector PDF 1.4 export from the latest saved sketch. This is not
+  full DWG paper space or CTB/STB plot styles; geometry is stroked, not filled.
+- **Verified in a browser on 2026-12-23:** `e2e/opencadstudio-handoff.spec.ts`
+  passed in the production Playwright project (test 23.9 s; run 42.3 s). It
+  checked the explicit GPL notice, handed off a saved sketch as editable DXF,
+  handed off a manifest-verified `wedge.dxf` job artifact with auth headers,
+  then drew `LINE 500,500 620,540` and moved it by `[25, -15, 0]` inside the
+  embedded OpenCADStudio v2026.52 WASM workspace, confirming the line moved to
+  `[525,485] -> [645,525]` via `query`. Drawing/editing used the live OCS control
+  API inside the iframe, not pointer clicks on its canvas. Block controls and
+  plot export were still checked by unit/SSR tests and the production build
+  only, not by clicking through every control.
+- **License notices (2026-12-23):** added explicit OpenCADStudio
+  GPL-3.0-or-later notices, pinned source/commit links, and `/app/LICENSE`
+  links in the workspace UI and root `THIRD-PARTY-NOTICES.md`; updated
+  `third_party/opencadstudio/NOTICE.md`. No legal review was performed.
+- **Workspace handoff (2026-12-23):** `src/lib/ocsHandoff.ts` and
+  `OpenCADStudioWorkspace.tsx` send the saved sketch as DXF and
+  manifest-verified DXF/DWG job artifacts to the embedded workspace through
+  OpenCADStudio's `{protocol:1, op:"open", name, data_base64}` control request.
+  STEP/STL artifacts are not accepted by the web parser and are labelled
+  download-only. An end-to-end Playwright test covers both handoffs and draws
+  and moves a line in the embedded workspace. See
+  `docs/opencadstudio-web-embed.md`.
+- **Bridge isolation (2026-12-23):** `CADEditorPanel` was removed from both app
+  views and `production_app.py` was returned to its pre-bridge state.
+  `production_api.py` mounts editor routes only when a test caller explicitly
+  passes a bridge, so `/v1/cad/editor/*` is not present in the running app. The
+  bridge module and isolated route tests remain for later staging validation
+  against a real OpenCADStudio binary.
+
 ## Pending or unverified
 
 - The updated CI workflow has not been executed on GitHub Actions for this
@@ -155,8 +294,10 @@ no LLM is called and no model-written code runs.
   authorization are covered by unit and PostgreSQL API tests; a staging browser
   check must follow `docs/same-origin-job-service.md` before claiming external
   CAD jobs work in a deployed environment.
-- OpenCADStudio is not included. Publishing a GPL-3.0 OpenCADStudio bundle would
-  need a separate license and size decision.
+- OpenCADStudio is not committed or included in the AeroForge single-file
+  release. The optional web build is fetched separately into gitignored
+  `vendor/opencadstudio-web/`; explicit GPL-3.0-or-later notices are in
+  `THIRD-PARTY-NOTICES.md` and the workspace UI. No legal review was performed.
 
 ## Deliberate boundaries
 

@@ -55,6 +55,8 @@ export function buildHeaders(html) {
     "connect-src 'self'",
     // Vite wraps the inline solver worker in a blob: URL, with a data: URL fallback.
     "worker-src 'self' blob: data:",
+    // The optional OpenCADStudio web build is embedded from the same origin.
+    "frame-src 'self'",
     "manifest-src 'self'",
     "base-uri 'none'",
     "form-action 'none'",

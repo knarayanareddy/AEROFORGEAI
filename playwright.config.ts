@@ -33,7 +33,7 @@ export default defineConfig({
     },
     {
       name: 'production',
-      testMatch: /production-profile\.spec\.ts/,
+      testMatch: /(production-profile|opencadstudio-handoff)\.spec\.ts/,
       use: { baseURL: productionUrl, ...devices['Desktop Chrome'] },
     },
   ],

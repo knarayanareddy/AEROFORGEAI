@@ -37,6 +37,11 @@ google_drive/
 # Generated CI artefacts
 reference_bundle.zip
 
+# Optional fetched OpenCADStudio web build (large GPL binary assets; run
+# npm run fetch:opencadstudio-web to populate; never commit these)
+/vendor/opencadstudio-web/
+/vendor/opencadstudio-web-cache/
+
 # Persistent local engine runner (venv + SU2 build); rebuilt by the WP0 setup
 /build/runner/
 

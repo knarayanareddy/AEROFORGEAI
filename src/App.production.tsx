@@ -7,6 +7,11 @@ import { ProvenanceChip, type DataSource } from '@aeroforge-provenance';
 import { WedgeVerificationPanel } from '@aeroforge-wedge';
 import { CADStudioPanel } from './components/cad/CADStudioPanel';
 import CADJobPanel from './components/cad/CADJobPanel';
+import CADCommandLinePanel from './components/cad/CADCommandLinePanel';
+import CADLayoutPanel from './components/cad/CADLayoutPanel';
+import OpenCADStudioWorkspace from './components/cad/OpenCADStudioWorkspace';
+import { CAMPanel } from './components/cam/CAMPanel';
+import { FEAPanel } from './components/fea/FEAPanel';
 import GeometryEnginePanel from './components/geometry/GeometryEnginePanel';
 import ExportHandoffPanel from './components/export/ExportHandoffPanel';
 import type { AppSection } from './types/aeroforge';
@@ -58,7 +63,14 @@ const App: React.FC = () => {
           {activeSection === 'cad-agent' && (
             <div className="space-y-4" data-testid="cad-production-workspace">
               <CADStudioPanel />
+              <OpenCADStudioWorkspace />
+              <CADCommandLinePanel />
+              <CADLayoutPanel />
               <CADJobPanel />
+              <div className="grid grid-cols-1 xl:grid-cols-2 gap-4" data-testid="cad-cam-fea-panels">
+                <CAMPanel />
+                <FEAPanel />
+              </div>
             </div>
           )}
           {activeSection === 'geometry-engine' && <GeometryEnginePanel onOpenStudio={() => navigate('cad-agent')} />}

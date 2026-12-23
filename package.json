@@ -10,6 +10,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build && node scripts/generate-static-headers.mjs",
+    "fetch:opencadstudio-web": "node scripts/fetch-opencadstudio-web.mjs",
     "check:production-profile": "node scripts/check-production-profile.mjs",
     "build:production": "node scripts/build-production.mjs",
     "check:production-bundle": "node scripts/check-production-bundle.mjs",

@@ -4,7 +4,7 @@ import reactHooks from 'eslint-plugin-react-hooks';
 import reactRefresh from 'eslint-plugin-react-refresh';
 
 export default tseslint.config(
-  { ignores: ['dist', 'dist-production', 'node_modules', 'coverage', '.venv', 'integration/.venv', 'build'] },
+  { ignores: ['dist', 'dist-production', 'node_modules', 'coverage', '.venv', 'integration/.venv', 'build', 'vendor'] },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
