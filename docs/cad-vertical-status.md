@@ -230,19 +230,20 @@ general-purpose CAD.
 - **Engineering drawings**: every 3-D job now generates `drawing.svg`,
   `drawing.dxf`, `drawing.pdf`, and `drawing.json` (`aeroforge.drawing.v1`)
   from real OpenCASCADE hidden-line projections (front, top, right,
-  isometric) on an A3 sheet with border and title block (A4 sheets and custom
-  title blocks were added in the hardening update below). DXF is R2018 with
-  layers `OUTLINE`, `HIDDEN`, `DIM`, `TITLE`, `BORDER` and native ezdxf
+  isometric) on an A3 sheet with border and title block (A0–A4 sheets, paper
+  space, and custom title blocks were added in later updates). DXF is R2018
+  with layers `OUTLINE`, `HIDDEN`, `DIM`, `TITLE`, `BORDER` and native ezdxf
   `DIMENSION` entities. The manifest includes a `drawing` summary. DWG writing
-  is not implemented (`dwg_supported: false`); `export_dwg` fails closed unless
-  an external converter is configured.
+  is delegated to a configured external converter; with none configured,
+  `dwg_supported: false` and `export_dwg` fails closed.
 - **Advanced CAM and machine validation**: `general-3d`, `step-import-3d`, and
-  `assembly-3d` require an explicit `cam.process` (`turning`, `surface_3d`, or
-  `indexed_4_axis`), `cam.process_parameters`, and `cam.machine` profile.
-  Turning is a 2-axis profile plan; `surface_3d` is a 3-axis heightfield raster
-  finish; `indexed_4_axis` is indexed 4-axis drilling (not simultaneous
-  5-axis); `indexed_5_axis` A/C drilling was added in the hardening update
-  below. Fixed templates keep 2.5-D milling and can optionally validate
+  `assembly-3d` require an explicit `cam.process`, `cam.process_parameters`,
+  and `cam.machine` profile (currently `turning`, `surface_3d`,
+  `indexed_4_axis`, `indexed_5_axis`, or `contour_5_axis`). Turning is a 2-axis
+  profile plan; `surface_3d` is a 3-axis heightfield raster finish;
+  `indexed_4_axis` is indexed 4-axis drilling; `indexed_5_axis` A/C drilling and
+  linear `contour_5_axis` were added in later updates. Fixed templates keep
+  2.5-D milling and can optionally validate
   G-code against a machine profile. Validation checks declared travel, rotary,
   feed, spindle, axis, and tool-change limits only; it is not collision
   simulation or machine certification. Toolpath bounds are checked against
@@ -281,8 +282,9 @@ general-purpose CAD.
   metadata now also records overall `bounds_m` and `solid_count`, and
   multi-solid STEP imports preserve their solid count through QA.
 - **Drawings**: added optional top-level `drawing` request settings
-  (`title`, `drawing_number`, `revision`, `material`, `sheet_size` A3/A4) with
-  strict validation. The drawing adapter supports A3 and A4 landscape layouts,
+  (`title`, `drawing_number`, `revision`, `material`, `sheet_size`; A3/A4 at
+  that stage, A0–A2 added later) with strict validation. The drawing adapter
+  supports landscape layouts,
   custom title-block rows, and output validation for SVG/PDF/DXF. Runner
   manifests and `drawing.json` record the resolved title block and sheet size.
   DWG remains optional through a licensed external converter; no real converter
@@ -309,6 +311,82 @@ general-purpose CAD.
   production PostgreSQL DSN/worker, real Kubernetes cluster, deployed OIDC
   same-origin service, physical machining, or collision simulation.
 
+## Update 2026-12-23 — production-hardening pass: modelling, drawings, CAM, and client parity
+
+- **General CAD and assemblies**: added a `torus` base feature
+  (`major_radius_m > minor_radius_m`) and a `hole` feature (`diameter_m`,
+  `position_m`, optional `axis` x/y/z default z, `direction` positive/negative
+  default negative, and either `depth_m` or `through=true`). `assembly-3d`
+  gained optional `mates`: `coincident` and `distance` constraints between
+  named components using `component_point_m`/`target_point_m` (plus `axis` and
+  `offset_m` for distance). Mates resolve deterministically in dependency order
+  and adjust translation only; unknown references, self-mates, and cycles fail
+  closed. Final placements and resolved mates are recorded in assembly metadata.
+- **STEP, QA, and mesh integrity**: STEP export now declares
+  `SI_UNIT($,.METRE.)` while numeric coordinates remain metres; re-import QA
+  uses metre cascade units. `manifest.json` now uses redacted parameters so an
+  uploaded STEP base64 is not published in either `manifest.json` or
+  `faces.json`. Gmsh now requires `metadata.qa.passed == true` and a valid
+  template, and scales millimetre STEP import back to metres. Direct CAD/CAM
+  rebuilds remove stale outputs before validation/build when the stem is safe.
+  The contract requires explicit `cam` for `general-3d`, `step-import-3d`, and
+  `assembly-3d` before CAD work starts.
+- **Drawings**: sheet sizes now A0–A4 landscape. STEP length-unit parsing is
+  fail-closed and geometry is imported to millimetres; the previous model-size
+  span heuristic was removed. DXF now includes a paper-space layout named
+  `Sheet` with page setup and full-sheet viewport plus six native linear
+  dimensions (front/top/right width and height). PDF carries deterministic Info
+  metadata. Failed rendering or failed configured DWG conversion removes all
+  drawing outputs (SVG, DXF, PDF, DWG, and JSON). DWG still requires an
+  operator-installed licensed ODA or GNU LibreDWG converter via
+  `AEROFORGE_DWG_CONVERTER`; no converter is bundled and real converter
+  round-trip remains unverified.
+- **Advanced CAM**: added `contour_5_axis` (linear 5-axis A/C contour path with
+  a ball-end mill, 2–500 points, 5-axis machine/rotary limits, and containment
+  bounds checks). `turning` gained optional `finish_allowance_mm`;
+  `surface_3d` gained optional `direction` and `tool_type`. Turning G95 feed
+  validation now checks `feed_mm_per_rev * spindle_rpm <= max_feed_mm_min`, and
+  G-code validation tracks G94/G95 plus current spindle. G2/G3 arcs are checked
+  for plane/prior position, I/J/K/R geometry, and conservative full-circle
+  travel extents. Stale G-code/CAM plans are removed before failed rebuilds when
+  the stem is safe. Single-tool fixed-template plans omit `T/M6` so no-ATC
+  machines validate them; multi-tool plans still require
+  `supports_tool_change`. Fixed-template machine-limit failures may still write
+  a `passed: false` plan for audit, but the job fails closed and publishes no
+  manifest. Contour_5_axis is linear interpolation, not kinematic singular or
+  collision simulation.
+- **Browser and client parity**: client validators mirror torus/hole,
+  assembly mates, A0–A4 sheets, contour_5_axis, turning `finish_allowance_mm`,
+  surface `direction`/`tool_type`, and the early explicit-CAM requirement for
+  general templates. STEP file upload uses a generation token so stale file
+  reads are ignored. Browser DXF import parses `$INSUNITS` and converts to
+  millimetres (unitless=mm; inch/feet/mm/cm/m supported; unsupported values fail
+  closed), and converts both `LWPOLYLINE` bulges and old-style
+  `POLYLINE`/`VERTEX` bulges to `ARC` entities. OpenAPI was updated for A0–A4,
+  mates, and the new feature types/processes.
+- **Final review fixes (2026-12-23)**: `step-import-3d` validates the declared
+  STEP length unit at contract time and imports with metre cascade units, so
+  genuine millimetre, inch, and metre STEP files all become metres and draw at
+  true size. All OpenCASCADE STEP unit reads/writes share one re-entrant
+  `STEP_IO_LOCK` in `step_units.py`; QA import normalizes to metres even when
+  called directly. `verify_step_artifact` owns metre import so direct callers
+  match build-time QA. Gmsh face matching uses a curved-face bbox tolerance
+  based on entity size while keeping center and area/length tight, so torus
+  assemblies mesh. Drawing output cleanup runs before title/sheet validation.
+  `contour_5_axis` defaults `safe_z_mm` to `max(5, max_path_z + 10)` on server
+  and client, so negative-Z paths still retract to a positive height.
+- **Verified locally on 2026-12-23**: full Python suite **309 tests OK
+  (29 skipped)**, including the combined mated torus/hole assembly + A2 drawing
+  + contour 5-axis end-to-end test and millimetre/metre STEP import-to-drawing
+  test; full frontend suite **616 passed (4 skipped)**; `npm run typecheck`,
+  `npm run lint`, production profile check, production build, production bundle
+  check, and static headers check passed. Focused tests cover the new modelling,
+  mate, drawing, STEP-unit, CAM, cleanup, client-parity, and browser DXF
+  behaviours.
+  Not verified: real ODA/LibreDWG conversion, production PostgreSQL DSN/worker,
+  real Kubernetes cluster, deployed OIDC same-origin service, physical
+  machining, or collision/kinematic machine simulation.
+
 ## Pending or unverified
 
 - The updated CI workflow has not been executed on GitHub Actions for this
@@ -332,31 +410,37 @@ no LLM is called and no model-written code runs.
   code would need a separate license and size decision; the implemented
   features are original AeroForge code and use no code from either project.
 - Fixed-template CAM is deterministic 2.5-D milling; the general CAM
-  processes are a 2-axis turning profile, a 3-axis heightfield surface finish,
-  indexed 4-axis drilling, and indexed 5-axis A/C drilling. Indexed 5-axis is
-  positioning for drilling, not simultaneous five-axis contouring. Machine
-  validation checks declared profile limits only; it is not collision
+  processes are a 2-axis turning profile (optional finish allowance), a 3-axis
+  heightfield surface finish (optional direction/tool type), indexed 4-axis
+  drilling, indexed 5-axis A/C drilling, and linear `contour_5_axis` A/C
+  contouring. Contour_5_axis is linear interpolation, not kinematic singularity
+  or collision simulation. Machine validation checks declared profile limits
+  only (including G95 feed and G2/G3 arc extents); it is not collision
   simulation or machine certification.
 
 ## Deliberate boundaries
 
 - General CAD uses an explicit, validated JSON feature language (including
-  revolve, sweep, loft, shell, mirror, and linear/circular patterns), base64
-  STEP upload, and a multi-solid compound assembly with name, overall bounds,
-  and placement metadata. It is not arbitrary scripted CAD, an associative
-  feature tree, named assembly mates/constraints, or general B-rep editing.
-  The browser UI exposes these inputs as JSON and STEP file upload; it is not
-  a free-form browser B-rep modeler.
+  torus, hole, revolve, sweep, loft, shell, mirror, and linear/circular
+  patterns), meter-declared STEP export/base64 import, and a multi-solid
+  compound assembly with name, overall bounds, resolved placement metadata, and
+  optional translation-only coincident/distance mates. It is not arbitrary
+  scripted CAD, a visual associative feature tree, an angle/rotation mate
+  modeler, or general B-rep editing. The browser UI exposes these inputs as
+  JSON and STEP file upload; it is not a free-form browser B-rep modeler.
 - Engineering drawings are generated from the job STEP for 3-D templates with
-  projected views, border, A3/A4 sheet selection, custom title block, SVG, DXF
-  (native dimensions), and PDF.
+  projected views, border, A0–A4 sheet selection, custom title block, SVG, DXF
+  R2018 (six native linear dimensions and a paper-space `Sheet` layout), PDF
+  with metadata, and JSON. STEP length units are parsed fail-closed.
   DWG is optional through an operator-installed, licensed external converter
   (ODA File Converter or GNU LibreDWG) selected by `AEROFORGE_DWG_CONVERTER`;
-  no converter is bundled. With no converter, no DWG is created and the
-  manifest reports `dwg_supported: false`; `export_dwg` fails closed. A
-  configured converter that is missing or fails also fails closed. Associative
-  dimensions, GD&T, and tolerance analysis are not implemented. The 2-D wedge
-  still exports a profile DXF, not a drawing sheet. See `docs/dwg-export.md`.
+  no converter is bundled and real converter round-trip is unverified. With no
+  converter, no DWG is created and the manifest reports `dwg_supported: false`;
+  `export_dwg` fails closed. A configured converter that is missing or fails
+  also fails closed and removes all drawing outputs. Associative dimensions,
+  editable paper-space layouts, GD&T, and tolerance analysis are not
+  implemented. The 2-D wedge still exports a profile DXF, not a drawing sheet.
+  See `docs/dwg-export.md`.
 - STEP/DXF/STL, drawing SVG/PDF, and optionally drawing DWG, MSH, and G-code
   are supported for the implemented templates. IGES, BREP, OBJ, glTF,
   OpenFOAM, and VTK remain unsupported.

@@ -13,6 +13,7 @@ from unittest import mock
 import cadquery as cq
 import ezdxf
 
+from aeroforge_integration import drawing_adapter
 from aeroforge_integration.drawing_adapter import export_dwg, generate_drawings
 
 
@@ -44,12 +45,40 @@ sys.exit(int(os.environ.get("FAKE_DWG_EXIT", "0")))
 '''
 
 
-def _write_box_step(path: Path, *, metres: bool = False) -> Path:
+def _write_box_step(
+    path: Path,
+    *,
+    metres: bool = False,
+    length_mm: float = 40.0,
+    width_mm: float = 24.0,
+    height_mm: float = 8.0,
+) -> Path:
     if metres:
-        shape = cq.Workplane("XY").box(0.04, 0.024, 0.008).translate((0, 0, 0.004))
+        shape = cq.Workplane("XY").box(
+            length_mm / 1000.0, width_mm / 1000.0, height_mm / 1000.0
+        ).translate((0, 0, height_mm / 2000.0))
     else:
-        shape = cq.Workplane("XY").box(40, 24, 8).translate((0, 0, 4))
-    cq.exporters.export(shape, str(path))
+        shape = cq.Workplane("XY").box(length_mm, width_mm, height_mm).translate(
+            (0, 0, height_mm / 2.0)
+        )
+    from OCP.Interface import Interface_Static
+    from OCP.IFSelect import IFSelect_RetDone
+    from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
+
+    # Use the STEP writer directly so the declared unit and numeric coordinates
+    # match: metre files hold metre coordinates, millimetre files hold mm.
+    solid = shape.val() if hasattr(shape, "val") else shape
+    writer = STEPControl_Writer()
+    previous = Interface_Static.CVal_s("write.step.unit") or "MM"
+    Interface_Static.SetCVal_s("write.step.unit", "M" if metres else "MM")
+    try:
+        if writer.Transfer(solid.wrapped, STEPControl_AsIs) != IFSelect_RetDone:
+            raise RuntimeError("STEP transfer failed")
+        if writer.Write(str(path)) != IFSelect_RetDone:
+            raise RuntimeError("STEP write failed")
+    finally:
+        if previous.upper() != ("M" if metres else "MM"):
+            Interface_Static.SetCVal_s("write.step.unit", previous)
     return path
 
 
@@ -130,6 +159,9 @@ class DrawingAdapterTests(unittest.TestCase):
         self.assertAlmostEqual(measurements[("front", "FRONT HEIGHT")], 8.0, places=3)
         self.assertAlmostEqual(measurements[("top", "TOP WIDTH")], 40.0, places=3)
         self.assertAlmostEqual(measurements[("top", "TOP HEIGHT")], 24.0, places=3)
+        self.assertAlmostEqual(measurements[("right", "RIGHT WIDTH")], 24.0, places=3)
+        self.assertAlmostEqual(measurements[("right", "RIGHT HEIGHT")], 8.0, places=3)
+        self.assertEqual(payload["paper_space_layout"], "Sheet")
 
         self.assertTrue(payload["capabilities"]["orthographic_views"])
         self.assertTrue(payload["capabilities"]["hidden_lines"])
@@ -190,6 +222,11 @@ class DrawingAdapterTests(unittest.TestCase):
         self.assertIn(b"TOP VIEW", pdf)
         self.assertIn(b"ISOMETRIC VIEW", pdf)
         self.assertIn(b"40.00", pdf)
+        self.assertIn(b"/Author (AeroForge)", pdf)
+        self.assertIn(b"/Creator (AeroForge drawing_adapter)", pdf)
+        self.assertIn(b"/Title (AEROFORGE TEST PART - AF-2026-001)", pdf)
+        self.assertIn(b"/Subject (Revision B - AL 6061)", pdf)
+        self.assertIn(b"/Info 6 0 R", pdf)
 
         doc = ezdxf.readfile(outdir / "drawing.dxf")
         self.assertEqual(doc.dxfversion, "AC1032")
@@ -197,7 +234,7 @@ class DrawingAdapterTests(unittest.TestCase):
         self.assertTrue({"OUTLINE", "HIDDEN", "DIM", "TITLE", "BORDER"} <= layer_names)
         msp = doc.modelspace()
         dimensions = list(msp.query("DIMENSION"))
-        self.assertGreaterEqual(len(dimensions), 4)
+        self.assertEqual(len(dimensions), 6)
         self.assertTrue(all(entity.dxf.layer == "DIM" for entity in dimensions))
         # The sheet view is scaled, so the AERO dimension style carries
         # DIMLFAC = 1/scale. Displayed values must match model millimetres.
@@ -207,9 +244,13 @@ class DrawingAdapterTests(unittest.TestCase):
             round(float(entity.get_measurement()) * dimlfac, 3)
             for entity in dimensions
         )
-        self.assertEqual(scaled_measurements, [8.0, 24.0, 40.0, 40.0])
+        self.assertEqual(scaled_measurements, [8.0, 8.0, 24.0, 24.0, 40.0, 40.0])
         dimension_blocks = [block for block in doc.blocks if block.name.startswith("*D")]
-        self.assertGreaterEqual(len(dimension_blocks), 4)
+        self.assertGreaterEqual(len(dimension_blocks), 6)
+        self.assertIn("Sheet", doc.layouts)
+        layout = doc.layouts.get("Sheet")
+        self.assertAlmostEqual(float(layout.dxf_layout.dxf.paper_width), 420.0, places=3)
+        self.assertAlmostEqual(float(layout.dxf_layout.dxf.paper_height), 297.0, places=3)
         self.assertTrue(all(len(list(block)) > 0 for block in dimension_blocks))
         texts = [entity.dxf.text for entity in msp.query("TEXT")]
         for expected in (
@@ -277,18 +318,22 @@ class DrawingAdapterTests(unittest.TestCase):
         self.assertTrue(pdf.rstrip().endswith(b"%%EOF"))
         self.assertIn(b"/MediaBox [0 0 841.890 595.276]", pdf)
         self.assertIn(title.encode("ascii"), pdf)
+        self.assertIn(b"/Author (AeroForge)", pdf)
+        self.assertIn(b"/Creator (AeroForge drawing_adapter)", pdf)
+        self.assertIn(b"/Title (" + title.encode("ascii") + b" - AF-2026-BRACKET-000001)", pdf)
+        self.assertIn(b"/Subject (Revision C - STAINLESS STEEL 316L)", pdf)
 
         doc = ezdxf.readfile(outdir / "drawing.dxf")
         self.assertEqual(doc.dxfversion, "AC1032")
         self.assertEqual(int(doc.header["$INSUNITS"]), 4)
         msp = doc.modelspace()
         dimensions = list(msp.query("DIMENSION"))
-        self.assertEqual(len(dimensions), 4)
+        self.assertEqual(len(dimensions), 6)
         dimstyle = doc.dimstyles.get("AERO")
         dimlfac = float(dimstyle.dxf.get("dimlfac", 1.0))
         self.assertEqual(
             sorted(round(float(entity.get_measurement()) * dimlfac, 3) for entity in dimensions),
-            [8.0, 24.0, 40.0, 40.0],
+            [8.0, 8.0, 24.0, 24.0, 40.0, 40.0],
         )
         texts = [entity.dxf.text for entity in msp.query("TEXT")]
         for expected in (title, "AF-2026-BRACKET-000001", "C", "STAINLESS STEEL 316L", "A4", "SHEET SIZE"):
@@ -308,6 +353,114 @@ class DrawingAdapterTests(unittest.TestCase):
         self.assertIn((287.0, 200.0), border_points)
         self.assertIn((142.0, 10.0), border_points)
 
+    def test_a0_a1_a2_sheets_paper_space_and_sheet_fit(self):
+        expected_sizes = {
+            "A0": (1189.0, 841.0),
+            "A1": (841.0, 594.0),
+            "A2": (594.0, 420.0),
+        }
+        for sheet_size, (width, height) in expected_sizes.items():
+            with self.subTest(sheet_size=sheet_size):
+                outdir = self.tmp / f"sheet-{sheet_size}"
+                payload = generate_drawings(
+                    self.step_path,
+                    outdir,
+                    title="AEROFORGE TEST PART",
+                    drawing_number="AF-2026-001",
+                    revision="B",
+                    material="AL 6061",
+                    sheet_size=sheet_size,
+                )
+                self.assertEqual(payload["sheet_size"], sheet_size)
+                self.assertEqual(payload["sheet_width_mm"], width)
+                self.assertEqual(payload["sheet_height_mm"], height)
+                self.assertEqual(payload["title_block"]["sheet_size"], sheet_size)
+                self.assertEqual(payload["paper_space_layout"], "Sheet")
+                self.assertEqual(
+                    [dim["label"] for dim in payload["dimensions"]],
+                    [
+                        "FRONT WIDTH",
+                        "FRONT HEIGHT",
+                        "TOP WIDTH",
+                        "TOP HEIGHT",
+                        "RIGHT WIDTH",
+                        "RIGHT HEIGHT",
+                    ],
+                )
+                svg = (outdir / "drawing.svg").read_text(encoding="utf-8")
+                self.assertIn(
+                    f'viewBox="0 0 {width:g} {height:g}"',
+                    svg,
+                )
+                pdf = (outdir / "drawing.pdf").read_bytes()
+                width_pt = width * 72.0 / 25.4
+                height_pt = height * 72.0 / 25.4
+                self.assertIn(
+                    f"/MediaBox [0 0 {width_pt:.3f} {height_pt:.3f}]".encode("ascii"),
+                    pdf,
+                )
+                self.assertIn(b"/Author (AeroForge)", pdf)
+                self.assertIn(b"/Creator (AeroForge drawing_adapter)", pdf)
+                self.assertIn(b"/Title (AEROFORGE TEST PART - AF-2026-001)", pdf)
+                self.assertIn(b"/Subject (Revision B - AL 6061)", pdf)
+
+                doc = ezdxf.readfile(outdir / "drawing.dxf")
+                self.assertIn("Sheet", doc.layouts)
+                layout = doc.layouts.get("Sheet")
+                attrs = layout.dxf_layout.dxf
+                self.assertAlmostEqual(float(attrs.paper_width), width, places=3)
+                self.assertAlmostEqual(float(attrs.paper_height), height, places=3)
+                self.assertEqual(int(attrs.plot_paper_units), 1)
+                for attr in ("left_margin", "right_margin", "top_margin", "bottom_margin"):
+                    self.assertAlmostEqual(float(attrs.get(attr)), 0.0, places=6)
+                matching_viewports = [
+                    viewport
+                    for viewport in layout.viewports()
+                    if int(viewport.dxf.get("status", 0)) > 0
+                    and abs(float(viewport.dxf.width) - width) <= 1e-6
+                    and abs(float(viewport.dxf.height) - height) <= 1e-6
+                    and abs(float(viewport.dxf.center.x) - width / 2.0) <= 1e-6
+                    and abs(float(viewport.dxf.center.y) - height / 2.0) <= 1e-6
+                    and abs(float(viewport.dxf.view_center_point.x) - width / 2.0) <= 1e-6
+                    and abs(float(viewport.dxf.view_center_point.y) - height / 2.0) <= 1e-6
+                    and abs(float(viewport.dxf.view_height) - height) <= 1e-6
+                ]
+                self.assertTrue(matching_viewports)
+                msp = doc.modelspace()
+                dimensions = list(msp.query("DIMENSION"))
+                self.assertEqual(len(dimensions), 6)
+                self.assertTrue(all(entity.dxf.layer == "DIM" for entity in dimensions))
+                from ezdxf import bbox as ezdxf_bbox
+
+                extents = ezdxf_bbox.extents(msp)
+                self.assertGreaterEqual(extents.extmin.x, 0.0)
+                self.assertGreaterEqual(extents.extmin.y, 0.0)
+                self.assertLessEqual(extents.extmax.x, width)
+                self.assertLessEqual(extents.extmax.y, height)
+
+                spec = drawing_adapter._SHEET_SPECS[sheet_size]
+                border = float(spec["border"])
+                title_rect = (
+                    float(spec["title_x0"]),
+                    float(spec["title_y0"]),
+                    float(spec["title_x1"]),
+                    float(spec["title_y1"]),
+                )
+                for view in payload["views"]:
+                    x0, x1 = view["bounds_mm"]["x"]
+                    y0, y1 = view["bounds_mm"]["y"]
+                    self.assertGreaterEqual(x0, border)
+                    self.assertGreaterEqual(y0, border)
+                    self.assertLessEqual(x1, width - border)
+                    self.assertLessEqual(y1, height - border)
+                    overlaps_title = not (
+                        x1 <= title_rect[0]
+                        or x0 >= title_rect[2]
+                        or y1 <= title_rect[1]
+                        or y0 >= title_rect[3]
+                    )
+                    self.assertFalse(overlaps_title, view["name"])
+
     def test_outputs_are_deterministic(self):
         first = self.tmp / "first"
         second = self.tmp / "second"
@@ -315,9 +468,15 @@ class DrawingAdapterTests(unittest.TestCase):
         self._generate(second)
         for name in ("drawing.svg", "drawing.dxf", "drawing.pdf", "drawing.json"):
             self.assertEqual((first / name).read_bytes(), (second / name).read_bytes(), name)
+        for directory in (first, second):
+            pdf = (directory / "drawing.pdf").read_bytes()
+            self.assertIn(b"/Author (AeroForge)", pdf)
+            self.assertIn(b"/Creator (AeroForge drawing_adapter)", pdf)
+            self.assertIn(b"/Info 6 0 R", pdf)
 
     def test_metre_valued_step_scales_to_millimetres(self):
         metre_step = _write_box_step(self.tmp / "metre-part.step", metres=True)
+        self.assertIn("SI_UNIT($,.METRE.)", metre_step.read_text(encoding="latin-1"))
         payload = generate_drawings(metre_step, self.tmp / "metre-drawing")
         views = {view["name"]: view for view in payload["views"]}
         front = views["front"]["model_bounds_mm"]
@@ -328,6 +487,97 @@ class DrawingAdapterTests(unittest.TestCase):
             for dim in payload["dimensions"]
         }
         self.assertAlmostEqual(measurements[("front", "FRONT WIDTH")], 40.0, places=3)
+
+    def test_unit_scale_is_read_from_step_declaration_at_boundaries(self):
+        tiny = _write_box_step(
+            self.tmp / "tiny.step", length_mm=0.8, width_mm=0.6, height_mm=0.2
+        )
+        self.assertIn("SI_UNIT(.MILLI.,.METRE.)", tiny.read_text(encoding="latin-1"))
+        tiny_payload = generate_drawings(tiny, self.tmp / "tiny-drawing", sheet_size="A4")
+        tiny_views = {view["name"]: view for view in tiny_payload["views"]}
+        tiny_front = tiny_views["front"]["model_bounds_mm"]
+        self.assertAlmostEqual(tiny_front["x"][1] - tiny_front["x"][0], 0.8, places=3)
+        self.assertAlmostEqual(tiny_front["y"][1] - tiny_front["y"][0], 0.2, places=3)
+
+        large = _write_box_step(
+            self.tmp / "large.step",
+            metres=True,
+            length_mm=1200.0,
+            width_mm=600.0,
+            height_mm=100.0,
+        )
+        self.assertIn("SI_UNIT($,.METRE.)", large.read_text(encoding="latin-1"))
+        large_payload = generate_drawings(large, self.tmp / "large-drawing", sheet_size="A3")
+        large_views = {view["name"]: view for view in large_payload["views"]}
+        large_front = large_views["front"]["model_bounds_mm"]
+        self.assertAlmostEqual(large_front["x"][1] - large_front["x"][0], 1200.0, places=3)
+        self.assertAlmostEqual(large_front["y"][1] - large_front["y"][0], 100.0, places=3)
+        measurements = {
+            (dim["view"], dim["label"]): dim["measurement_mm"]
+            for dim in large_payload["dimensions"]
+        }
+        self.assertAlmostEqual(measurements[("front", "FRONT WIDTH")], 1200.0, places=3)
+
+    def test_step_length_unit_parser_fails_closed_on_bad_or_ambiguous_units(self):
+        def step_with(declarations: str) -> bytes:
+            return (
+                "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n"
+                f"{declarations}\n"
+                "ENDSEC;\nEND-ISO-10303-21;\n"
+            ).encode("ascii")
+
+        valid_context = (
+            "#6 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );\n"
+            "#7 = ( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() );\n"
+            "#9 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) "
+            "GLOBAL_UNIT_ASSIGNED_CONTEXT((#5,#6,#7)) REPRESENTATION_CONTEXT('','') );\n"
+        )
+        cases = (
+            ("SI_UNIT($,.METRE.)", 1000.0),
+            ("SI_UNIT(.MILLI.,.METRE.)", 1.0),
+            ("SI_UNIT(.CENTI.,.METRE.)", 10.0),
+            ("CONVERSION_BASED_UNIT('INCH',#10)", 25.4),
+        )
+        for declaration, expected in cases:
+            with self.subTest(declaration=declaration):
+                raw = step_with(
+                    "#5 = ( LENGTH_UNIT() NAMED_UNIT(*) "
+                    f"{declaration} );\n{valid_context}"
+                )
+                self.assertEqual(
+                    drawing_adapter._parse_step_length_unit_factor(raw), expected
+                )
+
+        bad_declarations = {
+            "missing length unit": "#5 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );\n"
+            "#9 = ( GLOBAL_UNIT_ASSIGNED_CONTEXT((#5)) REPRESENTATION_CONTEXT('','') );\n",
+            "unsupported prefix": "#5 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.GIGA.,.METRE.) );\n"
+            + valid_context,
+            "malformed metre token": "#5 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n"
+            + valid_context,
+            "ambiguous contexts": "#5 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n"
+            "#8 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT($,.METRE.) );\n"
+            "#9 = ( GLOBAL_UNIT_ASSIGNED_CONTEXT((#5)) REPRESENTATION_CONTEXT('','') );\n"
+            "#11 = ( GLOBAL_UNIT_ASSIGNED_CONTEXT((#8)) REPRESENTATION_CONTEXT('','') );\n",
+        }
+        for label, declarations in bad_declarations.items():
+            with self.subTest(label=label):
+                with self.assertRaises(drawing_adapter.DrawingError):
+                    drawing_adapter._parse_step_length_unit_factor(
+                        step_with(declarations)
+                    )
+
+        bad_step = _write_box_step(self.tmp / "bad-unit.step")
+        bad_step.write_text(
+            bad_step.read_text(encoding="latin-1").replace(
+                "SI_UNIT(.MILLI.,.METRE.)", "SI_UNIT(.GIGA.,.METRE.)", 1
+            ),
+            encoding="latin-1",
+        )
+        outdir = self.tmp / "bad-unit-drawing"
+        with self.assertRaisesRegex(drawing_adapter.DrawingError, "unsupported STEP length unit"):
+            generate_drawings(bad_step, outdir)
+        self.assertFalse((outdir / "drawing.json").exists())
 
     def test_invalid_inputs_and_title_fields_fail_closed(self):
         outdir = self.tmp / "bad"
@@ -381,6 +631,39 @@ class DrawingAdapterTests(unittest.TestCase):
                 generate_drawings(self.step_path, outdir)
         for name in ("drawing.svg", "drawing.dxf", "drawing.pdf", "drawing.json"):
             self.assertFalse((outdir / name).exists(), name)
+
+    def test_missing_paper_space_layout_fails_closed_and_removes_outputs(self):
+        outdir = self.tmp / "missing-layout"
+        original_render_dxf = drawing_adapter._render_dxf
+
+        def render_without_layout(sheet: dict, path: Path) -> None:
+            original_render_dxf(sheet, path)
+            doc = ezdxf.readfile(path)
+            doc.layouts.delete("Sheet")
+            doc.saveas(str(path))
+
+        with mock.patch.object(drawing_adapter, "_render_dxf", side_effect=render_without_layout):
+            with self.assertRaisesRegex(ValueError, "missing paper-space layout"):
+                generate_drawings(self.step_path, outdir)
+        for name in ("drawing.svg", "drawing.dxf", "drawing.pdf", "drawing.json"):
+            self.assertFalse((outdir / name).exists(), name)
+
+    def test_invalid_request_removes_stale_drawing_outputs(self):
+        outdir = self.tmp / "stale-invalid"
+        self._generate(outdir)
+        for name in ("drawing.svg", "drawing.dxf", "drawing.pdf", "drawing.json"):
+            self.assertTrue((outdir / name).is_file(), name)
+        for change in (
+            {"sheet_size": "A9"},
+            {"title": ""},
+            {"drawing_number": "../bad"},
+        ):
+            with self.subTest(change=change):
+                self._generate(outdir)  # recreate valid files before each rejection
+                with self.assertRaises(ValueError):
+                    generate_drawings(self.step_path, outdir, **change)
+                for name in ("drawing.svg", "drawing.dxf", "drawing.pdf", "drawing.json"):
+                    self.assertFalse((outdir / name).exists(), name)
 
     def test_export_dwg_fails_closed_without_converter(self):
         outdir = self.tmp / "dwg"
@@ -517,8 +800,14 @@ class DrawingAdapterTests(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True):
             with self.assertRaisesRegex(ValueError, "produced no DWG output"):
                 self._generate(fresh)
-        self.assertFalse((fresh / "drawing.dwg").exists())
-        self.assertFalse((fresh / "drawing.json").exists())
+        for name in (
+            "drawing.svg",
+            "drawing.dxf",
+            "drawing.pdf",
+            "drawing.dwg",
+            "drawing.json",
+        ):
+            self.assertFalse((fresh / name).exists(), name)
 
     def test_configured_backend_missing_fails_closed(self):
         outdir = self.tmp / "missing-backend"

@@ -3,8 +3,10 @@
 The adapter imports a STEP shape with CadQuery/OpenCASCADE, projects real
 visible and hidden edges into front/top/right orthographic views plus an
 isometric view using OpenCASCADE's hidden-line-removal (HLR) algorithm, lays
-the views out on an A3 or A4 landscape sheet with a title block, and writes
-SVG, DXF R2018, PDF, and a JSON manifest.
+the views out on an A0, A1, A2, A3, or A4 landscape sheet with a title block,
+and writes SVG, DXF R2018, PDF, and a JSON manifest. The DXF includes a
+paper-space layout named ``Sheet`` with the selected paper size and a viewport
+to the model-space sheet geometry.
 
 It is original AeroForge code. It uses no new dependency beyond the pinned
 CadQuery/OCP and ezdxf packages already present in the integration runtime.
@@ -31,9 +33,71 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .cad_contract import validate_drawing_config
+from .step_units import (
+    parse_step_length_unit_factor as _shared_parse_step_length_unit_factor,
+    step_import_unit,
+)
 
 DRAWING_SCHEMA = "aeroforge.drawing.v1"
+PAPER_SPACE_LAYOUT = "Sheet"
 _SHEET_SPECS: dict[str, dict[str, Any]] = {
+    "A0": {
+        "sheet_size": "A0",
+        "width": 1189.0,
+        "height": 841.0,
+        "border": 10.0,
+        "title_x0": 959.0,
+        "title_y0": 10.0,
+        "title_x1": 1179.0,
+        "title_y1": 58.0,
+        "title_label_x": 1023.0,
+        "fit_width": 404.0,
+        "fit_height": 210.0,
+        "slot_centers": {
+            "front": (314.5, 310.0),
+            "top": (314.5, 640.0),
+            "right": (874.5, 310.0),
+            "isometric": (874.5, 640.0),
+        },
+    },
+    "A1": {
+        "sheet_size": "A1",
+        "width": 841.0,
+        "height": 594.0,
+        "border": 10.0,
+        "title_x0": 621.0,
+        "title_y0": 10.0,
+        "title_x1": 831.0,
+        "title_y1": 56.0,
+        "title_label_x": 681.0,
+        "fit_width": 286.0,
+        "fit_height": 149.0,
+        "slot_centers": {
+            "front": (222.5, 215.0),
+            "top": (222.5, 455.0),
+            "right": (618.5, 215.0),
+            "isometric": (618.5, 455.0),
+        },
+    },
+    "A2": {
+        "sheet_size": "A2",
+        "width": 594.0,
+        "height": 420.0,
+        "border": 10.0,
+        "title_x0": 389.0,
+        "title_y0": 10.0,
+        "title_x1": 584.0,
+        "title_y1": 54.0,
+        "title_label_x": 445.0,
+        "fit_width": 202.0,
+        "fit_height": 105.0,
+        "slot_centers": {
+            "front": (157.0, 150.0),
+            "top": (157.0, 320.0),
+            "right": (437.0, 150.0),
+            "isometric": (437.0, 320.0),
+        },
+    },
     "A3": {
         "sheet_size": "A3",
         "width": 420.0,
@@ -393,17 +457,18 @@ def _validate_title_block(title: str, drawing_number: str, revision: str, materi
 
 
 def _validate_sheet_size(sheet_size: Any) -> str:
-    try:
-        return validate_drawing_config({"sheet_size": sheet_size})["sheet_size"]
-    except ValueError as exc:
-        raise DrawingError(str(exc)) from exc
+    if not isinstance(sheet_size, str):
+        raise DrawingError("sheet_size must be a string")
+    if sheet_size not in _SHEET_SPECS:
+        raise DrawingError("sheet_size must be one of 'A0', 'A1', 'A2', 'A3', or 'A4'")
+    return sheet_size
 
 
 def _sheet_spec(sheet_size: str) -> dict[str, Any]:
     try:
         return _SHEET_SPECS[sheet_size]
     except KeyError as exc:
-        raise DrawingError("sheet_size must be 'A3' or 'A4'") from exc
+        raise DrawingError("sheet_size must be one of 'A0', 'A1', 'A2', 'A3', or 'A4'") from exc
 
 
 def _normalise(vector: tuple[float, float, float]) -> tuple[float, float, float]:
@@ -413,7 +478,19 @@ def _normalise(vector: tuple[float, float, float]) -> tuple[float, float, float]
     return (vector[0] / length, vector[1] / length, vector[2] / length)
 
 
-def _load_step_shape(step_path: Path) -> Any:
+def _parse_step_length_unit_factor(raw: bytes) -> float:
+    """Return the millimetres-per-STEP-unit factor from a STEP file.
+
+    Uses the shared fail-closed parser and re-raises ``ValueError`` as
+    ``DrawingError`` for drawing callers.
+    """
+    try:
+        return _shared_parse_step_length_unit_factor(raw)
+    except ValueError as exc:
+        raise DrawingError(str(exc)) from exc
+
+
+def _load_step_shape(step_path: Path) -> tuple[Any, float]:
     try:
         path = Path(step_path)
     except TypeError as exc:
@@ -433,15 +510,23 @@ def _load_step_shape(step_path: Path) -> Any:
     tail = raw[-4096:].decode("ascii", errors="ignore")
     if "ISO-10303-21;" not in head or "END-ISO-10303-21;" not in tail:
         raise DrawingError("file is not an ISO-10303-21 STEP file")
+    # Validate the declared unit fail-closed before importing. CadQuery imports
+    # with the OpenCASCADE cascade unit set to millimetres below, so projected
+    # coordinates are already millimetres regardless of the source unit.
+    _parse_step_length_unit_factor(raw)
 
     try:
         import cadquery as cq
     except ImportError as exc:  # pragma: no cover - depends on runtime packages
         raise DrawingError("CadQuery is unavailable; STEP import cannot run") from exc
-    try:
-        result = cq.importers.importStep(str(path))
-    except Exception as exc:  # noqa: BLE001 - kernel errors become ValueError
-        raise DrawingError(f"STEP import failed: {exc}") from exc
+    # Shared lock serializes OpenCASCADE unit-static changes with QA, export,
+    # and general STEP import. Force the target unit to mm so projected
+    # coordinates are millimetres regardless of the declared source unit.
+    with step_import_unit("MM"):
+        try:
+            result = cq.importers.importStep(str(path))
+        except Exception as exc:  # noqa: BLE001 - kernel errors become ValueError
+            raise DrawingError(f"STEP import failed: {exc}") from exc
     shape = result.val() if hasattr(result, "val") else result
     if shape is None:
         raise DrawingError("STEP import produced no shape")
@@ -454,7 +539,7 @@ def _load_step_shape(step_path: Path) -> Any:
         raise
     except Exception as exc:  # noqa: BLE001
         raise DrawingError(f"STEP shape inspection failed: {exc}") from exc
-    return shape
+    return shape, 1.0
 
 
 def _headless_points(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
@@ -570,32 +655,6 @@ def _project_views(shape: Any) -> dict[str, dict[str, Any]]:
     return raw
 
 
-def _all_bounds(raw_views: dict[str, dict[str, Any]]) -> tuple[float, float, float, float]:
-    xs: list[float] = []
-    ys: list[float] = []
-    for view in raw_views.values():
-        for polyline in [*view["visible"], *view["hidden"]]:
-            for x, y in polyline:
-                xs.append(x)
-                ys.append(y)
-    if not xs:
-        raise DrawingError("STEP file has no projectable geometry")
-    return min(xs), min(ys), max(xs), max(ys)
-
-
-def _source_unit_factor(raw_views: dict[str, dict[str, Any]]) -> float:
-    """Convert metre-valued AeroForge STEP coordinates to millimetres.
-
-    AeroForge's generated STEP files store metre dimensions numerically while
-    ordinary CAD STEP files are typically millimetres. If the entire projected
-    model span is at most 1.0 source unit, treat it as metres and scale by 1000
-    for the millimetre sheet. Larger models are treated as millimetres.
-    """
-    xmin, ymin, xmax, ymax = _all_bounds(raw_views)
-    span = max(xmax - xmin, ymax - ymin)
-    return 1000.0 if span <= 1.0 + 1e-9 else 1.0
-
-
 def _format_scale(scale: float) -> str:
     if scale >= 1.0:
         return f"{scale:g}:1"
@@ -693,9 +752,12 @@ def _build_sheet(
     raw_views: dict[str, dict[str, Any]],
     title_block: dict[str, str],
     sheet_size: str = "A3",
+    unit_factor: float = 1000.0,
 ) -> dict[str, Any]:
     spec = _sheet_spec(sheet_size)
-    factor = _source_unit_factor(raw_views)
+    if not math.isfinite(unit_factor) or unit_factor <= 0.0:
+        raise DrawingError("STEP length unit factor must be finite and positive")
+    factor = float(unit_factor)
     scale = _choose_scale(raw_views, factor, spec)
     title_block = {
         **title_block,
@@ -797,8 +859,10 @@ def _build_sheet(
     model_by_name = {view["name"]: view["model_bounds_mm"] for view in views}
     front = bounds_by_name["front"]
     top = bounds_by_name["top"]
+    right = bounds_by_name["right"]
     front_model = model_by_name["front"]
     top_model = model_by_name["top"]
+    right_model = model_by_name["right"]
     dimensions: list[dict[str, Any]] = [
         {
             "view": "front",
@@ -840,6 +904,26 @@ def _build_sheet(
             "angle": 90,
             "measurement_mm": round(top_model["y"][1] - top_model["y"][0], 4),
         },
+        {
+            "view": "right",
+            "label": "RIGHT WIDTH",
+            "orientation": "horizontal",
+            "p1": [right["x"][0], right["y"][0]],
+            "p2": [right["x"][1], right["y"][0]],
+            "base": [round((right["x"][0] + right["x"][1]) / 2.0, 4), round(right["y"][0] - 15.0, 4)],
+            "angle": 0,
+            "measurement_mm": round(right_model["x"][1] - right_model["x"][0], 4),
+        },
+        {
+            "view": "right",
+            "label": "RIGHT HEIGHT",
+            "orientation": "vertical",
+            "p1": [right["x"][1], right["y"][0]],
+            "p2": [right["x"][1], right["y"][1]],
+            "base": [round(right["x"][1] + 8.0, 4), round((right["y"][0] + right["y"][1]) / 2.0, 4)],
+            "angle": 90,
+            "measurement_mm": round(right_model["y"][1] - right_model["y"][0], 4),
+        },
     ]
     return {
         "title_block": title_block,
@@ -850,6 +934,7 @@ def _build_sheet(
         "sheet_lines": sheet_lines,
         "texts": texts,
         "dimensions": dimensions,
+        "paper_space_layout": PAPER_SPACE_LAYOUT,
         "unit_factor": factor,
         "scale": scale,
     }
@@ -1019,6 +1104,9 @@ def _render_pdf(sheet: dict[str, Any]) -> bytes:
             f"({_pdf_escape(text['text'])}) Tj ET"
         )
     content = "\n".join(commands).encode("ascii")
+    title_block = sheet["title_block"]
+    pdf_title = _pdf_escape(f"{title_block['title']} - {title_block['drawing_number']}")
+    pdf_subject = _pdf_escape(f"Revision {title_block['revision']} - {title_block['material']}")
     objects: list[bytes] = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -1028,6 +1116,10 @@ def _render_pdf(sheet: dict[str, Any]) -> bytes:
         ).encode("ascii"),
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
         b"<< /Length " + str(len(content)).encode("ascii") + b" >>\nstream\n" + content + b"\nendstream",
+        (
+            f"<< /Title ({pdf_title}) /Author (AeroForge) "
+            f"/Subject ({pdf_subject}) /Creator (AeroForge drawing_adapter) >>"
+        ).encode("ascii"),
     ]
     output = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
     offsets: list[int] = []
@@ -1043,7 +1135,7 @@ def _render_pdf(sheet: dict[str, Any]) -> bytes:
         output.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
     output.extend(
         (
-            f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+            f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R /Info 6 0 R >>\n"
             f"startxref\n{xref_offset}\n%%EOF\n"
         ).encode("ascii")
     )
@@ -1132,12 +1224,34 @@ def _render_dxf(sheet: dict[str, Any], path: Path) -> None:
                 dxfattribs={"layer": "DIM"},
             )
             dimension.render()
+        sheet_width = float(sheet["sheet_width_mm"])
+        sheet_height = float(sheet["sheet_height_mm"])
+        paper_layout = doc.layouts.new(PAPER_SPACE_LAYOUT)
+        paper_layout.page_setup(
+            size=(sheet_width, sheet_height),
+            margins=(0.0, 0.0, 0.0, 0.0),
+            units="mm",
+        )
+        paper_layout.add_viewport(
+            center=(sheet_width / 2.0, sheet_height / 2.0),
+            size=(sheet_width, sheet_height),
+            view_center_point=(sheet_width / 2.0, sheet_height / 2.0),
+            view_height=sheet_height,
+        )
         doc.saveas(str(path))
     finally:
         ezdxf.options.write_fixed_meta_data_for_testing = previous_fixed_meta
 
 
-def _validate_rendered_outputs(svg_path: Path, dxf_path: Path, pdf_path: Path, expected_dims: int) -> None:
+def _validate_rendered_outputs(
+    svg_path: Path,
+    dxf_path: Path,
+    pdf_path: Path,
+    expected_dims: int,
+    *,
+    sheet_width_mm: float,
+    sheet_height_mm: float,
+) -> None:
     for path in (svg_path, dxf_path, pdf_path):
         if path.is_symlink() or not path.is_file() or path.stat().st_size <= 0:
             raise DrawingError(f"drawing output is missing or empty: {path.name}")
@@ -1167,6 +1281,67 @@ def _validate_rendered_outputs(svg_path: Path, dxf_path: Path, pdf_path: Path, e
         raise DrawingError(
             f"drawing DXF has {len(dimensions)} native dimensions; expected {expected_dims}"
         )
+    if PAPER_SPACE_LAYOUT not in doc.layouts:
+        raise DrawingError(
+            f"drawing DXF is missing paper-space layout {PAPER_SPACE_LAYOUT!r}"
+        )
+    paper_layout = doc.layouts.get(PAPER_SPACE_LAYOUT)
+    layout_attrs = paper_layout.dxf_layout.dxf
+    tolerance = 1e-6
+    try:
+        paper_width = float(layout_attrs.get("paper_width"))
+        paper_height = float(layout_attrs.get("paper_height"))
+        margins = (
+            float(layout_attrs.get("left_margin")),
+            float(layout_attrs.get("right_margin")),
+            float(layout_attrs.get("top_margin")),
+            float(layout_attrs.get("bottom_margin")),
+        )
+        paper_units = int(layout_attrs.get("plot_paper_units"))
+        plot_rotation = int(layout_attrs.get("plot_rotation", 0))
+    except (TypeError, ValueError) as exc:
+        raise DrawingError("drawing DXF paper-space layout has invalid page setup") from exc
+    if (
+        abs(paper_width - float(sheet_width_mm)) > tolerance
+        or abs(paper_height - float(sheet_height_mm)) > tolerance
+    ):
+        raise DrawingError(
+            "drawing DXF paper-space size does not match the selected sheet size"
+        )
+    if paper_units != 1:
+        raise DrawingError("drawing DXF paper-space layout must use millimetre units")
+    if any(abs(margin) > tolerance for margin in margins):
+        raise DrawingError("drawing DXF paper-space layout margins must be zero")
+    if plot_rotation != 0:
+        raise DrawingError("drawing DXF paper-space layout must not be rotated")
+    expected_center = (float(sheet_width_mm) / 2.0, float(sheet_height_mm) / 2.0)
+    viewport_ok = False
+    for viewport in paper_layout.viewports():
+        try:
+            if int(viewport.dxf.get("status", 0)) <= 0:
+                continue
+            center = viewport.dxf.center
+            view_center = viewport.dxf.view_center_point
+            width = float(viewport.dxf.width)
+            height = float(viewport.dxf.height)
+            view_height = float(viewport.dxf.view_height)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if (
+            abs(float(center.x) - expected_center[0]) <= tolerance
+            and abs(float(center.y) - expected_center[1]) <= tolerance
+            and abs(float(view_center.x) - expected_center[0]) <= tolerance
+            and abs(float(view_center.y) - expected_center[1]) <= tolerance
+            and abs(width - float(sheet_width_mm)) <= tolerance
+            and abs(height - float(sheet_height_mm)) <= tolerance
+            and abs(view_height - float(sheet_height_mm)) <= tolerance
+        ):
+            viewport_ok = True
+            break
+    if not viewport_ok:
+        raise DrawingError(
+            "drawing DXF paper-space layout is missing a viewport for the full sheet"
+        )
 
 
 def _remove_drawing_outputs(out_path: Path) -> None:
@@ -1193,22 +1368,24 @@ def generate_drawings(
     sheet_size: str = "A3",
     dwg_converter: str | os.PathLike[str] | Callable[[Path, Path], Any] | None = None,
 ) -> dict[str, Any]:
-    """Generate an A3 or A4 engineering drawing sheet from a STEP file.
+    """Generate an A0, A1, A2, A3, or A4 engineering drawing sheet from a STEP file.
 
     Returns the payload written to ``drawing.json``. All failures raise
     ``ValueError`` (specifically ``DrawingError``) before or during output so
     callers can fail closed. DWG is generated only when a licensed converter is
     configured through ``dwg_converter`` or ``AEROFORGE_DWG_CONVERTER``.
     """
-    fields = _validate_title_block(title, drawing_number, revision, material)
-    normalized_sheet_size = _validate_sheet_size(sheet_size)
     try:
         source_path = Path(step_path)
         out_path = Path(outdir)
     except TypeError as exc:
         raise DrawingError("step_path and outdir must be filesystem paths") from exc
+    # Clean any previous drawing outputs before field validation or rendering so
+    # a rejected request cannot leave stale outputs behind in a reused directory.
     _remove_drawing_outputs(out_path)
-    shape = _load_step_shape(source_path)
+    fields = _validate_title_block(title, drawing_number, revision, material)
+    normalized_sheet_size = _validate_sheet_size(sheet_size)
+    shape, unit_factor = _load_step_shape(source_path)
     raw_views = _project_views(shape)
     try:
         out_path.mkdir(parents=True, exist_ok=True)
@@ -1225,7 +1402,7 @@ def generate_drawings(
         "projection": "THIRD ANGLE",
         "date": DRAWING_DATE,
     }
-    sheet = _build_sheet(raw_views, title_block, normalized_sheet_size)
+    sheet = _build_sheet(raw_views, title_block, normalized_sheet_size, unit_factor)
     # _build_sheet updates the canonical title block strings (scale/units/etc.).
     final_title_block = sheet["title_block"]
 
@@ -1237,75 +1414,85 @@ def generate_drawings(
         svg_path.write_text(_render_svg(sheet), encoding="utf-8")
         _render_dxf(sheet, dxf_path)
         pdf_path.write_bytes(_render_pdf(sheet))
-        _validate_rendered_outputs(svg_path, dxf_path, pdf_path, len(sheet["dimensions"]))
+        _validate_rendered_outputs(
+            svg_path,
+            dxf_path,
+            pdf_path,
+            len(sheet["dimensions"]),
+            sheet_width_mm=float(sheet["sheet_width_mm"]),
+            sheet_height_mm=float(sheet["sheet_height_mm"]),
+        )
+        exports: dict[str, Any] = {
+            "svg": _file_record(svg_path, media_type="image/svg+xml"),
+            "dxf": _file_record(dxf_path, media_type="image/vnd.dxf"),
+            "pdf": _file_record(pdf_path, media_type="application/pdf"),
+        }
+        if dwg_backend is None:
+            dwg_capability: dict[str, Any] = {
+                "supported": False,
+                "reason": (
+                    "No licensed DWG converter is configured. Install ODA File Converter "
+                    "(commercial use requires an ODA license) or GNU LibreDWG, then set "
+                    "AEROFORGE_DWG_CONVERTER=oda, libredwg, auto, or an executable path. "
+                    "Use the editable DXF R2018 output when no converter is available."
+                ),
+            }
+        else:
+            exports["dwg"] = export_dwg(dxf_path, out_path, converter=dwg_backend)
+            dwg_capability = {
+                "supported": True,
+                "converter": dwg_backend.kind,
+                "dwg_version": dwg_backend.version,
+            }
+        views_record = [
+            {
+                "name": view["name"],
+                "label": view["label"],
+                "bounds_mm": view["bounds_mm"],
+                "model_bounds_mm": view["model_bounds_mm"],
+                "primitives": view["primitives"],
+            }
+            for view in sheet["views"]
+        ]
+        payload: dict[str, Any] = {
+            "schema": DRAWING_SCHEMA,
+            "passed": True,
+            "sheet_size": normalized_sheet_size,
+            "sheet_width_mm": sheet["sheet_width_mm"],
+            "sheet_height_mm": sheet["sheet_height_mm"],
+            "paper_space_layout": sheet["paper_space_layout"],
+            "title_block": final_title_block,
+            "views": views_record,
+            "dimensions": [
+                {
+                    "view": dim["view"],
+                    "label": dim["label"],
+                    "orientation": dim["orientation"],
+                    "measurement_mm": dim["measurement_mm"],
+                }
+                for dim in sheet["dimensions"]
+            ],
+            "exports": exports,
+            "capabilities": {
+                "orthographic_views": True,
+                "hidden_lines": True,
+                "native_dxf_dimensions": True,
+                "pdf": True,
+                "dwg": dwg_capability,
+            },
+            "source": {
+                "step": source_path.name,
+                "bytes": source_path.stat().st_size,
+                "sha256": _sha256(source_path),
+            },
+        }
+        json_path.write_text(
+            json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
     except Exception:
         _remove_drawing_outputs(out_path)
         raise
-
-    exports: dict[str, Any] = {
-        "svg": _file_record(svg_path, media_type="image/svg+xml"),
-        "dxf": _file_record(dxf_path, media_type="image/vnd.dxf"),
-        "pdf": _file_record(pdf_path, media_type="application/pdf"),
-    }
-    if dwg_backend is None:
-        dwg_capability: dict[str, Any] = {
-            "supported": False,
-            "reason": (
-                "No licensed DWG converter is configured. Install ODA File Converter "
-                "(commercial use requires an ODA license) or GNU LibreDWG, then set "
-                "AEROFORGE_DWG_CONVERTER=oda, libredwg, auto, or an executable path. "
-                "Use the editable DXF R2018 output when no converter is available."
-            ),
-        }
-    else:
-        exports["dwg"] = export_dwg(dxf_path, out_path, converter=dwg_backend)
-        dwg_capability = {
-            "supported": True,
-            "converter": dwg_backend.kind,
-            "dwg_version": dwg_backend.version,
-        }
-    views_record = [
-        {
-            "name": view["name"],
-            "label": view["label"],
-            "bounds_mm": view["bounds_mm"],
-            "model_bounds_mm": view["model_bounds_mm"],
-            "primitives": view["primitives"],
-        }
-        for view in sheet["views"]
-    ]
-    payload: dict[str, Any] = {
-        "schema": DRAWING_SCHEMA,
-        "passed": True,
-        "sheet_size": normalized_sheet_size,
-        "sheet_width_mm": sheet["sheet_width_mm"],
-        "sheet_height_mm": sheet["sheet_height_mm"],
-        "title_block": final_title_block,
-        "views": views_record,
-        "dimensions": [
-            {
-                "view": dim["view"],
-                "label": dim["label"],
-                "orientation": dim["orientation"],
-                "measurement_mm": dim["measurement_mm"],
-            }
-            for dim in sheet["dimensions"]
-        ],
-        "exports": exports,
-        "capabilities": {
-            "orthographic_views": True,
-            "hidden_lines": True,
-            "native_dxf_dimensions": True,
-            "pdf": True,
-            "dwg": dwg_capability,
-        },
-        "source": {
-            "step": source_path.name,
-            "bytes": source_path.stat().st_size,
-            "sha256": _sha256(source_path),
-        },
-    }
-    json_path.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
     return payload
 
 

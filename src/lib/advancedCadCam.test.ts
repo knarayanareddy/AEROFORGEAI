@@ -7,6 +7,7 @@ import {
   ADVANCED_TEMPLATE_SAMPLE_JSON,
   MAX_STEP_BYTES,
   SAMPLE_ASSEMBLY_PARAMETERS,
+  SAMPLE_CONTOUR_5_AXIS_PARAMETERS,
   SAMPLE_GENERAL_PARAMETERS,
   SAMPLE_INDEXED_5_AXIS_PARAMETERS,
   SAMPLE_INDEXED_PARAMETERS,
@@ -24,6 +25,7 @@ import {
   validateProcessParameters,
   validateStepBase64,
   validateStepBytes,
+  type AdvancedCamProcess,
 } from './advancedCadCam';
 import { isServerEngineJobV1, toServerBody } from './jobContract';
 
@@ -31,7 +33,7 @@ const SAMPLE_STEP_TEXT =
   'ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((""),"2;1");\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n';
 const SAMPLE_STEP_BYTES = new TextEncoder().encode(SAMPLE_STEP_TEXT);
 
-function cam(process: 'turning' | 'surface_3d' | 'indexed_4_axis' | 'indexed_5_axis') {
+function cam(process: AdvancedCamProcess) {
   return {
     process,
     processParameters:
@@ -41,7 +43,9 @@ function cam(process: 'turning' | 'surface_3d' | 'indexed_4_axis' | 'indexed_5_a
           ? SAMPLE_SURFACE_PARAMETERS
           : process === 'indexed_4_axis'
             ? SAMPLE_INDEXED_PARAMETERS
-            : SAMPLE_INDEXED_5_AXIS_PARAMETERS,
+            : process === 'indexed_5_axis'
+              ? SAMPLE_INDEXED_5_AXIS_PARAMETERS
+              : SAMPLE_CONTOUR_5_AXIS_PARAMETERS,
     machine: SAMPLE_MACHINE_PROFILES[process] as unknown as Record<string, unknown>,
   };
 }
@@ -49,7 +53,13 @@ function cam(process: 'turning' | 'surface_3d' | 'indexed_4_axis' | 'indexed_5_a
 describe('advanced CAD/CAM request helpers', () => {
   it('exposes the three advanced templates and processes in stable order', () => {
     expect(ADVANCED_CAD_TEMPLATES).toEqual(['general-3d', 'step-import-3d', 'assembly-3d']);
-    expect(ADVANCED_CAM_PROCESSES).toEqual(['turning', 'surface_3d', 'indexed_4_axis', 'indexed_5_axis']);
+    expect(ADVANCED_CAM_PROCESSES).toEqual([
+      'turning',
+      'surface_3d',
+      'indexed_4_axis',
+      'indexed_5_axis',
+      'contour_5_axis',
+    ]);
     expect(isAdvancedCadTemplate('general-3d')).toBe(true);
     expect(isAdvancedCadTemplate('flange-3d')).toBe(false);
   });
@@ -136,6 +146,22 @@ describe('advanced CAD/CAM request helpers', () => {
     expect(isServerEngineJobV1(turning)).toBe(true);
     expect(isServerEngineJobV1(indexed)).toBe(true);
     expect(isServerEngineJobV1(indexedFive)).toBe(true);
+  });
+
+  it('ships visible sample defaults for torus, hole, mates, turning allowance, and surface options', () => {
+    const generalJson = JSON.stringify(SAMPLE_GENERAL_PARAMETERS);
+    expect(generalJson).toContain('"torus"');
+    expect(generalJson).toContain('"hole"');
+    expect(validateAdvancedTemplateParameters('general-3d', SAMPLE_GENERAL_PARAMETERS)).toBeNull();
+    const assemblyJson = JSON.stringify(SAMPLE_ASSEMBLY_PARAMETERS);
+    expect(assemblyJson).toContain('"mates"');
+    expect(assemblyJson).toContain('"coincident"');
+    expect(validateAdvancedTemplateParameters('assembly-3d', SAMPLE_ASSEMBLY_PARAMETERS)).toBeNull();
+    expect(JSON.stringify(SAMPLE_TURNING_PARAMETERS)).toContain('"finish_allowance_mm"');
+    expect(validateProcessParameters('turning', SAMPLE_TURNING_PARAMETERS)).toBeNull();
+    expect(JSON.stringify(SAMPLE_SURFACE_PARAMETERS)).toContain('"direction"');
+    expect(JSON.stringify(SAMPLE_SURFACE_PARAMETERS)).toContain('"tool_type"');
+    expect(validateProcessParameters('surface_3d', SAMPLE_SURFACE_PARAMETERS)).toBeNull();
   });
 
   it('validates base64 STEP data and bytes', () => {
@@ -245,6 +271,324 @@ describe('advanced CAD/CAM request helpers', () => {
         { name: 'right', features: [{ type: 'box', length_m: 0.02, width_m: 0.02, height_m: 0.004 }] },
       ],
     })).toMatch(/at most 20/);
+  });
+
+  it('validates torus and hole features', () => {
+    const box = { type: 'box', length_m: 0.04, width_m: 0.02, height_m: 0.004 };
+    const validTorus = validateAdvancedTemplateParameters('general-3d', {
+      features: [{ type: 'torus', major_radius_m: 0.03, minor_radius_m: 0.01, translate_m: [0, 0, 0], rotate_deg: [0, 0, 0] }],
+    });
+    expect(validTorus).toBeNull();
+    expect(validateAdvancedTemplateParameters('general-3d', {
+      features: [{ type: 'torus', major_radius_m: 0.01, minor_radius_m: 0.01 }],
+    })).toMatch(/greater than minor_radius_m/);
+    expect(validateAdvancedTemplateParameters('general-3d', {
+      features: [{ type: 'torus', major_radius_m: 0.02, minor_radius_m: 0 }],
+    })).toMatch(/minor_radius_m/);
+    expect(validateAdvancedTemplateParameters('general-3d', {
+      features: [{ type: 'torus', major_radius_m: 0.02, minor_radius_m: 0.01, extra: 1 }],
+    })).toMatch(/unexpected fields/);
+
+    expect(validateAdvancedTemplateParameters('general-3d', {
+      features: [box, { type: 'hole', diameter_m: 0.008, position_m: [0, 0, 0.002], through: true }],
+    })).toBeNull();
+    expect(validateAdvancedTemplateParameters('general-3d', {
+      features: [box, { type: 'hole', diameter_m: 0.008, position_m: [0, 0, 0.002], depth_m: 0.002 }],
+    })).toBeNull();
+    expect(validateAdvancedTemplateParameters('general-3d', {
+      features: [box, {
+        type: 'hole', diameter_m: 0.008, position_m: [0, 0, 0.002], depth_m: 0.002,
+        axis: 'x', direction: 'positive', through: false,
+      }],
+    })).toBeNull();
+    expect(validateAdvancedTemplateParameters('general-3d', {
+      features: [box, { type: 'hole', diameter_m: 0.008, position_m: [0, 0, 0.002], through: true, depth_m: 0.002 }],
+    })).toMatch(/omitted when through is true/);
+    expect(validateAdvancedTemplateParameters('general-3d', {
+      features: [box, { type: 'hole', diameter_m: 0.008, position_m: [0, 0, 0.002] }],
+    })).toMatch(/depth_m is required/);
+    expect(validateAdvancedTemplateParameters('general-3d', {
+      features: [box, { type: 'hole', diameter_m: 0.008, position_m: [0, 0, 0.002], depth_m: 0 }],
+    })).toMatch(/depth_m/);
+    expect(validateAdvancedTemplateParameters('general-3d', {
+      features: [box, { type: 'hole', diameter_m: 0.008, position_m: [21, 0, 0], through: true }],
+    })).toMatch(/at most 20/);
+    expect(validateAdvancedTemplateParameters('general-3d', {
+      features: [box, { type: 'hole', diameter_m: 0.008, position_m: [0, 0, 0], through: true, axis: 'w' }],
+    })).toMatch(/axis must be one of x, y, z/);
+    expect(validateAdvancedTemplateParameters('general-3d', {
+      features: [box, { type: 'hole', diameter_m: 0.008, position_m: [0, 0, 0], through: true, direction: 'up' }],
+    })).toMatch(/direction must be one of positive, negative/);
+    expect(validateAdvancedTemplateParameters('general-3d', {
+      features: [box, { type: 'hole', diameter_m: 0.008, position_m: [0, 0, 0], through: 'yes' }],
+    })).toMatch(/through must be true or false/);
+    expect(validateAdvancedTemplateParameters('general-3d', {
+      features: [{ type: 'hole', diameter_m: 0.008, position_m: [0, 0, 0], through: true }],
+    })).toMatch(/base primitive/);
+  });
+
+  it('validates assembly mates including references, geometry, and cycles', () => {
+    const components = SAMPLE_ASSEMBLY_PARAMETERS.components;
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{ type: 'coincident', component: 'right', target: 'left' }],
+    })).toBeNull();
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{
+        type: 'coincident', component: 'right', target: 'left',
+        component_point_m: [0, 0, 0], target_point_m: [0.01, 0, 0],
+      }],
+    })).toBeNull();
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{ type: 'distance', component: 'right', target: 'left', axis: [1, 0, 0], offset_m: 0.02 }],
+    })).toBeNull();
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{ type: 'coincident', component: 'missing', target: 'left' }],
+    })).toMatch(/component must name an existing component/);
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{ type: 'coincident', component: 'right', target: 'missing' }],
+    })).toMatch(/target must name an existing component/);
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{ type: 'coincident', component: 'right', target: 'right' }],
+    })).toMatch(/component and target must differ/);
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{ type: 'coincident', component: 'RIGHT', target: 'left' }],
+    })).toMatch(/component must name an existing component/);
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{ type: 'distance', component: 'right', target: 'left', offset_m: 0.02 }],
+    })).toMatch(/axis is required/);
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{ type: 'distance', component: 'right', target: 'left', axis: [0, 0, 0], offset_m: 0.02 }],
+    })).toMatch(/non-zero vector/);
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{ type: 'distance', component: 'right', target: 'left', axis: [1, 0, 0] }],
+    })).toMatch(/offset_m is required/);
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{ type: 'distance', component: 'right', target: 'left', axis: [1, 0, 0], offset_m: 21 }],
+    })).toMatch(/at most 20/);
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{ type: 'coincident', component: 'right', target: 'left', axis: [1, 0, 0] }],
+    })).toMatch(/must not set axis or offset_m/);
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{ type: 'coincident', component: 'right', target: 'left', offset_m: 0 }],
+    })).toMatch(/must not set axis or offset_m/);
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{ type: 'coincident', component: 'right', target: 'left', component_point_m: [21, 0, 0] }],
+    })).toMatch(/at most 20/);
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [
+        { type: 'coincident', component: 'right', target: 'left' },
+        { type: 'coincident', component: 'left', target: 'right' },
+      ],
+    })).toMatch(/dependency cycle/);
+    const box = { type: 'box', length_m: 0.01, width_m: 0.01, height_m: 0.004 };
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      components: [
+        { name: 'a', features: [box] },
+        { name: 'b', features: [box] },
+        { name: 'c', features: [box] },
+      ],
+      mates: [
+        { type: 'coincident', component: 'a', target: 'b' },
+        { type: 'coincident', component: 'b', target: 'c' },
+        { type: 'coincident', component: 'c', target: 'a' },
+      ],
+    })).toMatch(/dependency cycle/);
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [],
+    })).toMatch(/1 to 24/);
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: 'none',
+    })).toMatch(/1 to 24/);
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{ type: 'parallel', component: 'right', target: 'left' }],
+    })).toMatch(/coincident, distance/);
+    expect(components).toHaveLength(2);
+  });
+
+  it('defaults contour_5_axis safe_z_mm to a positive value for negative-Z paths', () => {
+    const samplePath = SAMPLE_CONTOUR_5_AXIS_PARAMETERS.path as Array<{
+      x_mm: number; y_mm: number; z_mm: number; a_deg: number; c_deg: number;
+    }>;
+    const parameters = {
+      ...SAMPLE_CONTOUR_5_AXIS_PARAMETERS,
+      path: samplePath.map((point) => ({
+        ...point,
+        z_mm: point.z_mm - 80,
+      })),
+    };
+    delete (parameters as { safe_z_mm?: number }).safe_z_mm;
+    expect(validateProcessParameters('contour_5_axis', parameters)).toBeNull();
+    expect(validateProcessParameters('contour_5_axis', { ...parameters, safe_z_mm: -5 })).toMatch(/safe_z_mm/);
+  });
+
+  it('validates contour_5_axis parameters and machine limits', () => {
+    expect(validateProcessParameters('contour_5_axis', SAMPLE_CONTOUR_5_AXIS_PARAMETERS)).toBeNull();
+    expect(validateProcessParameters('contour_5_axis', {
+      ...SAMPLE_CONTOUR_5_AXIS_PARAMETERS,
+      path: [{ x_mm: 0, y_mm: 0, z_mm: 0, a_deg: 0, c_deg: 0 }],
+    })).toMatch(/2 to 500/);
+    expect(validateProcessParameters('contour_5_axis', {
+      ...SAMPLE_CONTOUR_5_AXIS_PARAMETERS,
+      path: [
+        { x_mm: 0, y_mm: 0, z_mm: 1, a_deg: 10, c_deg: 20 },
+        { x_mm: 0, y_mm: 0, z_mm: 1, a_deg: 10, c_deg: 20 },
+      ],
+    })).toMatch(/repeat the same pose/);
+    expect(validateProcessParameters('contour_5_axis', {
+      ...SAMPLE_CONTOUR_5_AXIS_PARAMETERS,
+      path: [
+        { x_mm: 0, y_mm: 0, z_mm: 0, a_deg: 0, c_deg: 0 },
+        { x_mm: 0, y_mm: 0, z_mm: 0, a_deg: 181, c_deg: 0 },
+      ],
+    })).toMatch(/a_deg/);
+    expect(validateProcessParameters('contour_5_axis', {
+      ...SAMPLE_CONTOUR_5_AXIS_PARAMETERS,
+      path: [
+        { x_mm: 0, y_mm: 0, z_mm: 0, a_deg: 0, c_deg: 0 },
+        { x_mm: 0, y_mm: 0, z_mm: 0, a_deg: 0, c_deg: 361 },
+      ],
+    })).toMatch(/c_deg/);
+    expect(validateProcessParameters('contour_5_axis', {
+      ...SAMPLE_CONTOUR_5_AXIS_PARAMETERS,
+      path: [
+        { x_mm: 0, y_mm: 0, z_mm: 0, a_deg: 0, c_deg: 0 },
+        { x_mm: 1_000_001, y_mm: 0, z_mm: 0, a_deg: 0, c_deg: 0 },
+      ],
+    })).toMatch(/x_mm/);
+    expect(validateProcessParameters('contour_5_axis', {
+      ...SAMPLE_CONTOUR_5_AXIS_PARAMETERS,
+      safe_z_mm: 2,
+    })).toMatch(/above the highest path z/);
+    expect(validateProcessParameters('contour_5_axis', {
+      ...SAMPLE_CONTOUR_5_AXIS_PARAMETERS,
+      tool_diameter_mm: 0,
+    })).toMatch(/tool_diameter_mm/);
+    expect(validateProcessParameters('contour_5_axis', {
+      path: SAMPLE_CONTOUR_5_AXIS_PARAMETERS.path,
+      tool_diameter_mm: 3,
+      spindle_rpm: 8000,
+    })).toMatch(/missing required fields: feed_mm_min/);
+    expect(validateAdvancedCamInput(
+      'contour_5_axis',
+      SAMPLE_CONTOUR_5_AXIS_PARAMETERS,
+      SAMPLE_MACHINE_PROFILES.contour_5_axis,
+    )).toBeNull();
+    expect(validateAdvancedCamInput(
+      'contour_5_axis',
+      SAMPLE_CONTOUR_5_AXIS_PARAMETERS,
+      SAMPLE_MACHINE_PROFILES.indexed_4_axis,
+    )).toMatch(/exactly 5 axes/);
+    expect(validateAdvancedCamInput('contour_5_axis', SAMPLE_CONTOUR_5_AXIS_PARAMETERS, {
+      ...SAMPLE_MACHINE_PROFILES.contour_5_axis,
+      max_a_deg: undefined,
+    })).toMatch(/max_a_deg/);
+    expect(validateAdvancedCamInput('contour_5_axis', SAMPLE_CONTOUR_5_AXIS_PARAMETERS, {
+      ...SAMPLE_MACHINE_PROFILES.contour_5_axis,
+      max_c_deg: undefined,
+    })).toMatch(/max_c_deg/);
+    expect(validateAdvancedCamInput('contour_5_axis', SAMPLE_CONTOUR_5_AXIS_PARAMETERS, {
+      ...SAMPLE_MACHINE_PROFILES.contour_5_axis,
+      max_a_deg: 10,
+    })).toMatch(/A angle exceeds/);
+    expect(validateAdvancedCamInput('contour_5_axis', SAMPLE_CONTOUR_5_AXIS_PARAMETERS, {
+      ...SAMPLE_MACHINE_PROFILES.contour_5_axis,
+      max_c_deg: 30,
+    })).toMatch(/C angle exceeds/);
+    expect(validateAdvancedCamInput('contour_5_axis', SAMPLE_CONTOUR_5_AXIS_PARAMETERS, {
+      ...SAMPLE_MACHINE_PROFILES.contour_5_axis,
+      max_feed_mm_min: 100,
+    })).toMatch(/max_feed_mm_min/);
+    const request = buildAdvancedCadJob('general-3d', SAMPLE_GENERAL_PARAMETERS, cam('contour_5_axis'));
+    expect(request.parameters.cam).toMatchObject({
+      process: 'contour_5_axis',
+      process_parameters: SAMPLE_CONTOUR_5_AXIS_PARAMETERS,
+      machine: { name: 'bench-5axis-contour', axes: 5, max_a_deg: 120, max_c_deg: 360 },
+    });
+    expect(isServerEngineJobV1(request)).toBe(true);
+  });
+
+  it('validates turning allowance, surface options, and turning machine feed rate', () => {
+    expect(validateProcessParameters('turning', {
+      ...SAMPLE_TURNING_PARAMETERS,
+      finish_allowance_mm: 2,
+    })).toBeNull();
+    expect(validateProcessParameters('turning', {
+      ...SAMPLE_TURNING_PARAMETERS,
+      finish_allowance_mm: 0,
+    })).toBeNull();
+    expect(validateProcessParameters('turning', {
+      ...SAMPLE_TURNING_PARAMETERS,
+      finish_allowance_mm: -1,
+    })).toMatch(/finish_allowance_mm/);
+    expect(validateProcessParameters('turning', {
+      ...SAMPLE_TURNING_PARAMETERS,
+      finish_allowance_mm: 21,
+    })).toMatch(/finish_allowance_mm/);
+    expect(validateProcessParameters('turning', {
+      ...SAMPLE_TURNING_PARAMETERS,
+      finish_allowance_mm: 15,
+    })).toMatch(/cover the profile and finish allowance/);
+
+    expect(validateProcessParameters('surface_3d', {
+      ...SAMPLE_SURFACE_PARAMETERS,
+      direction: 'y',
+      tool_type: 'ball_end_mill',
+    })).toBeNull();
+    expect(validateProcessParameters('surface_3d', {
+      ...SAMPLE_SURFACE_PARAMETERS,
+      direction: 'z',
+    })).toMatch(/direction/);
+    expect(validateProcessParameters('surface_3d', {
+      ...SAMPLE_SURFACE_PARAMETERS,
+      tool_type: 'drill',
+    })).toMatch(/tool_type/);
+
+    expect(validateAdvancedCamInput(
+      'turning',
+      { ...SAMPLE_TURNING_PARAMETERS, feed_mm_per_rev: 2, spindle_rpm: 2000 },
+      SAMPLE_MACHINE_PROFILES.turning,
+    )).toMatch(/max_feed_mm_min/);
+    expect(validateAdvancedCamInput(
+      'turning',
+      { ...SAMPLE_TURNING_PARAMETERS, feed_mm_per_rev: 0.2, spindle_rpm: 2000 },
+      SAMPLE_MACHINE_PROFILES.turning,
+    )).toBeNull();
+  });
+
+  it('requires an explicit advanced CAM object for general templates', () => {
+    expect(() => buildAdvancedCadJob(
+      'general-3d',
+      SAMPLE_GENERAL_PARAMETERS,
+      undefined as unknown as Parameters<typeof buildAdvancedCadJob>[2],
+    )).toThrow(/Advanced CAM settings are required/);
+    expect(() => buildAdvancedCadJob(
+      'assembly-3d',
+      SAMPLE_ASSEMBLY_PARAMETERS,
+      null as unknown as Parameters<typeof buildAdvancedCadJob>[2],
+    )).toThrow(/Advanced CAM settings are required/);
+    expect(() => buildAdvancedCadJob(
+      'general-3d',
+      SAMPLE_GENERAL_PARAMETERS,
+      {} as unknown as Parameters<typeof buildAdvancedCadJob>[2],
+    )).toThrow(/advanced CAM process/);
   });
 
   it('validates machine profiles and rejects invalid limits or fields', () => {
@@ -501,7 +845,10 @@ describe('advanced CAD/CAM request helpers', () => {
     expect(validateDrawingConfig({ revision: 'A-1' })).toMatch(/unsupported characters/);
     expect(validateDrawingConfig({ material: 'x'.repeat(41) })).toMatch(/at most 40/);
     expect(validateDrawingConfig({ material: 4 })).toMatch(/must be a string/);
-    expect(validateDrawingConfig({ sheet_size: 'A2' })).toMatch(/A3 or A4/);
+    for (const sheetSize of ['A0', 'A1', 'A2', 'A3', 'A4']) {
+      expect(validateDrawingConfig({ sheet_size: sheetSize })).toBeNull();
+    }
+    expect(validateDrawingConfig({ sheet_size: 'A5' })).toMatch(/A0, A1, A2, A3, or A4/);
     expect(validateDrawingConfig({ extra: 'field' })).toMatch(/unexpected fields/);
     expect(validateDrawingConfig(null)).toMatch(/JSON object/);
     expect(validateDrawingConfig([])).toMatch(/JSON object/);
@@ -534,8 +881,8 @@ describe('advanced CAD/CAM request helpers', () => {
       'general-3d',
       SAMPLE_GENERAL_PARAMETERS,
       cam('surface_3d'),
-      { sheet_size: 'A2' as 'A3' },
-    )).toThrow(/A3 or A4/);
+      { sheet_size: 'A5' as 'A3' },
+    )).toThrow(/A0, A1, A2, A3, or A4/);
     expect(isServerEngineJobV1(drawn)).toBe(true);
   });
 

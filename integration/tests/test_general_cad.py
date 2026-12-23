@@ -3,13 +3,60 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 from pathlib import Path
 import tempfile
 import unittest
 
-from aeroforge_integration.cad_adapter import build_cad
+from aeroforge_integration.cad_adapter import _export_step, build_cad
 from aeroforge_integration.cad_contract import validate_cad_request
+from aeroforge_integration.drawing_adapter import generate_drawings
 from aeroforge_integration.cad_templates import _require_cadquery
+from aeroforge_integration.general_cad import normalize_general_parameters
+
+_DEFAULT_CAM = {
+    "process": "surface_3d",
+    "process_parameters": {
+        "surface": {
+            "x_mm": [0.0, 10.0],
+            "y_mm": [0.0, 10.0],
+            "z_mm": [[0.0, 1.0], [0.0, 1.0]],
+        },
+        "tool_diameter_mm": 2.0,
+        "stepover_mm": 1.0,
+        "spindle_rpm": 8000.0,
+        "feed_mm_min": 500.0,
+    },
+    "machine": {
+        "name": "general-cad-test-3axis",
+        "axes": 3,
+        "max_travel_mm": {"x": 500.0, "y": 500.0, "z": 200.0},
+        "max_feed_mm_min": 2000.0,
+        "max_spindle_rpm": 12000.0,
+        "supports_tool_change": False,
+    },
+}
+
+_validate_cad_request = validate_cad_request
+_build_cad = build_cad
+
+
+def _with_default_cam(request: dict) -> dict:
+    if (
+        isinstance(request, dict)
+        and request.get("template") in {"general-3d", "step-import-3d", "assembly-3d"}
+        and "cam" not in request
+    ):
+        return {**request, "cam": _DEFAULT_CAM}
+    return request
+
+
+def validate_cad_request(request):
+    return _validate_cad_request(_with_default_cam(request))
+
+
+def build_cad(request, outdir):
+    return _build_cad(_with_default_cam(request), outdir)
 
 
 def general_request(features: list[dict]) -> dict:
@@ -18,6 +65,7 @@ def general_request(features: list[dict]) -> dict:
 
 def box_feature() -> dict:
     return {"type": "box", "length_m": 0.10, "width_m": 0.08, "height_m": 0.04}
+
 
 
 class GeneralCadTests(unittest.TestCase):
@@ -461,6 +509,267 @@ class GeneralCadTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not intersect"):
             build_cad(non_intersecting_cut, self.tmp / "no-op-cut")
 
+    def test_torus_and_hole_features_build_with_step_qa(self):
+        box_volume = 0.10 * 0.08 * 0.04
+        torus_volume = 2.0 * math.pi * math.pi * 0.03 * 0.01 * 0.01
+        cases = (
+            (
+                "torus",
+                [{"type": "torus", "major_radius_m": 0.03, "minor_radius_m": 0.01}],
+                torus_volume,
+                {"x": [-0.04, 0.04], "y": [-0.04, 0.04], "z": [-0.01, 0.01]},
+            ),
+            (
+                "torus-translated",
+                [
+                    {
+                        "type": "torus",
+                        "major_radius_m": 0.03,
+                        "minor_radius_m": 0.01,
+                        "translate_m": [0.10, 0.0, 0.0],
+                    }
+                ],
+                torus_volume,
+                {"x": [0.06, 0.14], "y": [-0.04, 0.04], "z": [-0.01, 0.01]},
+            ),
+            (
+                "blind-hole-z",
+                [
+                    box_feature(),
+                    {
+                        "type": "hole",
+                        "diameter_m": 0.02,
+                        "position_m": [0.0, 0.0, 0.02],
+                        "depth_m": 0.01,
+                    },
+                ],
+                box_volume - math.pi * 0.01 * 0.01 * 0.01,
+                None,
+            ),
+            (
+                "through-hole-z",
+                [
+                    box_feature(),
+                    {
+                        "type": "hole",
+                        "diameter_m": 0.02,
+                        "position_m": [0.0, 0.0, 0.02],
+                        "through": True,
+                    },
+                ],
+                box_volume - math.pi * 0.01 * 0.01 * 0.04,
+                None,
+            ),
+            (
+                "through-hole-x",
+                [
+                    box_feature(),
+                    {
+                        "type": "hole",
+                        "diameter_m": 0.02,
+                        "position_m": [-0.05, 0.0, 0.0],
+                        "axis": "x",
+                        "direction": "positive",
+                        "through": True,
+                    },
+                ],
+                box_volume - math.pi * 0.01 * 0.01 * 0.10,
+                None,
+            ),
+        )
+        for name, features, expected_volume, expected_bounds in cases:
+            with self.subTest(name=name):
+                outdir = self.tmp / name
+                metadata = build_cad(general_request(features), outdir)
+                self.assertTrue(metadata["qa"]["passed"])
+                self.assertAlmostEqual(
+                    metadata["expected_volume_m3"],
+                    expected_volume,
+                    delta=max(expected_volume * 1e-4, 1e-10),
+                )
+                if expected_bounds is not None:
+                    for axis in ("x", "y", "z"):
+                        for actual, expected in zip(
+                            metadata["expected_bounds_m"][axis], expected_bounds[axis]
+                        ):
+                            self.assertAlmostEqual(actual, expected, delta=2e-7)
+                self.assertEqual(metadata["solid_count"], 1)
+                qa = json.loads((outdir / "geometry-qa.json").read_text(encoding="utf-8"))
+                self.assertTrue(qa["passed"])
+                self.assertTrue((outdir / "model.step").is_file())
+
+    def test_torus_and_hole_invalid_payloads_fail_closed(self):
+        box = box_feature()
+        invalid = (
+            general_request([{"type": "torus", "major_radius_m": 0.02, "minor_radius_m": 0.02}]),
+            general_request([{"type": "torus", "major_radius_m": 0.01, "minor_radius_m": 0.02}]),
+            general_request([{"type": "torus", "major_radius_m": 0.02, "minor_radius_m": 0.0}]),
+            general_request([{"type": "torus", "major_radius_m": 11.0, "minor_radius_m": 0.01}]),
+            general_request(
+                [{"type": "torus", "major_radius_m": 0.02, "minor_radius_m": 0.01, "extra": 1}]
+            ),
+            general_request(
+                [
+                    box,
+                    {
+                        "type": "hole",
+                        "diameter_m": 0.02,
+                        "position_m": [0.0, 0.0, 0.02],
+                        "through": True,
+                        "depth_m": 0.01,
+                    },
+                ]
+            ),
+            general_request(
+                [box, {"type": "hole", "diameter_m": 0.02, "position_m": [0.0, 0.0, 0.02]}]
+            ),
+            general_request(
+                [
+                    box,
+                    {
+                        "type": "hole",
+                        "diameter_m": 0.0,
+                        "position_m": [0.0, 0.0, 0.02],
+                        "depth_m": 0.01,
+                    },
+                ]
+            ),
+            general_request(
+                [
+                    box,
+                    {
+                        "type": "hole",
+                        "diameter_m": 0.02,
+                        "position_m": [0.0, 0.0, 0.02, 0.0],
+                        "depth_m": 0.01,
+                    },
+                ]
+            ),
+            general_request(
+                [
+                    box,
+                    {
+                        "type": "hole",
+                        "diameter_m": 0.02,
+                        "position_m": [0.0, 0.0, 0.02],
+                        "axis": "w",
+                        "depth_m": 0.01,
+                    },
+                ]
+            ),
+            general_request(
+                [
+                    box,
+                    {
+                        "type": "hole",
+                        "diameter_m": 0.02,
+                        "position_m": [0.0, 0.0, 0.02],
+                        "direction": "up",
+                        "depth_m": 0.01,
+                    },
+                ]
+            ),
+            general_request(
+                [
+                    box,
+                    {
+                        "type": "hole",
+                        "diameter_m": 0.02,
+                        "position_m": [0.0, 0.0, 0.02],
+                        "through": "yes",
+                        "depth_m": 0.01,
+                    },
+                ]
+            ),
+            general_request(
+                [
+                    box,
+                    {
+                        "type": "hole",
+                        "diameter_m": 0.02,
+                        "position_m": [0.0, 0.0, 0.02],
+                        "depth_m": 0.01,
+                        "extra": 1,
+                    },
+                ]
+            ),
+        )
+        for index, request in enumerate(invalid):
+            with self.subTest(index=index):
+                with self.assertRaises(ValueError):
+                    validate_cad_request(request)
+                outdir = self.tmp / f"hole-torus-invalid-{index}"
+                with self.assertRaises(ValueError):
+                    build_cad(request, outdir)
+                self.assertFalse(list(outdir.glob("*.step")) if outdir.exists() else [])
+
+        non_intersecting_hole = general_request(
+            [
+                box,
+                {
+                    "type": "hole",
+                    "diameter_m": 0.01,
+                    "position_m": [0.20, 0.0, 0.0],
+                    "depth_m": 0.01,
+                },
+            ]
+        )
+        validate_cad_request(non_intersecting_hole)
+        with self.assertRaisesRegex(ValueError, "hole does not intersect"):
+            build_cad(non_intersecting_hole, self.tmp / "non-intersecting-hole")
+        self.assertFalse((self.tmp / "non-intersecting-hole" / "model.step").exists())
+
+    def test_step_import_normalises_millimetre_and_metre_declarations(self):
+        cq = _require_cadquery()
+        from OCP.IFSelect import IFSelect_RetDone
+        from OCP.Interface import Interface_Static
+        from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
+
+        def write_step(path: Path, dimensions: tuple[float, float, float], unit: str) -> Path:
+            shape = cq.Workplane("XY").box(*dimensions).val()
+            writer = STEPControl_Writer()
+            previous = Interface_Static.CVal_s("write.step.unit") or "MM"
+            self.assertTrue(Interface_Static.SetCVal_s("write.step.unit", unit))
+            try:
+                self.assertEqual(writer.Transfer(shape.wrapped, STEPControl_AsIs), IFSelect_RetDone)
+                self.assertEqual(writer.Write(str(path)), IFSelect_RetDone)
+            finally:
+                if previous.upper() != unit:
+                    Interface_Static.SetCVal_s("write.step.unit", previous)
+            return path
+
+        cases = (
+            ("millimetre", write_step(self.tmp / "mm-part.step", (40.0, 24.0, 8.0), "MM"), ".MILLI."),
+            ("metre", write_step(self.tmp / "m-part.step", (0.04, 0.024, 0.008), "M"), ".METRE."),
+        )
+        for label, source, declared_unit in cases:
+            with self.subTest(label=label):
+                self.assertIn(declared_unit, source.read_text(encoding="latin-1"))
+                encoded = base64.b64encode(source.read_bytes()).decode("ascii")
+                outdir = self.tmp / f"import-{label}"
+                metadata = build_cad(
+                    {
+                        "template": "step-import-3d",
+                        "parameters": {"step_base64": encoded, "name": f"{label}-block"},
+                    },
+                    outdir,
+                )
+                bounds = metadata["expected_bounds_m"]
+                self.assertAlmostEqual(bounds["x"][0], -0.02, places=9)
+                self.assertAlmostEqual(bounds["x"][1], 0.02, places=9)
+                self.assertAlmostEqual(bounds["y"][0], -0.012, places=9)
+                self.assertAlmostEqual(bounds["y"][1], 0.012, places=9)
+                self.assertAlmostEqual(bounds["z"][0], -0.004, places=9)
+                self.assertAlmostEqual(bounds["z"][1], 0.004, places=9)
+                self.assertAlmostEqual(metadata["expected_volume_m3"], 7.68e-6, places=12)
+                drawing = generate_drawings(outdir / "imported.step", self.tmp / f"drawing-{label}", sheet_size="A4")
+                measurements = {
+                    (dim["view"], dim["label"]): dim["measurement_mm"]
+                    for dim in drawing["dimensions"]
+                }
+                self.assertAlmostEqual(measurements[("front", "FRONT WIDTH")], 40.0, places=3)
+                self.assertAlmostEqual(measurements[("front", "FRONT HEIGHT")], 8.0, places=3)
+
     def test_step_import_preserves_multi_solid_compound(self):
         cq = _require_cadquery()
         compound = cq.Compound.makeCompound(
@@ -470,7 +779,7 @@ class GeneralCadTests(unittest.TestCase):
             ]
         )
         source = self.tmp / "multi.step"
-        cq.exporters.export(compound, str(source), exportType="STEP")
+        _export_step(cq, compound, source)
         encoded = base64.b64encode(source.read_bytes()).decode("ascii")
         outdir = self.tmp / "multi-import"
         metadata = build_cad(
@@ -492,11 +801,7 @@ class GeneralCadTests(unittest.TestCase):
     def test_step_import_roundtrip_and_redacted_metadata(self):
         cq = _require_cadquery()
         source = self.tmp / "source.step"
-        cq.exporters.export(
-            cq.Workplane("XY").box(0.07, 0.05, 0.03).val(),
-            str(source),
-            exportType="STEP",
-        )
+        _export_step(cq, cq.Workplane("XY").box(0.07, 0.05, 0.03).val(), source)
         encoded = base64.b64encode(source.read_bytes()).decode("ascii")
         outdir = self.tmp / "imported"
         metadata = build_cad(
@@ -527,11 +832,7 @@ class GeneralCadTests(unittest.TestCase):
     def test_step_import_rejects_bad_payloads_names_and_sizes(self):
         cq = _require_cadquery()
         source = self.tmp / "source.step"
-        cq.exporters.export(
-            cq.Workplane("XY").box(0.02, 0.02, 0.02).val(),
-            str(source),
-            exportType="STEP",
-        )
+        _export_step(cq, cq.Workplane("XY").box(0.02, 0.02, 0.02).val(), source)
         encoded = base64.b64encode(source.read_bytes()).decode("ascii")
         invalid = (
             {"template": "step-import-3d", "parameters": {"step_base64": "not***base64"}},
@@ -661,6 +962,233 @@ class GeneralCadTests(unittest.TestCase):
         self.assertLess(metadata["assembly"]["bounds_m"]["x"][0], -0.13)
         faces = json.loads((outdir / "faces.json").read_text(encoding="utf-8"))
         self.assertEqual(faces["assembly"], metadata["assembly"])
+
+    def test_assembly_mates_resolve_coincident_and_distance_placements(self):
+        box = box_feature()
+        cylinder = {"type": "cylinder", "radius_m": 0.01, "height_m": 0.02}
+        coincident_dir = self.tmp / "mated-coincident"
+        coincident = build_cad(
+            {
+                "template": "assembly-3d",
+                "parameters": {
+                    "name": "mated-coincident",
+                    "components": [
+                        {
+                            "name": "plate",
+                            "features": [box],
+                            "translation_m": [0.10, 0.0, 0.0],
+                            "rotation_deg": [0.0, 0.0, 30.0],
+                        },
+                        {
+                            "name": "boss",
+                            "features": [cylinder],
+                            "rotation_deg": [0.0, 0.0, 45.0],
+                        },
+                    ],
+                    "mates": [
+                        {
+                            "type": "coincident",
+                            "component": "boss",
+                            "target": "plate",
+                            "component_point_m": [0.0, 0.0, 0.0],
+                            "target_point_m": [0.02, 0.01, 0.02],
+                        }
+                    ],
+                },
+            },
+            coincident_dir,
+        )
+        self.assertTrue(coincident["qa"]["passed"])
+        self.assertTrue((coincident_dir / "assembly.step").is_file())
+        angle = math.radians(30.0)
+        expected_boss = [
+            0.10 + 0.02 * math.cos(angle) - 0.01 * math.sin(angle),
+            0.02 * math.sin(angle) + 0.01 * math.cos(angle),
+            0.02,
+        ]
+        components = {item["name"]: item for item in coincident["assembly"]["components"]}
+        for actual, expected in zip(components["boss"]["translation_m"], expected_boss):
+            self.assertAlmostEqual(actual, expected, delta=1e-9)
+        self.assertEqual(components["boss"]["rotation_deg"], [0.0, 0.0, 45.0])
+        self.assertEqual(components["plate"]["translation_m"], [0.10, 0.0, 0.0])
+        self.assertEqual(
+            components["boss"]["bounds_m"]["z"], [0.01, 0.03]
+        )
+        self.assertEqual(coincident["assembly"]["mates"][0]["type"], "coincident")
+        self.assertEqual(coincident["assembly"]["mates"][0]["component"], "boss")
+        self.assertEqual(coincident["assembly"]["mates"][0]["target"], "plate")
+        for actual, expected in zip(
+            coincident["assembly"]["mates"][0]["resolved_translation_m"], expected_boss
+        ):
+            self.assertAlmostEqual(actual, expected, delta=1e-9)
+
+        distance_dir = self.tmp / "mated-distance"
+        distance = build_cad(
+            {
+                "template": "assembly-3d",
+                "parameters": {
+                    "components": [
+                        {
+                            "name": "plate",
+                            "features": [box],
+                            "translation_m": [0.05, 0.0, 0.0],
+                            "rotation_deg": [0.0, 0.0, 90.0],
+                        },
+                        {"name": "pin", "features": [cylinder]},
+                    ],
+                    "mates": [
+                        {
+                            "type": "distance",
+                            "component": "pin",
+                            "target": "plate",
+                            "target_point_m": [0.01, 0.0, 0.0],
+                            "axis": [1.0, 0.0, 0.0],
+                            "offset_m": 0.03,
+                        }
+                    ],
+                },
+            },
+            distance_dir,
+        )
+        self.assertTrue(distance["qa"]["passed"])
+        self.assertTrue((distance_dir / "assembly.step").is_file())
+        distance_components = {
+            item["name"]: item for item in distance["assembly"]["components"]
+        }
+        for actual, expected in zip(
+            distance_components["pin"]["translation_m"], [0.05, 0.04, 0.0]
+        ):
+            self.assertAlmostEqual(actual, expected, delta=1e-9)
+        self.assertEqual(distance_components["pin"]["rotation_deg"], [0.0, 0.0, 0.0])
+        mate_record = distance["assembly"]["mates"][0]
+        self.assertEqual(mate_record["type"], "distance")
+        self.assertEqual(mate_record["axis"], [1.0, 0.0, 0.0])
+        self.assertEqual(mate_record["offset_m"], 0.03)
+
+    def test_assembly_mates_validation_rejects_bad_graphs_and_payloads(self):
+        box = box_feature()
+        components = [
+            {"name": "a", "features": [box]},
+            {"name": "b", "features": [box]},
+        ]
+        invalid = (
+            {"components": components, "mates": []},
+            {
+                "components": components,
+                "mates": [
+                    {"type": "coincident", "component": "missing", "target": "a"}
+                ],
+            },
+            {
+                "components": components,
+                "mates": [
+                    {"type": "coincident", "component": "a", "target": "missing"}
+                ],
+            },
+            {
+                "components": components,
+                "mates": [{"type": "coincident", "component": "a", "target": "a"}],
+            },
+            {
+                "components": components,
+                "mates": [{"type": "angle", "component": "a", "target": "b"}],
+            },
+            {
+                "components": components,
+                "mates": [
+                    {
+                        "type": "coincident",
+                        "component": "a",
+                        "target": "b",
+                        "axis": [1.0, 0.0, 0.0],
+                    }
+                ],
+            },
+            {
+                "components": components,
+                "mates": [
+                    {
+                        "type": "coincident",
+                        "component": "a",
+                        "target": "b",
+                        "offset_m": 0.01,
+                    }
+                ],
+            },
+            {
+                "components": components,
+                "mates": [{"type": "distance", "component": "a", "target": "b"}],
+            },
+            {
+                "components": components,
+                "mates": [
+                    {
+                        "type": "distance",
+                        "component": "a",
+                        "target": "b",
+                        "axis": [0.0, 0.0, 0.0],
+                        "offset_m": 0.01,
+                    }
+                ],
+            },
+            {
+                "components": components,
+                "mates": [
+                    {
+                        "type": "distance",
+                        "component": "a",
+                        "target": "b",
+                        "axis": [1.0, 0.0, 0.0],
+                        "offset_m": 21.0,
+                    }
+                ],
+            },
+            {
+                "components": components,
+                "mates": [
+                    {
+                        "type": "coincident",
+                        "component": "a",
+                        "target": "b",
+                        "component_point_m": [0.0, 0.0],
+                    }
+                ],
+            },
+            {
+                "components": components,
+                "mates": [
+                    {
+                        "type": "coincident",
+                        "component": "a",
+                        "target": "b",
+                        "extra": 1,
+                    }
+                ],
+            },
+            {
+                "components": components,
+                "mates": [
+                    {"type": "coincident", "component": "a", "target": "b"},
+                    {"type": "coincident", "component": "b", "target": "a"},
+                ],
+            },
+        )
+        for index, parameters in enumerate(invalid):
+            with self.subTest(index=index):
+                with self.assertRaises(ValueError):
+                    normalize_general_parameters("assembly-3d", parameters)
+                with self.assertRaises(ValueError):
+                    build_cad(
+                        {"template": "assembly-3d", "parameters": parameters},
+                        self.tmp / f"bad-mates-{index}",
+                    )
+                self.assertFalse(
+                    list((self.tmp / f"bad-mates-{index}").glob("*.step"))
+                    if (self.tmp / f"bad-mates-{index}").exists()
+                    else []
+                )
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            normalize_general_parameters("assembly-3d", invalid[-1])
 
     def test_invalid_feature_trees_and_assemblies_fail_closed(self):
         box = box_feature()

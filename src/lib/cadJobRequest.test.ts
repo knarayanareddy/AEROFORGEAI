@@ -207,7 +207,10 @@ describe('CAD job request builders', () => {
     const partial = buildBracketCadJob(BRACKET_DEFAULT_MM, undefined, { sheet_size: 'A3' });
     expect(partial.parameters.drawing).toEqual({ sheet_size: 'A3' });
     expect(buildBracketCadJob(BRACKET_DEFAULT_MM, undefined, {}).parameters).not.toHaveProperty('drawing');
-    expect(validateDrawingConfig({ sheet_size: 'A2' })).not.toBeNull();
+    for (const sheetSize of ['A0', 'A1', 'A2', 'A3', 'A4']) {
+      expect(validateDrawingConfig({ sheet_size: sheetSize })).toBeNull();
+    }
+    expect(validateDrawingConfig({ sheet_size: 'A5' })).not.toBeNull();
     expect(validateDrawingConfig(null)).not.toBeNull();
     expect(validateDrawingConfig({ title: 'Pump \u00d8' })).not.toBeNull();
     expect(validateDrawingConfig({ drawing_number: 'AF..01' })).not.toBeNull();

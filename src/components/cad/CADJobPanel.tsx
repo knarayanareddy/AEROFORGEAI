@@ -173,6 +173,7 @@ const ADVANCED_PROCESS_LABELS: Record<AdvancedCamProcess, string> = {
   surface_3d: '3D surface heightfield finish',
   indexed_4_axis: 'Indexed 4-axis drilling',
   indexed_5_axis: 'Indexed 5-axis drilling (A + C)',
+  contour_5_axis: 'Contour 5-axis (A + C)',
 };
 
 interface DrawingFormState {
@@ -194,6 +195,29 @@ const EMPTY_DRAWING_FORM: DrawingFormState = {
 export type StepUploadResult =
   | { ok: true; base64: string; bytes: number }
   | { ok: false; error: string };
+
+export interface StepUploadGate {
+  begin(): number;
+  cancel(): void;
+  isCurrent(token: number): boolean;
+}
+
+// Exported for focused unit tests. Each selection, template change, or unmount
+// advances the gate so a late file read cannot overwrite newer state.
+// eslint-disable-next-line react-refresh/only-export-components
+export function createStepUploadGate(): StepUploadGate {
+  let latest = 0;
+  return {
+    begin: () => {
+      latest += 1;
+      return latest;
+    },
+    cancel: () => {
+      latest += 1;
+    },
+    isCurrent: (token: number) => token === latest,
+  };
+}
 
 // Exported for focused unit tests.
 // eslint-disable-next-line react-refresh/only-export-components
@@ -286,6 +310,8 @@ export const CADJobPanel: React.FC<CADJobPanelProps> = ({ initialTemplate = 'wed
   const [intentNote, setIntentNote] = useState<string | null>(null);
 
   const isAdvanced = isAdvancedCadTemplate(template);
+  const stepUploadGateRef = useRef<StepUploadGate | null>(null);
+  if (!stepUploadGateRef.current) stepUploadGateRef.current = createStepUploadGate();
 
   const service = useMemo(() => resolveJobService(), []);
   const transport = useMemo(() => createJobServiceTransport(service), [service]);
@@ -538,17 +564,28 @@ export const CADJobPanel: React.FC<CADJobPanelProps> = ({ initialTemplate = 'wed
     }
   };
 
+  // Invalidate an in-flight STEP read when the template changes or the panel unmounts.
+  useEffect(() => {
+    return () => {
+      stepUploadGateRef.current?.cancel();
+    };
+  }, [template]);
+
   const handleStepFile = async (event: React.ChangeEvent<HTMLInputElement>) => {
     setValidationError(null);
     setActionNote(null);
     const file = event.target.files?.[0];
     if (!file) return;
+    const uploadGate = stepUploadGateRef.current;
+    if (!uploadGate) return;
+    const uploadToken = uploadGate.begin();
     // Clear the previous STEP payload first so a rejected upload cannot leave
     // stale base64 data active for submission.
     setStepBase64('');
     setStepFileName(null);
     setStepBytes(null);
     const result = await readStepFileForUpload(file);
+    if (!uploadGate.isCurrent(uploadToken)) return;
     if (!result.ok) {
       setValidationError(result.error);
       return;
@@ -599,7 +636,7 @@ export const CADJobPanel: React.FC<CADJobPanelProps> = ({ initialTemplate = 'wed
         <span className="font-mono">assembly-3d</span>. The job service runs CadQuery, STEP re-import QA,
         DXF/STL export, deterministic CAM toolpath planning, G-code export, and tag-driven Gmsh meshing.
         3D jobs also publish drawing sheet artifacts: PDF, DXF with native dimensions, SVG, and JSON; DWG is published only when the server has a configured licensed converter.
-        Advanced CAM adds turning, 3D surface heightfield finishing, indexed 4-axis drilling, indexed 5-axis drilling, and declared machine-limit validation.
+        Advanced CAM adds turning, 3D surface heightfield finishing, indexed 4-axis drilling, indexed 5-axis drilling, contour 5-axis machining, and declared machine-limit validation.
         No LLM is called and no model-written code runs.
         Files are offered only from the validated job manifest.
       </p>
@@ -753,10 +790,10 @@ export const CADJobPanel: React.FC<CADJobPanelProps> = ({ initialTemplate = 'wed
             : template === 'flange-3d'
               ? 'Flange dimensions are entered in millimetres and converted to metres. The flange has one center bore and a symmetric bolt-hole circle.'
               : template === 'general-3d'
-                ? 'Feature-tree JSON uses metres. Supported features include box, cylinder, sphere, cone, extrude, revolve, sweep, loft, shell, fillet, chamfer, mirror, linear_pattern, circular_pattern, boolean, translate, and rotate (up to 24 features).'
+                ? 'Feature-tree JSON uses metres. Supported features include box, cylinder, sphere, torus, cone, extrude, revolve, sweep, loft, hole, shell, fillet, chamfer, mirror, linear_pattern, circular_pattern, boolean, translate, and rotate (up to 24 features).'
                 : template === 'step-import-3d'
                   ? 'Upload an ISO-10303-21 STEP file up to 2,000,000 bytes or paste base64 data. The imported solid is re-checked by STEP QA.'
-                  : 'Assembly JSON uses metres with 2 to 12 named components. Each component has a feature list and optional translation or rotation.'}
+                  : 'Assembly JSON uses metres with 2 to 12 named components and optional coincident or distance mates. Each component has a feature list and optional translation or rotation.'}
       </p>
 
       <div
@@ -836,6 +873,9 @@ export const CADJobPanel: React.FC<CADJobPanelProps> = ({ initialTemplate = 'wed
               }))}
             >
               <option value="">Server default (A3)</option>
+              <option value="A0">A0 landscape</option>
+              <option value="A1">A1 landscape</option>
+              <option value="A2">A2 landscape</option>
               <option value="A3">A3 landscape</option>
               <option value="A4">A4 landscape</option>
             </select>
@@ -923,6 +963,9 @@ export const CADJobPanel: React.FC<CADJobPanelProps> = ({ initialTemplate = 'wed
             Requires an explicit process, process parameters, and a machine profile. The server checks toolpath bounds against CAD bounds and validates the rendered G-code against the declared travel, rotary, feed, spindle, axis, and tool-change limits. This is a deterministic starting plan, not machine certification.
             {advancedProcess === 'indexed_4_axis' && ' Indexed 4-axis drilling needs machine axes >= 4 and max_a_deg.'}
             {advancedProcess === 'indexed_5_axis' && ' Indexed 5-axis (A + C) drilling needs machine axes = 5, max_a_deg, and max_c_deg. It is indexed, not simultaneous 5-axis.'}
+            {advancedProcess === 'contour_5_axis' && ' Contour 5-axis needs machine axes = 5, max_a_deg, and max_c_deg. The path interpolates X, Y, Z, A, and C; check the declared rotary limits before machining.'}
+            {advancedProcess === 'turning' && ' Turning accepts optional finish_allowance_mm and checks feed_mm_per_rev * spindle_rpm against max_feed_mm_min.'}
+            {advancedProcess === 'surface_3d' && ' Surface finish accepts optional direction (x or y) and tool_type (end_mill, ball_end_mill, or bull_end_mill).'}
           </p>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-2">
             <label className="block">

@@ -145,7 +145,8 @@ class CadRunnerTests(unittest.TestCase):
             self.assertEqual(cam_plan["schema"], "aeroforge.cam-plan.v1")
             self.assertTrue(cam_plan["passed"])
             gcode = (workdir / "wedge.gcode").read_text(encoding="utf-8")
-            self.assertIn("T1 M6", gcode)
+            self.assertIn("(TOOL: T1)", gcode)
+            self.assertNotIn("M6", gcode)
             self.assertTrue(gcode.rstrip().endswith("M30\n%"))
 
     def test_runner_generates_bracket_artifacts_and_publishable_manifest(self):

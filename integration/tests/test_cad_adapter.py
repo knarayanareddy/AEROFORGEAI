@@ -1,6 +1,7 @@
 """Real CadQuery contract tests for the deterministic CAD adapter."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -13,8 +14,33 @@ from unittest import mock
 
 from aeroforge_integration import cad_adapter
 from aeroforge_integration.cad_adapter import build_cad, build_step
+from aeroforge_integration.cad_contract import validate_cad_request
 from aeroforge_integration.cad_qa import verify_step_artifact
-from aeroforge_integration.cad_templates import build_cad_shape
+from aeroforge_integration.cad_templates import build_cad_shape, describe_shape_entities
+
+
+GENERAL_CAM = {
+    "process": "surface_3d",
+    "process_parameters": {
+        "surface": {
+            "x_mm": [0.0, 10.0],
+            "y_mm": [0.0, 10.0],
+            "z_mm": [[0.0, 1.0], [0.0, 1.0]],
+        },
+        "tool_diameter_mm": 2.0,
+        "stepover_mm": 1.0,
+        "spindle_rpm": 8000.0,
+        "feed_mm_min": 500.0,
+    },
+    "machine": {
+        "name": "test-3axis-surface",
+        "axes": 3,
+        "max_travel_mm": {"x": 500.0, "y": 500.0, "z": 200.0},
+        "max_feed_mm_min": 2000.0,
+        "max_spindle_rpm": 12000.0,
+        "supports_tool_change": False,
+    },
+}
 
 
 def bracket_request(**overrides):
@@ -106,6 +132,30 @@ class CadAdapterTests(unittest.TestCase):
         self.assertEqual(qa["tag_match"]["matched"], {"inlet": 1, "outlet": 1, "farfield": 1, "wall": 3})
         self.assertEqual(qa["tag_match"]["missing"], [])
         self.assertEqual(qa["tag_match"]["unexpected"], [])
+
+    def test_step_export_declares_metre_units_with_metre_coordinates(self):
+        outdir = self.tmp / "step-units"
+        build_cad(flange_request(), outdir)
+        step_text = (outdir / "flange.step").read_text(encoding="utf-8")
+        self.assertIn("SI_UNIT($,.METRE.)", step_text)
+        self.assertNotIn("SI_UNIT(.MILLI.,.METRE.)", step_text)
+        # 120 mm outer diameter is stored as 0.06 m numeric coordinates.
+        self.assertIn("6.E-02", step_text)
+        self.assertTrue((outdir / "geometry-qa.json").is_file())
+
+    def test_failed_rebuild_removes_stale_outputs(self):
+        outdir = self.tmp / "reused"
+        build_cad(bracket_request(), outdir)
+        self.assertTrue((outdir / "part.step").is_file())
+        self.assertTrue((outdir / "part.stl").is_file())
+        self.assertTrue((outdir / "faces.json").is_file())
+        # Invalid request for the same template must still clear old outputs.
+        bad = bracket_request()
+        bad["parameters"].pop("length_m")
+        with self.assertRaises(ValueError):
+            build_cad(bad, outdir)
+        for name in ("part.step", "part.stl", "faces.json", "geometry-qa.json"):
+            self.assertFalse((outdir / name).exists(), name)
 
     def test_mounting_bracket_builds_real_solid_with_stl_and_qa(self):
         outdir = self.tmp / "bracket"
@@ -225,6 +275,7 @@ class CadAdapterTests(unittest.TestCase):
                     },
                 ],
             },
+            "cam": GENERAL_CAM,
         }
         outdir = self.tmp / "assembly-sidecar"
         metadata = build_cad(request, outdir)
@@ -250,7 +301,7 @@ class CadAdapterTests(unittest.TestCase):
 
         cq = _require_cadquery()
         wrong_path = self.tmp / "wrong.step"
-        cq.exporters.export(cq.Workplane("XY").box(1, 1, 1).val(), str(wrong_path), exportType="STEP")
+        cad_adapter._export_step(cq, cq.Workplane("XY").box(1, 1, 1).val(), wrong_path)
         qa, _matched = verify_step_artifact(wrong_path, shape, expected, template="wedge-2d")
         self.assertFalse(qa["passed"])
         self.assertFalse(qa["checks"]["bounds_match"])
@@ -276,6 +327,156 @@ class CadAdapterTests(unittest.TestCase):
         self.assertFalse(qa["passed"])
         self.assertFalse(qa["checks"]["bounds_match"])
         self.assertFalse((outdir / "faces.json").exists())
+
+    def test_verify_step_artifact_rejects_malformed_expected_metadata(self):
+        from aeroforge_integration.cad_templates import _require_cadquery
+
+        cq = _require_cadquery()
+        shape, expected = build_cad_shape(bracket_request())
+        step_path = self.tmp / "bracket.step"
+        cad_adapter._export_step(cq, shape, step_path)
+
+        valid_qa, valid_tags = verify_step_artifact(step_path, shape, expected)
+        self.assertTrue(valid_qa["passed"])
+        self.assertTrue(valid_qa["checks"]["expected_metadata_valid"])
+        self.assertTrue(valid_qa["checks"]["actual_bounds_valid"])
+        self.assertIn("base_top", valid_tags)
+
+        mutations = [
+            ("missing_area", lambda item: item.pop("expected_area_m2"), "expected_area_m2"),
+            ("zero_area", lambda item: item.__setitem__("expected_area_m2", 0.0), "expected_area_m2"),
+            ("nan_area", lambda item: item.__setitem__("expected_area_m2", float("nan")), "expected_area_m2"),
+            ("missing_volume", lambda item: item.pop("expected_volume_m3"), "expected_volume_m3"),
+            ("zero_volume", lambda item: item.__setitem__("expected_volume_m3", 0.0), "expected_volume_m3"),
+            ("negative_volume", lambda item: item.__setitem__("expected_volume_m3", -1.0), "expected_volume_m3"),
+            ("nan_volume", lambda item: item.__setitem__("expected_volume_m3", float("nan")), "expected_volume_m3"),
+            ("missing_bounds", lambda item: item.pop("expected_bounds_m"), "expected_bounds_m"),
+            ("incomplete_bounds", lambda item: item["expected_bounds_m"].pop("z"), "expected_bounds_m"),
+            (
+                "unordered_bounds",
+                lambda item: item["expected_bounds_m"].__setitem__("x", [0.1, -0.1]),
+                "expected_bounds_m",
+            ),
+            (
+                "nan_bounds",
+                lambda item: item["expected_bounds_m"].__setitem__(
+                    "y", [0.0, float("nan")]
+                ),
+                "expected_bounds_m",
+            ),
+            ("bad_dimension", lambda item: item.__setitem__("dimension", 4), "dimension"),
+            ("empty_tags", lambda item: item.__setitem__("tags", {}), "tags"),
+            (
+                "empty_face_tag",
+                lambda item: item["tags"].__setitem__("base_top", []),
+                "at least one descriptor",
+            ),
+            (
+                "invalid_descriptor",
+                lambda item: item["tags"]["base_top"][0].__setitem__("area_m2", 0.0),
+                "invalid descriptor",
+            ),
+            (
+                "edge_only_tags",
+                lambda item: item.__setitem__(
+                    "tags", {"edges": describe_shape_entities(shape, "edge")}
+                ),
+                "at least one face descriptor",
+            ),
+            (
+                "bool_solid_count",
+                lambda item: item.__setitem__("solid_count", True),
+                "solid_count",
+            ),
+            (
+                "zero_solid_count",
+                lambda item: item.__setitem__("solid_count", 0),
+                "solid_count",
+            ),
+        ]
+        for label, mutate, expected_problem in mutations:
+            with self.subTest(label=label):
+                candidate = copy.deepcopy(expected)
+                mutate(candidate)
+                qa, tags = verify_step_artifact(step_path, shape, candidate)
+                self.assertFalse(qa["passed"])
+                self.assertFalse(qa["checks"]["expected_metadata_valid"])
+                self.assertIn(expected_problem, qa["expected"]["error"])
+                self.assertEqual(tags, {})
+
+    def test_verify_step_artifact_checks_solid_count_consistency(self):
+        from aeroforge_integration.cad_templates import _require_cadquery
+
+        cq = _require_cadquery()
+        shape, expected = build_cad_shape(bracket_request())
+        step_path = self.tmp / "bracket-count.step"
+        cad_adapter._export_step(cq, shape, step_path)
+        candidate = copy.deepcopy(expected)
+        candidate["solid_count"] = 2
+        qa, _tags = verify_step_artifact(step_path, shape, candidate)
+        self.assertTrue(qa["checks"]["expected_metadata_valid"])
+        self.assertFalse(qa["checks"]["solid_count_match"])
+        self.assertFalse(qa["passed"])
+
+    def test_build_cad_rejects_inconsistent_assembly_metadata(self):
+        request = {
+            "template": "assembly-3d",
+            "parameters": {
+                "name": "checked-pair",
+                "components": [
+                    {
+                        "name": "left",
+                        "features": [
+                            {"type": "box", "length_m": 0.04, "width_m": 0.03, "height_m": 0.01}
+                        ],
+                    },
+                    {
+                        "name": "right",
+                        "features": [
+                            {"type": "box", "length_m": 0.04, "width_m": 0.03, "height_m": 0.01}
+                        ],
+                        "translation_m": [0.08, 0.0, 0.0],
+                    },
+                ],
+            },
+            "cam": GENERAL_CAM,
+        }
+        validated = validate_cad_request(request)
+        shape, expected = build_cad_shape(validated)
+        mutations = [
+            (
+                "component_count",
+                lambda item: item["assembly"].__setitem__("component_count", 3),
+                "component_count",
+            ),
+            (
+                "solid_count",
+                lambda item: item["assembly"].__setitem__("solid_count", 1),
+                "solid_count",
+            ),
+            (
+                "bounds",
+                lambda item: item["assembly"]["bounds_m"].__setitem__("x", [0.0, 1.0]),
+                "bounds",
+            ),
+            (
+                "names",
+                lambda item: item["assembly"]["components"].reverse(),
+                "names",
+            ),
+        ]
+        for label, mutate, expected_error in mutations:
+            with self.subTest(label=label):
+                candidate = copy.deepcopy(expected)
+                mutate(candidate)
+                outdir = self.tmp / f"assembly-bad-{label}"
+                with mock.patch.object(
+                    cad_adapter, "build_cad_shape", return_value=(shape, candidate)
+                ):
+                    with self.assertRaisesRegex(ValueError, expected_error):
+                        build_cad(request, outdir)
+                self.assertFalse((outdir / "faces.json").exists())
+                self.assertFalse((outdir / "assembly.step").exists())
 
     def test_invalid_request_is_rejected_before_export(self):
         outdir = self.tmp / "invalid"

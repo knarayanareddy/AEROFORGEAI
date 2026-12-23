@@ -10,6 +10,29 @@ from aeroforge_integration.cad_contract import (
     validate_cad_request,
 )
 
+GENERAL_CAM = {
+    "process": "surface_3d",
+    "process_parameters": {
+        "surface": {
+            "x_mm": [0.0, 10.0],
+            "y_mm": [0.0, 10.0],
+            "z_mm": [[0.0, 1.0], [0.0, 1.0]],
+        },
+        "tool_diameter_mm": 2.0,
+        "stepover_mm": 1.0,
+        "spindle_rpm": 8000.0,
+        "feed_mm_min": 500.0,
+    },
+    "machine": {
+        "name": "contract-3axis-surface",
+        "axes": 3,
+        "max_travel_mm": {"x": 500.0, "y": 500.0, "z": 200.0},
+        "max_feed_mm_min": 2000.0,
+        "max_spindle_rpm": 12000.0,
+        "supports_tool_change": False,
+    },
+}
+
 
 class CadContractTests(unittest.TestCase):
     def test_schema_and_template_registry_are_fail_closed(self):
@@ -32,7 +55,7 @@ class CadContractTests(unittest.TestCase):
         self.assertIn("drawing", CAD_REQUEST_SCHEMA["properties"])
         self.assertEqual(
             CAD_REQUEST_SCHEMA["properties"]["drawing"]["properties"]["sheet_size"]["enum"],
-            ["A3", "A4"],
+            ["A0", "A1", "A2", "A3", "A4"],
         )
 
     def test_wedge_request_normalises_numbers(self):
@@ -146,7 +169,11 @@ class CadContractTests(unittest.TestCase):
             {"type": "fillet", "radius_m": 0.002},
         ]
         general = validate_cad_request(
-            {"template": "general-3d", "parameters": {"features": features}}
+            {
+                "template": "general-3d",
+                "parameters": {"features": features},
+                "cam": GENERAL_CAM,
+            }
         )
         self.assertEqual(general["template"], "general-3d")
         self.assertEqual(general["units"], "m")
@@ -179,6 +206,7 @@ class CadContractTests(unittest.TestCase):
                         {"type": "shell", "thickness_m": 0.002, "open_face": "bottom"},
                     ]
                 },
+                "cam": GENERAL_CAM,
             }
         )
         self.assertEqual(
@@ -209,6 +237,7 @@ class CadContractTests(unittest.TestCase):
                         },
                     ]
                 },
+                "cam": GENERAL_CAM,
             }
         )
         self.assertEqual(assembly["template"], "assembly-3d")
@@ -295,6 +324,12 @@ class CadContractTests(unittest.TestCase):
         self.assertEqual(partial["drawing"], {"title": "BRACKET"})
         empty = validate_cad_request({**base, "drawing": {}})
         self.assertEqual(empty["drawing"], {})
+        for sheet_size in ("A0", "A1", "A2", "A3", "A4"):
+            with self.subTest(sheet_size=sheet_size):
+                sized = validate_cad_request(
+                    {**base, "drawing": {"sheet_size": sheet_size}}
+                )
+                self.assertEqual(sized["drawing"], {"sheet_size": sheet_size})
         with self.assertRaisesRegex(ValueError, "not available for wedge-2d"):
             validate_cad_request(
                 {
@@ -344,6 +379,97 @@ class CadContractTests(unittest.TestCase):
         )
         self.assertEqual(result["cam"]["process"], "indexed_5_axis")
 
+    def test_assembly_mates_validate_and_normalize(self):
+        components = [
+            {
+                "name": "base",
+                "features": [
+                    {"type": "box", "length_m": 0.1, "width_m": 0.08, "height_m": 0.04}
+                ],
+            },
+            {
+                "name": "boss",
+                "features": [{"type": "cylinder", "radius_m": 0.02, "height_m": 0.03}],
+            },
+        ]
+        coincident = validate_cad_request(
+            {
+                "template": "assembly-3d",
+                "parameters": {
+                    "components": components,
+                    "mates": [
+                        {
+                            "type": "coincident",
+                            "component": "boss",
+                            "target": "base",
+                            "target_point_m": [0.0, 0.0, 0.04],
+                        }
+                    ],
+                },
+                "cam": GENERAL_CAM,
+            }
+        )
+        mate = coincident["parameters"]["mates"][0]
+        self.assertEqual(mate["type"], "coincident")
+        self.assertEqual(mate["component"], "boss")
+        self.assertEqual(mate["target"], "base")
+        self.assertEqual(mate["component_point_m"], [0.0, 0.0, 0.0])
+        self.assertEqual(mate["target_point_m"], [0.0, 0.0, 0.04])
+        distance = validate_cad_request(
+            {
+                "template": "assembly-3d",
+                "parameters": {
+                    "components": components,
+                    "mates": [
+                        {
+                            "type": "distance",
+                            "component": "boss",
+                            "target": "base",
+                            "axis": [0.0, 0.0, 2.0],
+                            "offset_m": 0.02,
+                        }
+                    ],
+                },
+                "cam": GENERAL_CAM,
+            }
+        )
+        distance_mate = distance["parameters"]["mates"][0]
+        self.assertEqual(distance_mate["axis"], [0.0, 0.0, 1.0])
+        self.assertEqual(distance_mate["offset_m"], 0.02)
+
+        invalid_mates = [
+            ("not-a-list", "1 to 24|list"),
+            ([], "1 to 24|range"),
+            ([{"type": "coincident", "component": "missing", "target": "base"}], "existing component"),
+            ([{"type": "coincident", "component": "boss", "target": "boss"}], "must differ"),
+            (
+                [{"type": "coincident", "component": "boss", "target": "base", "offset_m": 0.01}],
+                "must not set axis or offset_m",
+            ),
+            ([{"type": "distance", "component": "boss", "target": "base"}], "require axis and offset_m"),
+            (
+                [{"type": "distance", "component": "boss", "target": "base", "axis": [0, 0, 0], "offset_m": 0.01}],
+                "non-zero",
+            ),
+            (
+                [
+                    {"type": "coincident", "component": "base", "target": "boss"},
+                    {"type": "coincident", "component": "boss", "target": "base"},
+                ],
+                "dependency cycle",
+            ),
+        ]
+        for mates, expected in invalid_mates:
+            with self.subTest(mates=mates):
+                with self.assertRaisesRegex(ValueError, expected):
+                    validate_cad_request(
+                        {
+                            "template": "assembly-3d",
+                            "parameters": {"components": components, "mates": mates},
+                            "cam": GENERAL_CAM,
+                        }
+                    )
+
     def test_rejects_invalid_drawing_config(self):
         base = {
             "template": "mounting-bracket-3d",
@@ -380,9 +506,9 @@ class CadContractTests(unittest.TestCase):
             ({"material": ""}, "must not be empty"),
             ({"material": "AL\n6061"}, "printable ASCII"),
             ({"material": "M" * 41}, "at most 40"),
-            ({"sheet_size": "A5"}, "must be 'A3' or 'A4'"),
-            ({"sheet_size": "a3"}, "must be 'A3' or 'A4'"),
-            ({"sheet_size": " A3"}, "must be 'A3' or 'A4'"),
+            ({"sheet_size": "A5"}, "must be A0, A1, A2, A3, or A4"),
+            ({"sheet_size": "a3"}, "must be A0, A1, A2, A3, or A4"),
+            ({"sheet_size": " A3"}, "must be A0, A1, A2, A3, or A4"),
             ({"sheet_size": 3}, "must be a string"),
         ]
         for drawing, expected in invalid:
@@ -474,11 +600,22 @@ class CadContractTests(unittest.TestCase):
             ({"template": "assembly-3d", "parameters": {"components": [{"name": "A", "features": [{"type": "box", "length_m": 0.1, "width_m": 0.1, "height_m": 0.1}]}, {"name": "a", "features": [{"type": "box", "length_m": 0.1, "width_m": 0.1, "height_m": 0.1}]}]}}, "unique"),
             ({"template": "assembly-3d", "parameters": {"components": [{"name": "../bad", "features": [{"type": "box", "length_m": 0.1, "width_m": 0.1, "height_m": 0.1}]}, {"name": "b", "features": [{"type": "box", "length_m": 0.1, "width_m": 0.1, "height_m": 0.1}]}]}}, "name"),
             ({"template": "assembly-3d", "parameters": {"name": "../bad", "components": [{"name": "a", "features": [{"type": "box", "length_m": 0.1, "width_m": 0.1, "height_m": 0.1}]}, {"name": "b", "features": [{"type": "box", "length_m": 0.1, "width_m": 0.1, "height_m": 0.1}]}]}}, "name"),
+            ({"template": "general-3d", "parameters": {"features": [{"type": "box", "length_m": 0.1, "width_m": 0.1, "height_m": 0.1}]}}, "requires explicit cam"),
+            ({"template": "step-import-3d", "parameters": {"step_base64": "QQ=="}}, "requires explicit cam"),
+            ({"template": "assembly-3d", "parameters": {"components": [{"name": "a", "features": [{"type": "box", "length_m": 0.1, "width_m": 0.1, "height_m": 0.1}]}, {"name": "b", "features": [{"type": "box", "length_m": 0.1, "width_m": 0.1, "height_m": 0.1}]}]}}, "requires explicit cam"),
         ]
         for request, expected in invalid:
+            candidate = request
+            if (
+                isinstance(request, dict)
+                and request.get("template") in {"general-3d", "step-import-3d", "assembly-3d"}
+                and "cam" not in request
+                and expected != "requires explicit cam"
+            ):
+                candidate = {**request, "cam": GENERAL_CAM}
             with self.subTest(request=request):
                 with self.assertRaisesRegex(ValueError, expected):
-                    validate_cad_request(request)
+                    validate_cad_request(candidate)
 
     def test_advanced_cam_process_parameters_and_machine_cross_checks_match_client(self):
         machine = {
@@ -535,6 +672,16 @@ class CadContractTests(unittest.TestCase):
             "feed_mm_min": 400.0,
             "plunge_mm_min": 100.0,
         }
+        contour5 = {
+            "path": [
+                {"x_mm": 0.0, "y_mm": 0.0, "z_mm": 0.0, "a_deg": 0.0, "c_deg": 0.0},
+                {"x_mm": 10.0, "y_mm": 0.0, "z_mm": 1.0, "a_deg": 15.0, "c_deg": 45.0},
+            ],
+            "tool_diameter_mm": 6.0,
+            "spindle_rpm": 8000.0,
+            "feed_mm_min": 500.0,
+            "safe_z_mm": 20.0,
+        }
 
         def request(process, parameters, profile):
             return {
@@ -575,6 +722,12 @@ class CadContractTests(unittest.TestCase):
                 indexed5,
                 {**machine, "axes": 5.0},
                 "indexed_5_axis",
+            ),
+            (
+                "contour_5_axis",
+                contour5,
+                {**machine, "axes": 5},
+                "contour_5_axis",
             ),
         ]
         for process, parameters, profile, expected in valid:
@@ -689,6 +842,45 @@ class CadContractTests(unittest.TestCase):
                 surface,
                 {**machine, "max_feed_mm_min": 100.0},
                 "max_feed_mm_min",
+            ),
+            (
+                "contour_5_axis",
+                {
+                    **contour5,
+                    "path": [contour5["path"][0], contour5["path"][0]],
+                },
+                machine,
+                "repeated consecutive poses",
+            ),
+            (
+                "contour_5_axis",
+                {**contour5, "safe_z_mm": 0.5},
+                machine,
+                "safe_z_mm",
+            ),
+            (
+                "contour_5_axis",
+                {
+                    **contour5,
+                    "path": [
+                        contour5["path"][0],
+                        {**contour5["path"][1], "a_deg": 45.0},
+                    ],
+                },
+                machine,
+                "max_a_deg",
+            ),
+            (
+                "contour_5_axis",
+                contour5,
+                {**machine, "axes": 4},
+                "exactly 5 axes",
+            ),
+            (
+                "contour_5_axis",
+                contour5,
+                {**machine, "max_c_deg": None},
+                "max_c_deg",
             ),
         ]
         for process, parameters, profile, expected in invalid:
