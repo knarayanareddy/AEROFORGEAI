@@ -14,16 +14,30 @@ import {
   jobServiceAuthHeaders,
   resolveJobService,
 } from '../../lib/jobService';
-import { parseArtifactDescriptor, type ArtifactDescriptorV1 } from '../../lib/jobContract';
-import { clearLatestCadJob, publishLatestCadJob } from '../../lib/cadWorkspaceStore';
+import {
+  parseArtifactDescriptor,
+  type ArtifactDescriptorV1,
+  type RegisteredEngineJobV1,
+} from '../../lib/jobContract';
+import {
+  clearLatestCadJob,
+  publishLatestCadJob,
+  readLatestCadJob,
+  type LatestCadJobRequest,
+} from '../../lib/cadWorkspaceStore';
 import {
   BRACKET_DEFAULT_MM,
   WEDGE_DEFAULT_THETA_DEG,
   buildBracketCadJob,
   buildWedgeCadJob,
+  validateBracketInput,
+  validateWedgeTheta,
   type BracketInputMm,
   type CadTemplate,
 } from '../../lib/cadJobRequest';
+import { CADPartPreview } from './CADPartPreview';
+import { designFromWireRequest } from '../../lib/cadPartDesign';
+import { parseStl, type Triangle3 } from '../../lib/cadArtifacts';
 
 interface GateState {
   state: 'waiting' | 'loading' | 'passed' | 'failed' | 'missing' | 'error';
@@ -110,6 +124,81 @@ const BRACKET_FIELDS: Array<{
   { key: 'cornerRadiusMm', label: 'Corner radius (mm)', min: 0, max: 500, step: 0.5, testId: 'cad-bracket-corner-radius' },
 ];
 
+const BRACKET_WIRE_FIELDS: Array<{ key: keyof BracketInputMm; wireKey: string; mmPerMetre: number }> = [
+  { key: 'lengthMm', wireKey: 'length_m', mmPerMetre: 1000 },
+  { key: 'widthMm', wireKey: 'width_m', mmPerMetre: 1000 },
+  { key: 'thicknessMm', wireKey: 'thickness_m', mmPerMetre: 1000 },
+  { key: 'holeDiameterMm', wireKey: 'hole_diameter_m', mmPerMetre: 1000 },
+  { key: 'holeInsetMm', wireKey: 'hole_inset_m', mmPerMetre: 1000 },
+  { key: 'cornerRadiusMm', wireKey: 'corner_radius_m', mmPerMetre: 1000 },
+];
+
+export interface RestoredCadInputs {
+  template: CadTemplate;
+  thetaDeg: number;
+  bracket: BracketInputMm;
+}
+
+function roundMm(value: number): number {
+  return Math.round(value * 1e6) / 1e6;
+}
+
+/** Extract the finite wire parameters from a built CAD job request. */
+export function cadWireParameters(request: RegisteredEngineJobV1): Record<string, number> | null {
+  const parameters = request.parameters;
+  if (!isRecord(parameters)) return null;
+  const nested = parameters.parameters;
+  if (!isRecord(nested)) return null;
+  const result: Record<string, number> = {};
+  for (const [key, value] of Object.entries(nested)) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+    result[key] = value;
+  }
+  return Object.keys(result).length > 0 ? result : null;
+}
+
+/**
+ * Rebuild editable form inputs from a saved latest-job request. Returns null
+ * for unknown templates, incomplete parameters, or values that fail the same
+ * validation used before submission.
+ */
+export function restoreCadInputs(request: LatestCadJobRequest | undefined): RestoredCadInputs | null {
+  if (!request || !request.parameters) return null;
+  if (request.template === 'wedge-2d') {
+    const theta = request.parameters.theta_deg;
+    if (typeof theta !== 'number' || !Number.isFinite(theta)) return null;
+    if (validateWedgeTheta(theta) !== null) return null;
+    return { template: 'wedge-2d', thetaDeg: theta, bracket: { ...BRACKET_DEFAULT_MM } };
+  }
+  if (request.template === 'mounting-bracket-3d') {
+    const bracket: BracketInputMm = { ...BRACKET_DEFAULT_MM };
+    for (const { key, wireKey, mmPerMetre } of BRACKET_WIRE_FIELDS) {
+      const value = request.parameters[wireKey];
+      if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+      bracket[key] = roundMm(value * mmPerMetre);
+    }
+    if (validateBracketInput(bracket) !== null) return null;
+    return { template: 'mounting-bracket-3d', thetaDeg: WEDGE_DEFAULT_THETA_DEG, bracket };
+  }
+  return null;
+}
+
+/** One-line readout of the parameters currently entered in the form. */
+export function describeCadPartParameters(
+  template: CadTemplate,
+  thetaDeg: number,
+  bracket: BracketInputMm,
+): string {
+  const number = (value: number): string => (Number.isFinite(value) ? String(roundMm(value)) : '—');
+  if (template === 'wedge-2d') {
+    return `wedge-2d · θ ${number(thetaDeg)} deg`;
+  }
+  return `mounting-bracket-3d · ${number(bracket.lengthMm)} × ${number(bracket.widthMm)} × ${number(bracket.thicknessMm)} mm`
+    + ` · holes Ø ${number(bracket.holeDiameterMm)} mm`
+    + ` · inset ${number(bracket.holeInsetMm)} mm`
+    + ` · corner radius ${number(bracket.cornerRadiusMm)} mm`;
+}
+
 function saveBlob(blob: Blob, name: string): void {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
@@ -130,6 +219,8 @@ export const CADJobPanel: React.FC = () => {
   const [prompt, setPrompt] = useState('');
   const [parsing, setParsing] = useState(false);
   const [intentNote, setIntentNote] = useState<string | null>(null);
+  const [restoreNote, setRestoreNote] = useState<string | null>(null);
+  const [previewStl, setPreviewStl] = useState<readonly Triangle3[] | null>(null);
 
   const service = useMemo(() => resolveJobService(), []);
   const transport = useMemo(() => createJobServiceTransport(service), [service]);
@@ -154,6 +245,8 @@ export const CADJobPanel: React.FC = () => {
     : '';
   const loadedJobRef = useRef('');
   const submittedTemplateRef = useRef<CadTemplate>('wedge-2d');
+  const submittedRequestRef = useRef<{ template: CadTemplate; parameters: Record<string, number> } | null>(null);
+  const restoredRef = useRef(false);
   const jobId = job.jobId;
   const jobStatus = job.status;
   const downloadArtifact = job.downloadArtifact;
@@ -206,21 +299,68 @@ export const CADJobPanel: React.FC = () => {
     return () => { cancelled = true; };
   }, [jobId, jobStatus, artifactSignature, downloadArtifact]);
 
-  // Share only descriptor metadata and the job id with the Geometry and
-  // Export panels. Artifact bytes are always fetched and hash-checked again.
+  // Restore the last created part's parameters so it can be edited and
+  // resubmitted. Invalid or incomplete records are ignored.
+  useEffect(() => {
+    if (restoredRef.current) return;
+    restoredRef.current = true;
+    const restored = restoreCadInputs(readLatestCadJob()?.request);
+    if (!restored) return;
+    setTemplate(restored.template);
+    setThetaDeg(restored.thetaDeg);
+    setBracket(restored.bracket);
+    setRestoreNote('Restored saved parameters from the latest created part for editing.');
+  }, []);
+
+  // Load the manifest-declared STL for the 3-D bracket preview only after the
+  // job succeeds and the hash verifies. A failed load keeps the parametric
+  // preview instead of showing untrusted bytes.
+  useEffect(() => {
+    if (!descriptorRef.current || !jobId || jobStatus !== 'succeeded' || !artifactSignature) return;
+    const entry = descriptorRef.current.artifacts.find((item) => item.name === 'part.stl');
+    if (!entry) {
+      setPreviewStl(null);
+      return;
+    }
+    let cancelled = false;
+    const loadPreview = async () => {
+      try {
+        const artifact = await downloadArtifact(entry.name, entry.sha256);
+        if (!artifact.verified) return;
+        const parsed = parseStl(await artifact.blob.arrayBuffer());
+        if (!cancelled) setPreviewStl(parsed.triangles);
+      } catch {
+        if (!cancelled) setPreviewStl(null);
+      }
+    };
+    void loadPreview();
+    return () => { cancelled = true; };
+  }, [jobId, jobStatus, artifactSignature, downloadArtifact]);
+
+  const partDesign = jobStatus === 'succeeded' && submittedRequestRef.current
+    ? designFromWireRequest(submittedRequestRef.current.template, submittedRequestRef.current.parameters)
+    : null;
+
+  // Share only descriptor metadata, the job id, and the submitted parameters
+  // with the Geometry and Export panels. Artifact bytes are always fetched and
+  // hash-checked again.
   useEffect(() => {
     if (jobStatus !== 'succeeded' || !jobId || !descriptorRef.current) return;
+    const submitted = submittedRequestRef.current;
     publishLatestCadJob({
       jobId,
       descriptor: descriptorRef.current,
       completedAt: Date.now(),
-      request: { template: submittedTemplateRef.current },
+      request: submitted
+        ? { template: submitted.template, parameters: submitted.parameters }
+        : { template: submittedTemplateRef.current },
     });
   }, [jobId, jobStatus, artifactSignature]);
 
   const submit = () => {
     setValidationError(null);
     setActionNote(null);
+    setRestoreNote(null);
     let request;
     try {
       request = template === 'wedge-2d' ? buildWedgeCadJob(thetaDeg) : buildBracketCadJob(bracket);
@@ -228,10 +368,17 @@ export const CADJobPanel: React.FC = () => {
       setValidationError(error instanceof Error ? error.message : String(error));
       return;
     }
+    const wireParameters = cadWireParameters(request);
+    if (!wireParameters) {
+      setValidationError('CAD request parameters are unavailable.');
+      return;
+    }
     setGeometryGate(WAITING);
     setMeshGate(WAITING);
     loadedJobRef.current = '';
+    setPreviewStl(null);
     submittedTemplateRef.current = template;
+    submittedRequestRef.current = { template, parameters: wireParameters };
     clearLatestCadJob();
     void job.run(request);
   };
@@ -290,22 +437,14 @@ export const CADJobPanel: React.FC = () => {
         setTemplate('wedge-2d');
         setThetaDeg(parameters.theta_deg);
       } else {
-        const fieldMap: Array<[keyof BracketInputMm, string, number]> = [
-          ['lengthMm', 'length_m', 1000],
-          ['widthMm', 'width_m', 1000],
-          ['thicknessMm', 'thickness_m', 1000],
-          ['holeDiameterMm', 'hole_diameter_m', 1000],
-          ['holeInsetMm', 'hole_inset_m', 1000],
-          ['cornerRadiusMm', 'corner_radius_m', 1000],
-        ];
         const next = { ...bracket };
-        for (const [key, wireKey, scale] of fieldMap) {
+        for (const { key, wireKey, mmPerMetre } of BRACKET_WIRE_FIELDS) {
           const value = parameters[wireKey];
           if (typeof value !== 'number' || !Number.isFinite(value)) {
             setValidationError(`Prompt parser returned an invalid ${wireKey}.`);
             return;
           }
-          next[key] = value * scale;
+          next[key] = roundMm(value * mmPerMetre);
         }
         setTemplate('mounting-bracket-3d');
         setBracket(next);
@@ -375,6 +514,12 @@ export const CADJobPanel: React.FC = () => {
         {service.mode === 'local-proxy' && 'Job service: local dev proxy (same-origin).'}
         {service.mode === 'unavailable' && `Job service unavailable: ${service.reason}`}
       </div>
+
+      {restoreNote && (
+        <div className="text-xs mb-2" style={{ color: '#00d4ff', fontSize: 10 }} data-testid="cad-restore-note">
+          {restoreNote}
+        </div>
+      )}
 
       <div className="mb-3">
         <label className="block" htmlFor="cad-prompt-input">
@@ -479,6 +624,10 @@ export const CADJobPanel: React.FC = () => {
           : 'Bracket dimensions are entered in millimetres and converted to metres. Four through-holes are placed symmetrically.'}
       </p>
 
+      <div className="text-xs font-mono mt-2" style={{ color: '#8ba8cc', fontSize: 10 }} data-testid="cad-part-parameters">
+        Current part parameters: {describeCadPartParameters(template, thetaDeg, bracket)}
+      </div>
+
       <div className="flex flex-wrap items-center gap-2 mt-3">
         <button
           data-testid="cad-submit"
@@ -544,6 +693,19 @@ export const CADJobPanel: React.FC = () => {
               </span>
             </div>
           ))}
+        </div>
+      )}
+
+      {partDesign && (
+        <div className="mt-3" data-testid="cad-job-part-preview">
+          <div className="text-xs font-semibold mb-1" style={{ color: '#e8f4ff' }}>
+            Created part preview
+          </div>
+          <CADPartPreview
+            design={partDesign}
+            stlTriangles={partDesign.template === 'mounting-bracket-3d' ? previewStl : null}
+            stlLabel="part.stl"
+          />
         </div>
       )}
 
@@ -619,10 +781,15 @@ export const CADJobPanel: React.FC = () => {
       )}
 
       {job.status === 'succeeded' && (
-        <p className="text-xs mt-2" style={{ color: '#ffd27a', fontSize: 10 }}>
-          Job completed with validated artifacts. This confirms geometry/mesh gates and file hashes only;
-          it is not a physics result, design validation, or certification.
-        </p>
+        <>
+          <div className="text-xs mt-2" style={{ color: '#8ba8cc', fontSize: 10 }} data-testid="cad-edit-note">
+            The created part&apos;s parameters are saved. Edit the fields above and press Submit CAD job to create a new revision.
+          </div>
+          <p className="text-xs mt-2" style={{ color: '#ffd27a', fontSize: 10 }}>
+            Job completed with validated artifacts. This confirms geometry/mesh gates and file hashes only;
+            it is not a physics result, design validation, or certification.
+          </p>
+        </>
       )}
     </div>
   );

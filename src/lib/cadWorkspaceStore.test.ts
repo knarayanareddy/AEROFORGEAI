@@ -74,6 +74,65 @@ describe('cad workspace store', () => {
     expect(events).toEqual(['changed', 'subscribed', 'changed']);
   });
 
+  it('round-trips submitted part parameters in the latest job request', () => {
+    const { storage } = installFakeBrowser();
+    const withParameters: LatestCadJob = {
+      ...JOB,
+      request: {
+        template: 'mounting-bracket-3d',
+        parameters: {
+          length_m: 0.12,
+          width_m: 0.08,
+          thickness_m: 0.006,
+          hole_diameter_m: 0.008,
+          hole_inset_m: 0.012,
+          corner_radius_m: 0.004,
+        },
+      },
+    };
+    expect(publishLatestCadJob(withParameters)).toBe(true);
+    expect(readLatestCadJob()).toEqual(withParameters);
+    const stored = JSON.parse(storage.get(LATEST_CAD_JOB_STORAGE_KEY) ?? '{}') as {
+      request?: { parameters?: { length_m?: number } };
+    };
+    expect(stored.request?.parameters?.length_m).toBe(0.12);
+  });
+
+  it('rejects malformed request parameters and still accepts older records', () => {
+    expect(parseLatestCadJob(JOB)).toEqual(JOB);
+    expect(parseLatestCadJob({
+      ...JOB,
+      request: { template: 'wedge-2d', parameters: { theta_deg: 11 } },
+    })).toEqual({
+      ...JOB,
+      request: { template: 'wedge-2d', parameters: { theta_deg: 11 } },
+    });
+    expect(parseLatestCadJob({ ...JOB, request: { parameters: {} } }))
+      .toEqual({ ...JOB, request: { parameters: {} } });
+    const badParameters: unknown[] = [
+      null,
+      [],
+      'theta_deg=11',
+      { theta_deg: '11' },
+      { theta_deg: Number.NaN },
+      { theta_deg: Number.POSITIVE_INFINITY },
+      { theta_deg: { value: 11 } },
+      { Theta_deg: 11 },
+      { '1theta': 11 },
+      { theta_deg: 11, extra: null },
+    ];
+    for (const parameters of badParameters) {
+      expect(parseLatestCadJob({
+        ...JOB,
+        request: { template: 'wedge-2d', parameters },
+      })).toBeNull();
+    }
+    const tooMany: Record<string, number> = {};
+    for (let index = 0; index < 17; index += 1) tooMany[`param_${index}`] = index;
+    expect(parseLatestCadJob({ ...JOB, request: { template: 'wedge-2d', parameters: tooMany } })).toBeNull();
+    expect(parseLatestCadJob({ ...JOB, request: { template: 'x'.repeat(129) } })).toBeNull();
+  });
+
   it('ignores corrupt or invalid stored jobs', () => {
     const { storage } = installFakeBrowser();
     storage.set(LATEST_CAD_JOB_STORAGE_KEY, '{not json');

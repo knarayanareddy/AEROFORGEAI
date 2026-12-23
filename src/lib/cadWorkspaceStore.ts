@@ -19,9 +19,12 @@ export const CAD_SKETCH_CHANGE_EVENT = 'aeroforge-cad-sketch-change' as const;
 
 const JOB_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/i;
+const PARAMETER_KEY_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
+const MAX_PARAMETERS = 16;
 
 export interface LatestCadJobRequest {
   template?: string;
+  parameters?: Record<string, number>;
 }
 
 export interface LatestCadJob {
@@ -46,6 +49,20 @@ function storageAvailable(): boolean {
   return typeof window !== 'undefined' && typeof window.localStorage !== 'undefined';
 }
 
+function parseRequestParameters(value: unknown): Record<string, number> | null | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) return null;
+  const entries = Object.entries(value);
+  if (entries.length > MAX_PARAMETERS) return null;
+  const parsed: Record<string, number> = {};
+  for (const [key, item] of entries) {
+    if (!PARAMETER_KEY_PATTERN.test(key)) return null;
+    if (typeof item !== 'number' || !Number.isFinite(item)) return null;
+    parsed[key] = item;
+  }
+  return parsed;
+}
+
 export function parseLatestCadJob(value: unknown): LatestCadJob | null {
   if (!isRecord(value)) return null;
   const { jobId, descriptor, completedAt, request } = value;
@@ -56,12 +73,15 @@ export function parseLatestCadJob(value: unknown): LatestCadJob | null {
   let parsedRequest: LatestCadJobRequest | undefined;
   if (request !== undefined) {
     if (!isRecord(request)) return null;
+    const next: LatestCadJobRequest = {};
     if (request.template !== undefined) {
       if (typeof request.template !== 'string' || request.template.length > 128) return null;
-      parsedRequest = { template: request.template };
-    } else {
-      parsedRequest = {};
+      next.template = request.template;
     }
+    const parameters = parseRequestParameters(request.parameters);
+    if (parameters === null) return null;
+    if (parameters !== undefined) next.parameters = parameters;
+    parsedRequest = next;
   }
   return {
     jobId,
