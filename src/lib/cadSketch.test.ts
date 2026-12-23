@@ -11,6 +11,8 @@ import {
   exportSketchSvg,
   importSketchDxf,
   importSketchJson,
+  insertPointToWorld,
+  insertWorldEntities,
   measureEntity,
   validateSketchDocument,
   type CadSketchDocument,
@@ -321,3 +323,258 @@ describe('CAD sketch SVG and DXF export/import', () => {
     expect(validateSketchDocument(JSON.parse(JSON.stringify(doc)))).toEqual({ ok: true, document: doc });
   });
 });
+
+describe('CAD sketch ellipse and spline entities', () => {
+  it('creates, measures, moves, deletes, and undoes ellipse and spline entities', () => {
+    let state = createSketchState();
+    const ellipseOutcome = expectOk(state, {
+      op: 'add_ellipse', request_id: 'e1', center: { x: 10, y: 20 }, radiusX: 20, radiusY: 10, rotationDeg: 30,
+    });
+    state = ellipseOutcome.state;
+    expect(ellipseOutcome.result?.entityId).toBe('ent-1');
+    expect(state.document.entities[0]).toMatchObject({
+      type: 'ellipse', center: { x: 10, y: 20 }, radiusX: 20, radiusY: 10, rotationDeg: 30,
+    });
+    const ellipse = state.document.entities[0];
+    const ellipseMeasure = measureEntity(ellipse);
+    expect(ellipseMeasure.length).toBeCloseTo(Math.PI * (3 * 30 - Math.sqrt((3 * 20 + 10) * (20 + 3 * 10))), 6);
+    expect(ellipseMeasure.area).toBeCloseTo(Math.PI * 200, 6);
+    const rotation = (30 * Math.PI) / 180;
+    const halfX = Math.hypot(20 * Math.cos(rotation), 10 * Math.sin(rotation));
+    const halfY = Math.hypot(20 * Math.sin(rotation), 10 * Math.cos(rotation));
+    expect(ellipseMeasure.bounds.minX).toBeCloseTo(10 - halfX, 6);
+    expect(ellipseMeasure.bounds.maxX).toBeCloseTo(10 + halfX, 6);
+    expect(ellipseMeasure.bounds.minY).toBeCloseTo(20 - halfY, 6);
+    expect(ellipseMeasure.bounds.maxY).toBeCloseTo(20 + halfY, 6);
+
+    const splineOutcome = expectOk(state, {
+      op: 'add_spline', request_id: 's1', points: [{ x: 0, y: 0 }, { x: 10, y: 10 }, { x: 20, y: 0 }], closed: false,
+    });
+    state = splineOutcome.state;
+    expect(splineOutcome.result?.entityId).toBe('ent-2');
+    const spline = state.document.entities[1];
+    expect(spline).toMatchObject({ type: 'spline', closed: false });
+    const splineMeasure = measureEntity(spline);
+    expect(splineMeasure.length).toBeGreaterThan(20);
+    expect(splineMeasure.bounds.minY).toBeLessThanOrEqual(0);
+    expect(splineMeasure.bounds.maxX).toBeGreaterThanOrEqual(20);
+
+    const moved = expectOk(state, { op: 'move', request_id: 'm1', ids: ['ent-1', 'ent-2'], dx: 5, dy: -3 });
+    state = moved.state;
+    expect(state.document.entities[0]).toMatchObject({ type: 'ellipse', center: { x: 15, y: 17 } });
+    expect(state.document.entities[1].type === 'spline' ? state.document.entities[1].points[0] : null).toEqual({ x: 5, y: -3 });
+
+    const undone = expectOk(state, { op: 'undo', request_id: 'u1' });
+    expect(undone.state.document.entities[0]).toMatchObject({ type: 'ellipse', center: { x: 10, y: 20 } });
+    const redone = expectOk(undone.state, { op: 'redo', request_id: 'u2' });
+    expect(redone.state.document.entities[0]).toMatchObject({ type: 'ellipse', center: { x: 15, y: 17 } });
+    const deleted = expectOk(redone.state, { op: 'delete', request_id: 'd1', ids: ['ent-2'] });
+    expect(deleted.state.document.entities).toHaveLength(1);
+  });
+
+  it('rejects invalid ellipse and spline operations and round-trips JSON', () => {
+    let state = createSketchState();
+    state = expectOk(state, {
+      op: 'add_ellipse', request_id: 'e1', center: { x: 0, y: 0 }, radiusX: 10, radiusY: 5, rotationDeg: 45,
+    }).state;
+    state = expectOk(state, {
+      op: 'add_spline', request_id: 's1', points: [{ x: 0, y: 0 }, { x: 5, y: 5 }, { x: 10, y: 0 }], closed: true,
+    }).state;
+    const before = JSON.stringify(state);
+    for (const operation of [
+      { op: 'add_ellipse', request_id: 'b1', center: { x: 0, y: 0 }, radiusX: 0, radiusY: 5 },
+      { op: 'add_ellipse', request_id: 'b2', center: { x: 0, y: 0 }, radiusX: 10, radiusY: -2 },
+      { op: 'add_ellipse', request_id: 'b3', center: { x: 0, y: 0 }, radiusX: 10, radiusY: 5, extra: 1 },
+      { op: 'add_spline', request_id: 'b4', points: [{ x: 0, y: 0 }] },
+      { op: 'add_spline', request_id: 'b5', points: [{ x: 0, y: 0 }, { x: 1, y: 1 }], closed: 'yes' },
+      { op: 'add_spline', request_id: 'b6', points: [{ x: 'a', y: 0 }, { x: 1, y: 1 }] },
+    ]) {
+      expect(run(state, operation).ok).toBe(false);
+    }
+    expect(JSON.stringify(state)).toBe(before);
+
+    const json = exportSketchJson(state.document);
+    expect(importSketchJson(json)).toEqual(state.document);
+    const bad = JSON.parse(json) as { entities: Array<Record<string, unknown>> };
+    bad.entities[0].radiusY = -1;
+    expect(validateSketchDocument(bad).ok).toBe(false);
+  });
+
+  it('exports and imports ellipse and spline entities in SVG and DXF', () => {
+    let state = createSketchState();
+    state = expectOk(state, {
+      op: 'add_ellipse', request_id: 'e1', center: { x: 10, y: 20 }, radiusX: 20, radiusY: 10, rotationDeg: 30,
+    }).state;
+    state = expectOk(state, {
+      op: 'add_spline', request_id: 's1', points: [{ x: 0, y: 0 }, { x: 10, y: 10 }, { x: 20, y: 0 }], closed: false,
+    }).state;
+    const doc = state.document;
+    const svg = exportSketchSvg(doc);
+    expect(svg).toBe(exportSketchSvg(doc));
+    expect(svg).toContain('<polygon');
+    expect(svg).toContain('<polyline');
+
+    const dxf = exportSketchDxf(doc);
+    expect(dxf).toBe(exportSketchDxf(doc));
+    expect(dxf).toContain('0\nELLIPSE');
+    expect(dxf).toContain('0\nSPLINE');
+    const imported = importSketchDxf(dxf);
+    const ellipse = imported.entities.find((entity) => entity.type === 'ellipse');
+    expect(ellipse).toBeDefined();
+    if (ellipse && ellipse.type === 'ellipse') {
+      expect(ellipse.center).toEqual({ x: 10, y: 20 });
+      expect(ellipse.radiusX).toBeCloseTo(20, 5);
+      expect(ellipse.radiusY).toBeCloseTo(10, 5);
+      expect(ellipse.rotationDeg).toBeCloseTo(30, 5);
+    }
+    const spline = imported.entities.find((entity) => entity.type === 'spline');
+    expect(spline).toBeDefined();
+    if (spline && spline.type === 'spline') {
+      expect(spline.closed).toBe(false);
+      expect(spline.points).toEqual([{ x: 0, y: 0 }, { x: 10, y: 10 }, { x: 20, y: 0 }]);
+    }
+  });
+
+  it('defines a block, replaces the source with an insert, and round-trips', () => {
+    let state = createSketchState();
+    state = expectOk(state, { op: 'add_line', request_id: 'l1', layer: '0', p1: { x: 0, y: 0 }, p2: { x: 10, y: 0 } }).state;
+    state = expectOk(state, { op: 'add_circle', request_id: 'c1', layer: '0', center: { x: 10, y: 10 }, radius: 5 }).state;
+    const defined = expectOk(state, {
+      op: 'define_block', request_id: 'b1', name: 'Bolt', ids: ['ent-1', 'ent-2'], layer: '0',
+    });
+    state = defined.state;
+    const doc = state.document;
+    expect(doc.blocks).toHaveLength(1);
+    const block = doc.blocks[0];
+    expect(block.name).toBe('Bolt');
+    expect(defined.result?.blockId).toBe(block.id);
+    expect(block.entities.map((entity) => entity.id)).toEqual(['ent-1', 'ent-2']);
+    expect(block.entities[0]).toMatchObject({ type: 'line', p1: { x: -7.5, y: -7.5 }, p2: { x: 2.5, y: -7.5 } });
+    expect(doc.entities).toHaveLength(1);
+    const insert = doc.entities[0];
+    expect(insert.type).toBe('insert');
+    if (insert.type === 'insert') {
+      expect(insert.blockId).toBe(block.id);
+      expect(insert.position).toEqual({ x: 7.5, y: 7.5 });
+      expect(insert.scaleX).toBe(1);
+      expect(insert.rotationDeg).toBe(0);
+      expect(defined.result?.entityId).toBe(insert.id);
+      const children = insertWorldEntities(doc, insert);
+      expect(children).toHaveLength(2);
+      const worldLine = children.find((entity) => entity.type === 'line');
+      expect(worldLine).toMatchObject({ p1: { x: 0, y: 0 }, p2: { x: 10, y: 0 } });
+      const worldCircle = children.find((entity) => entity.type === 'circle');
+      expect(worldCircle).toMatchObject({ center: { x: 10, y: 10 }, radius: 5 });
+    }
+    expect(documentBounds(doc)).toEqual({ minX: 0, minY: 0, maxX: 15, maxY: 15 });
+    const measured = measureEntity(insert, doc);
+    expect(measured.length).toBeCloseTo(10 + 2 * Math.PI * 5, 4);
+    expect(measured.area).toBeCloseTo(Math.PI * 25, 4);
+    const json = exportSketchJson(doc);
+    expect(json).toContain('"blocks"');
+    expect(importSketchJson(json)).toEqual(doc);
+    expect(validateSketchDocument(JSON.parse(json))).toEqual({ ok: true, document: doc });
+    const svg = exportSketchSvg(doc);
+    expect(svg).toContain('<circle');
+    expect(svg).toContain('<line');
+    expect(svg).not.toContain('insert');
+    const dxf = exportSketchDxf(doc);
+    expect(dxf).toContain('0\nCIRCLE');
+    expect(dxf).toContain('0\nLINE');
+    expect(dxf).not.toContain('\nINSERT\n');
+  });
+
+  it('inserts blocks with rotation and scale and explodes them into new entities', () => {
+    let state = createSketchState();
+    state = expectOk(state, { op: 'add_line', request_id: 'l1', layer: '0', p1: { x: 0, y: 0 }, p2: { x: 10, y: 0 } }).state;
+    const defined = expectOk(state, {
+      op: 'define_block', request_id: 'b1', name: 'Bar', ids: ['ent-1'], basePoint: { x: 0, y: 0 },
+    });
+    state = defined.state;
+    const blockId = defined.result?.blockId as string;
+    const inserted = expectOk(state, {
+      op: 'insert_block', request_id: 'i1', blockId, position: { x: 100, y: 50 }, rotationDeg: 90, scaleX: 2, scaleY: 1,
+    });
+    state = inserted.state;
+    const insertEntity = state.document.entities.find((entity) => entity.id === inserted.result?.entityId);
+    expect(insertEntity).toBeDefined();
+    if (insertEntity?.type === 'insert') {
+      expect(insertEntity.blockId).toBe(blockId);
+      expect(insertPointToWorld(insertEntity, { x: 10, y: 0 })).toEqual({ x: 100, y: 70 });
+      const children = insertWorldEntities(state.document, insertEntity);
+      expect(children).toHaveLength(1);
+      expect(children[0]).toMatchObject({ type: 'line', p1: { x: 100, y: 50 }, p2: { x: 100, y: 70 } });
+      expect(entityBoundsOfInsert(state.document, insertEntity)).toEqual({ minX: 100, minY: 50, maxX: 100, maxY: 70 });
+      const exploded = expectOk(state, { op: 'explode_block', request_id: 'x1', id: insertEntity.id });
+      state = exploded.state;
+      expect(exploded.result?.explodedId).toBe(insertEntity.id);
+      expect(state.document.entities).toHaveLength(2);
+      const newLine = state.document.entities.find((entity) => entity.type === 'line');
+      expect(newLine).toMatchObject({ type: 'line', layer: 'layer-0', p1: { x: 100, y: 50 }, p2: { x: 100, y: 70 } });
+      expect(newLine?.id).not.toBe(insertEntity.id);
+      expect(exploded.result?.entityIds).toEqual([newLine?.id]);
+      const undone = expectOk(state, { op: 'undo', request_id: 'u1' });
+      expect(undone.state.document.entities.some((entity) => entity.id === insertEntity.id && entity.type === 'insert')).toBe(true);
+    }
+  });
+
+  it('moves and deletes inserts and rejects nested, duplicate, or invalid blocks', () => {
+    let state = createSketchState();
+    state = expectOk(state, { op: 'add_line', request_id: 'l1', layer: '0', p1: { x: 0, y: 0 }, p2: { x: 10, y: 0 } }).state;
+    const defined = expectOk(state, { op: 'define_block', request_id: 'b1', name: 'Link', ids: ['ent-1'], layer: '0' });
+    state = defined.state;
+    const blockId = defined.result?.blockId as string;
+    const insertId = defined.result?.entityId as string;
+    state = expectOk(state, { op: 'move', request_id: 'm1', ids: [insertId], dx: 5, dy: -2 }).state;
+    expect(state.document.entities[0]).toMatchObject({ type: 'insert', position: { x: 10, y: -2 } });
+
+    const duplicate = run(state, { op: 'define_block', request_id: 'b2', name: 'link', ids: [insertId] });
+    expect(duplicate.ok).toBe(false);
+    expect(duplicate.error).toMatch(/already exists/i);
+    const nested = run(state, { op: 'insert_block', request_id: 'i1', blockId, position: { x: 20, y: 20 } });
+    expect(nested.ok).toBe(true);
+    state = nested.state;
+    const nestedDefine = run(state, { op: 'define_block', request_id: 'b3', name: 'Nested', ids: [state.document.entities[1].id] });
+    expect(nestedDefine.ok).toBe(false);
+    expect(nestedDefine.code).toBe('nested_block');
+
+    const unknown = run(state, { op: 'insert_block', request_id: 'i2', blockId: 'missing-block', position: { x: 0, y: 0 } });
+    expect(unknown.ok).toBe(false);
+    const badScale = run(state, { op: 'insert_block', request_id: 'i3', blockId, position: { x: 0, y: 0 }, scaleX: 0 });
+    expect(badScale.ok).toBe(false);
+    const explodeNonInsert = run(state, { op: 'explode_block', request_id: 'x2', id: 'missing' });
+    expect(explodeNonInsert.ok).toBe(false);
+
+    const deleted = expectOk(state, { op: 'delete', request_id: 'd1', ids: [insertId] });
+    expect(deleted.state.document.entities).toHaveLength(1);
+    expect(deleted.state.document.blocks).toHaveLength(1);
+
+    const withInsertInsideBlock = JSON.parse(exportSketchJson(state.document)) as {
+      blocks: Array<{ entities: unknown[] }>;
+      entities: Array<Record<string, unknown>>;
+    };
+    withInsertInsideBlock.blocks[0].entities = [...withInsertInsideBlock.entities.filter((entity) => entity.type === 'insert')];
+    expect(validateSketchDocument(withInsertInsideBlock).ok).toBe(false);
+    const missingBlockRef = JSON.parse(exportSketchJson(state.document)) as { blocks: unknown[] };
+    missingBlockRef.blocks = [];
+    expect(validateSketchDocument(missingBlockRef).ok).toBe(false);
+  });
+
+  it('accepts older documents without a blocks array', () => {
+    let state = createSketchState();
+    state = expectOk(state, { op: 'add_line', request_id: 'l1', p1: { x: 0, y: 0 }, p2: { x: 1, y: 1 } }).state;
+    const legacy = JSON.parse(exportSketchJson(state.document)) as Record<string, unknown>;
+    delete legacy.blocks;
+    const validated = validateSketchDocument(legacy);
+    expect(validated.ok).toBe(true);
+    if (validated.ok) {
+      expect(validated.document.blocks).toEqual([]);
+      expect(validated.document.entities).toHaveLength(1);
+    }
+  });
+});
+
+function entityBoundsOfInsert(doc: CadSketchDocument, insert: Extract<CadSketchDocument['entities'][number], { type: 'insert' }>) {
+  // TypeScript narrowing helper for the test above; exercises measureEntity bounds.
+  return measureEntity(insert, doc).bounds;
+}

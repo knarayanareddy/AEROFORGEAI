@@ -8,7 +8,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle, CheckCircle, Circle, Download, Eye, EyeOff, FileText, Hand, Layers,
+  AlertTriangle, CheckCircle, Circle, Download, Ellipse, Eye, EyeOff, FileText, Hand, Layers,
   Lock, Maximize2, Minus, MousePointer2, Play, Plus, Redo2, RotateCcw, Ruler, Spline,
   Square, Terminal, Trash2, Type, Undo2, Unlock, Upload, ZoomIn, ZoomOut,
 } from 'lucide-react';
@@ -17,16 +17,22 @@ import {
   arcSweepDeg,
   createSketchDocument,
   documentBounds,
+  ellipsePolyline,
   entityBounds,
   formatNumber,
+  insertWorldEntities,
   measureEntity,
   rectangleCorners,
+  sampleEllipse,
+  sampleSpline,
+  splinePoints,
   validateSketchDocument,
   type Bounds,
   type CadSketchDocument,
   type Point,
   type SketchEntity,
 } from '../../lib/cadSketch';
+import { DEFAULT_SNAP_MODES, findSnap, type SnapResult } from '../../lib/cadSnap';
 import {
   createCadStudioSession,
   dispatchCadStudioRequest,
@@ -49,7 +55,7 @@ declare global {
   }
 }
 
-type Tool = 'select' | 'pan' | 'line' | 'polyline' | 'rectangle' | 'circle' | 'arc' | 'text' | 'dimension';
+type Tool = 'select' | 'pan' | 'line' | 'polyline' | 'rectangle' | 'circle' | 'arc' | 'ellipse' | 'spline' | 'text' | 'dimension';
 
 interface ViewState {
   cx: number;
@@ -78,6 +84,8 @@ const TOOL_BUTTONS: Array<{ id: Tool; label: string; title: string; testId: stri
   { id: 'rectangle', label: 'Rectangle', title: 'Draw an axis-aligned rectangle with two clicks', testId: 'cad-studio-tool-rectangle', icon: <Square size={13} /> },
   { id: 'circle', label: 'Circle', title: 'Click the center, then a point on the circle', testId: 'cad-studio-tool-circle', icon: <Circle size={13} /> },
   { id: 'arc', label: 'Arc', title: 'Click center, start point, then end point', testId: 'cad-studio-tool-arc', icon: <RotateCcw size={13} /> },
+  { id: 'ellipse', label: 'Ellipse', title: 'Click center, major axis end, then minor radius point', testId: 'cad-studio-tool-ellipse', icon: <Ellipse size={13} /> },
+  { id: 'spline', label: 'Spline', title: 'Click interpolation points; double-click or press Enter to finish', testId: 'cad-studio-tool-spline', icon: <Spline size={13} /> },
   { id: 'text', label: 'Text', title: 'Click to place text', testId: 'cad-studio-tool-text', icon: <Type size={13} /> },
   { id: 'dimension', label: 'Dimension', title: 'Click start and end points to add a dimension', testId: 'cad-studio-tool-dimension', icon: <Ruler size={13} /> },
 ];
@@ -99,8 +107,8 @@ function distancePointToSegment(point: Point, a: Point, b: Point): number {
   return Math.hypot(point.x - (a.x + t * dx), point.y - (a.y + t * dy));
 }
 
-function hitTestEntity(entity: SketchEntity, point: Point, tolerance: number): boolean {
-  const box = entityBounds(entity);
+function hitTestEntity(entity: SketchEntity, point: Point, tolerance: number, doc?: CadSketchDocument): boolean {
+  const box = entityBounds(entity, doc);
   if (point.x < box.minX - tolerance || point.x > box.maxX + tolerance || point.y < box.minY - tolerance || point.y > box.maxY + tolerance) {
     return false;
   }
@@ -138,6 +146,25 @@ function hitTestEntity(entity: SketchEntity, point: Point, tolerance: number): b
       const distance = Math.abs(Math.hypot(point.x - entity.center.x, point.y - entity.center.y) - entity.radius);
       return distance <= tolerance;
     }
+    case 'ellipse': {
+      const samples = ellipsePolyline(entity, 72);
+      for (let index = 1; index < samples.length; index += 1) {
+        if (distancePointToSegment(point, samples[index - 1], samples[index]) <= tolerance) return true;
+      }
+      return false;
+    }
+    case 'spline': {
+      const samples = splinePoints(entity);
+      for (let index = 1; index < samples.length; index += 1) {
+        if (distancePointToSegment(point, samples[index - 1], samples[index]) <= tolerance) return true;
+      }
+      return false;
+    }
+    case 'insert': {
+      if (!doc) return true;
+      const children = insertWorldEntities(doc, entity, { colorOverride: entity.color });
+      return children.some((child) => hitTestEntity(child, point, tolerance, doc));
+    }
     case 'text':
     case 'dimension':
       return true;
@@ -150,7 +177,7 @@ function findEntityAt(doc: CadSketchDocument, point: Point, tolerance: number): 
     const entity = doc.entities[index];
     const layer = layers.get(entity.layer);
     if (layer && !layer.visible) continue;
-    if (hitTestEntity(entity, point, tolerance)) return entity;
+    if (hitTestEntity(entity, point, tolerance, doc)) return entity;
   }
   return null;
 }
@@ -265,6 +292,25 @@ function drawEntity(ctx: CanvasRenderingContext2D, entity: SketchEntity, color: 
       ctx.stroke();
       break;
     }
+    case 'ellipse': {
+      const samples = ellipsePolyline(entity, 72).map(toScreen);
+      if (samples.length === 0) break;
+      ctx.beginPath();
+      ctx.moveTo(samples[0].x, samples[0].y);
+      for (let index = 1; index < samples.length; index += 1) ctx.lineTo(samples[index].x, samples[index].y);
+      ctx.stroke();
+      break;
+    }
+    case 'spline': {
+      const samples = splinePoints(entity).map(toScreen);
+      if (samples.length === 0) break;
+      ctx.beginPath();
+      ctx.moveTo(samples[0].x, samples[0].y);
+      for (let index = 1; index < samples.length; index += 1) ctx.lineTo(samples[index].x, samples[index].y);
+      if (entity.closed) ctx.closePath();
+      ctx.stroke();
+      break;
+    }
     case 'text': {
       const position = toScreen(entity.position);
       ctx.translate(position.x, position.y);
@@ -277,6 +323,8 @@ function drawEntity(ctx: CanvasRenderingContext2D, entity: SketchEntity, color: 
     case 'dimension':
       ctx.lineWidth = Math.max(1, width * 0.75);
       drawDimension(ctx, entity, toScreen);
+      break;
+    case 'insert':
       break;
   }
   ctx.restore();
@@ -291,6 +339,7 @@ function paintCanvas(
   draft: DraftState,
   pointerWorld: Point | null,
   tool: Tool,
+  snapCandidate: SnapResult | null,
 ) {
   const dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
   const pixelWidth = Math.max(1, Math.round(size.width * dpr));
@@ -360,7 +409,25 @@ function paintCanvas(
       const color = isSelected ? '#00ff88' : (entity.color ?? layer.color);
       const width = isSelected ? 2.8 : 1.6;
       if (layer.locked) ctx.setLineDash([5, 4]);
-      drawEntity(ctx, entity, color, width, toScreen, view.scale);
+      if (entity.type === 'insert') {
+        const children = insertWorldEntities(doc, entity, { colorOverride: entity.color });
+        for (const child of children) {
+          drawEntity(ctx, child, isSelected ? '#00ff88' : (child.color ?? entity.color ?? layer.color), width, toScreen, view.scale);
+        }
+        if (isSelected) {
+          const marker = toScreen(entity.position);
+          ctx.save();
+          ctx.setLineDash([]);
+          ctx.strokeStyle = '#00ff88';
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.arc(marker.x, marker.y, 5, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        }
+      } else {
+        drawEntity(ctx, entity, color, width, toScreen, view.scale);
+      }
       ctx.setLineDash([]);
     }
   }
@@ -403,6 +470,25 @@ function paintCanvas(
         ctx.beginPath();
         ctx.arc(screenCenter.x, screenCenter.y, Math.max(0.5, radius * view.scale), -startAngle, -endAngle, true);
         ctx.stroke();
+      } else if (tool === 'ellipse' && points.length === 1) {
+        const radius = Math.hypot(pointerWorld.x - points[0].x, pointerWorld.y - points[0].y) * view.scale;
+        ctx.beginPath();
+        ctx.arc(first.x, first.y, Math.max(0.5, radius), 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (tool === 'ellipse' && points.length >= 2) {
+        const [center, majorPoint] = points;
+        const radiusX = Math.hypot(majorPoint.x - center.x, majorPoint.y - center.y);
+        if (radiusX > 0) {
+          const ux = (majorPoint.x - center.x) / radiusX;
+          const uy = (majorPoint.y - center.y) / radiusX;
+          const radiusY = Math.abs((pointerWorld.x - center.x) * -uy + (pointerWorld.y - center.y) * ux);
+          const rotationDeg = (Math.atan2(majorPoint.y - center.y, majorPoint.x - center.x) * 180) / Math.PI;
+          const sample = sampleEllipse(center, radiusX, Math.max(radiusY, 1e-6), rotationDeg, 48).map(toScreen);
+          ctx.beginPath();
+          ctx.moveTo(sample[0].x, sample[0].y);
+          for (let index = 1; index < sample.length; index += 1) ctx.lineTo(sample[index].x, sample[index].y);
+          ctx.stroke();
+        }
       } else if (tool === 'polyline') {
         ctx.beginPath();
         ctx.moveTo(first.x, first.y);
@@ -412,6 +498,14 @@ function paintCanvas(
         }
         ctx.lineTo(pointer.x, pointer.y);
         ctx.stroke();
+      } else if (tool === 'spline') {
+        const sample = sampleSpline([...points, pointerWorld], false, 8).map(toScreen);
+        if (sample.length > 0) {
+          ctx.beginPath();
+          ctx.moveTo(sample[0].x, sample[0].y);
+          for (let index = 1; index < sample.length; index += 1) ctx.lineTo(sample[index].x, sample[index].y);
+          ctx.stroke();
+        }
       }
     }
     for (const point of points) {
@@ -421,6 +515,39 @@ function paintCanvas(
       ctx.fill();
     }
     ctx.setLineDash([]);
+  }
+
+  // Object snap marker.
+  if (snapCandidate) {
+    const s = toScreen(snapCandidate.point);
+    ctx.save();
+    ctx.setLineDash([]);
+    ctx.strokeStyle = '#ffd27a';
+    ctx.fillStyle = 'rgba(255,210,122,0.16)';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    if (snapCandidate.kind === 'center') {
+      ctx.arc(s.x, s.y, 7, 0, Math.PI * 2);
+    } else if (snapCandidate.kind === 'intersection') {
+      ctx.moveTo(s.x - 7, s.y);
+      ctx.lineTo(s.x, s.y - 7);
+      ctx.lineTo(s.x + 7, s.y);
+      ctx.lineTo(s.x, s.y + 7);
+      ctx.closePath();
+    } else if (snapCandidate.kind === 'midpoint') {
+      ctx.moveTo(s.x, s.y - 7);
+      ctx.lineTo(s.x + 7, s.y + 6);
+      ctx.lineTo(s.x - 7, s.y + 6);
+      ctx.closePath();
+    } else {
+      ctx.rect(s.x - 6, s.y - 6, 12, 12);
+    }
+    ctx.fill();
+    ctx.stroke();
+    ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillStyle = '#ffd27a';
+    ctx.fillText(snapCandidate.kind, s.x + 10, s.y - 10);
+    ctx.restore();
   }
 
   if (doc.entities.length === 0 && draft.points.length === 0) {
@@ -459,6 +586,16 @@ function toolStatus(tool: Tool, draft: DraftState): string {
         : draft.points.length === 1
           ? 'Arc: click the start point.'
           : 'Arc: click the end point. Esc cancels.';
+    case 'ellipse':
+      return draft.points.length === 0
+        ? 'Ellipse: click the center.'
+        : draft.points.length === 1
+          ? 'Ellipse: click the end of the major axis.'
+          : 'Ellipse: click a point off the major axis to set the minor radius. Esc cancels.';
+    case 'spline':
+      return draft.points.length === 0
+        ? 'Spline: click interpolation points. Double-click or press Enter to finish. Esc cancels.'
+        : `Spline: ${draft.points.length} point(s). Double-click or press Enter to finish.`;
     case 'text':
       return 'Text: click the placement point. Set the value and height in the side panel.';
     case 'dimension':
@@ -496,12 +633,16 @@ export const CADStudioPanel: React.FC = () => {
   const [activeLayerId, setActiveLayerId] = useState<string>(sessionRef.current.state.document.layers[0].id);
   const [draft, setDraft] = useState<DraftState>({ points: [] });
   const [snap, setSnap] = useState(true);
+  const [objectSnap, setObjectSnap] = useState(true);
+  const [snapCandidate, setSnapCandidate] = useState<SnapResult | null>(null);
   const [gridSize, setGridSize] = useState(10);
   const [view, setView] = useState<ViewState>({ cx: 100, cy: 50, scale: 2 });
   const [size, setSize] = useState({ width: 800, height: 480 });
   const [pointerWorld, setPointerWorld] = useState<Point | null>(null);
   const [newLayerName, setNewLayerName] = useState('');
   const [newLayerColor, setNewLayerColor] = useState('#ffaa00');
+  const [newBlockName, setNewBlockName] = useState('');
+  const [selectedBlockId, setSelectedBlockId] = useState('');
   const [textValue, setTextValue] = useState('NOTE');
   const [textHeight, setTextHeight] = useState(5);
   const [dimensionOffset, setDimensionOffset] = useState(10);
@@ -546,6 +687,8 @@ export const CADStudioPanel: React.FC = () => {
   gridSizeRef.current = gridSize;
 
   const layers = sketchDoc.layers;
+  const blocks = sketchDoc.blocks ?? [];
+  const chosenBlockId = blocks.some((block) => block.id === selectedBlockId) ? selectedBlockId : (blocks[0]?.id ?? '');
   const selectedLayerId = layers.some((layer) => layer.id === activeLayerId) ? activeLayerId : layers[0].id;
   activeLayerRef.current = selectedLayerId;
 
@@ -553,7 +696,7 @@ export const CADStudioPanel: React.FC = () => {
     () => (selectedIds.length === 1 ? sketchDoc.entities.find((entity) => entity.id === selectedIds[0]) : undefined),
     [selectedIds, sketchDoc],
   );
-  const selectedMeasure = useMemo(() => (selectedEntity ? measureEntity(selectedEntity) : null), [selectedEntity]);
+  const selectedMeasure = useMemo(() => (selectedEntity ? measureEntity(selectedEntity, sketchDoc) : null), [selectedEntity, sketchDoc]);
   const documentMeasure = useMemo(() => documentBounds(sketchDoc), [sketchDoc]);
   const selectedLayer = selectedEntity
     ? sketchDoc.layers.find((layer) => layer.id === selectedEntity.layer)
@@ -637,6 +780,17 @@ export const CADStudioPanel: React.FC = () => {
     return { x: Math.round(point.x / step) * step, y: Math.round(point.y / step) * step };
   };
 
+  const resolveSnap = (raw: Point): { point: Point; candidate: SnapResult | null } => {
+    if (objectSnap) {
+      const candidate = findSnap(docRef.current, raw, {
+        tolerance: 10 / viewRef.current.scale,
+        modes: DEFAULT_SNAP_MODES,
+      });
+      if (candidate) return { point: candidate.point, candidate };
+    }
+    return { point: snapPoint(raw), candidate: null };
+  };
+
   const eventToWorld = (event: React.PointerEvent<HTMLCanvasElement>): Point => {
     const rect = event.currentTarget.getBoundingClientRect();
     const sx = event.clientX - rect.left;
@@ -655,6 +809,16 @@ export const CADStudioPanel: React.FC = () => {
       return;
     }
     const reply = runOperationRef.current({ op: 'add_polyline', layer: activeLayerRef.current, points, closed: false }, 'polyline');
+    if (reply.ok) setDraft({ points: [] });
+  };
+
+  const finishSpline = () => {
+    const points = draftRef.current.points;
+    if (points.length < 2) {
+      setStatus('Spline needs at least two points.');
+      return;
+    }
+    const reply = runOperationRef.current({ op: 'add_spline', layer: activeLayerRef.current, points, closed: false }, 'spline');
     if (reply.ok) setDraft({ points: [] });
   };
 
@@ -783,9 +947,10 @@ export const CADStudioPanel: React.FC = () => {
         runOperationRef.current({ op: 'redo' }, 'redo');
         return;
       }
-      if (event.key === 'Enter' && toolRef.current === 'polyline') {
+      if (event.key === 'Enter' && (toolRef.current === 'polyline' || toolRef.current === 'spline')) {
         event.preventDefault();
-        finishPolyline();
+        if (toolRef.current === 'spline') finishSpline();
+        else finishPolyline();
       }
     };
     const onKeyUp = (event: KeyboardEvent) => {
@@ -827,8 +992,8 @@ export const CADStudioPanel: React.FC = () => {
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    paintCanvas(canvas, sketchDoc, selectedIds, view, size, draft, pointerWorld, tool);
-  }, [sketchDoc, selectedIds, view, size, draft, pointerWorld, tool]);
+    paintCanvas(canvas, sketchDoc, selectedIds, view, size, draft, pointerWorld, tool, snapCandidate);
+  }, [sketchDoc, selectedIds, view, size, draft, pointerWorld, tool, snapCandidate]);
 
   const handlePointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = event.currentTarget;
@@ -840,7 +1005,9 @@ export const CADStudioPanel: React.FC = () => {
     }
     if (event.button !== 0) return;
     const raw = eventToWorld(event);
-    const point = snapPoint(raw);
+    const resolved = resolveSnap(raw);
+    const point = resolved.point;
+    setSnapCandidate(resolved.candidate);
 
     if (tool === 'select') {
       const hit = findEntityAt(docRef.current, raw, 10 / viewRef.current.scale);
@@ -929,6 +1096,40 @@ export const CADStudioPanel: React.FC = () => {
       }
       return;
     }
+    if (tool === 'ellipse') {
+      if (current.length === 0) {
+        setDraft({ points: [point] });
+      } else if (current.length === 1) {
+        if (samePoint(current[0], point)) {
+          setStatus('Ellipse major radius must be greater than zero.');
+          return;
+        }
+        setDraft({ points: [current[0], point] });
+      } else {
+        const [center, majorPoint] = current;
+        const radiusX = Math.hypot(majorPoint.x - center.x, majorPoint.y - center.y);
+        if (!(radiusX > 0)) {
+          setStatus('Ellipse major radius must be greater than zero.');
+          return;
+        }
+        const ux = (majorPoint.x - center.x) / radiusX;
+        const uy = (majorPoint.y - center.y) / radiusX;
+        const radiusY = Math.abs((point.x - center.x) * -uy + (point.y - center.y) * ux);
+        if (!(radiusY > 0)) {
+          setStatus('Ellipse minor radius must be greater than zero; click off the major axis.');
+          return;
+        }
+        const rotationDeg = (Math.atan2(majorPoint.y - center.y, majorPoint.x - center.x) * 180) / Math.PI;
+        runOperation({ op: 'add_ellipse', layer: selectedLayerId, center, radiusX, radiusY, rotationDeg }, 'ellipse');
+        setDraft({ points: [] });
+      }
+      return;
+    }
+    if (tool === 'spline') {
+      if (current.length > 0 && samePoint(current[current.length - 1], point)) return;
+      setDraft({ points: [...current, point] });
+      return;
+    }
     if (tool === 'text') {
       const value = textValue.trim();
       if (!value) {
@@ -967,7 +1168,9 @@ export const CADStudioPanel: React.FC = () => {
       return;
     }
     const raw = eventToWorld(event);
-    setPointerWorld(snapPoint(raw));
+    const resolved = resolveSnap(raw);
+    setSnapCandidate(resolved.candidate);
+    setPointerWorld(resolved.point);
   };
 
   const handlePointerUp = (event: React.PointerEvent<HTMLCanvasElement>) => {
@@ -999,9 +1202,10 @@ export const CADStudioPanel: React.FC = () => {
   };
 
   const handleDoubleClick = (event: React.MouseEvent<HTMLCanvasElement>) => {
-    if (tool !== 'polyline') return;
+    if (tool !== 'polyline' && tool !== 'spline') return;
     event.preventDefault();
-    finishPolyline();
+    if (tool === 'spline') finishSpline();
+    else finishPolyline();
   };
 
   const handleRunCommand = () => {
@@ -1115,6 +1319,54 @@ export const CADStudioPanel: React.FC = () => {
     }
   };
 
+  const handleCreateBlock = () => {
+    const name = newBlockName.trim();
+    if (!name) {
+      setStatus('Enter a block name first.');
+      return;
+    }
+    if (selectedIdsRef.current.length === 0) {
+      setStatus('Select one or more entities before creating a block.');
+      return;
+    }
+    const reply = runOperation(
+      { op: 'define_block', name, ids: selectedIdsRef.current, layer: activeLayerRef.current },
+      'define block',
+    );
+    if (reply.ok) setNewBlockName('');
+  };
+
+  const handleInsertBlock = () => {
+    if (!chosenBlockId) {
+      setStatus('No block definition exists yet. Select entities and create a block first.');
+      return;
+    }
+    const position = {
+      x: Math.round(viewRef.current.cx * 1000) / 1000,
+      y: Math.round(viewRef.current.cy * 1000) / 1000,
+    };
+    runOperation(
+      {
+        op: 'insert_block',
+        blockId: chosenBlockId,
+        position,
+        rotationDeg: 0,
+        scaleX: 1,
+        scaleY: 1,
+        layer: selectedLayerId,
+      },
+      'insert block',
+    );
+  };
+
+  const handleExplodeBlock = () => {
+    if (!selectedEntity || selectedEntity.type !== 'insert') {
+      setStatus('Select a block insert before exploding.');
+      return;
+    }
+    runOperation({ op: 'explode_block', id: selectedEntity.id }, 'explode block');
+  };
+
   const handleDeleteSelected = () => deleteSelection();
 
   const handleToolSelect = (next: Tool) => {
@@ -1139,7 +1391,7 @@ export const CADStudioPanel: React.FC = () => {
         <div className="min-w-0">
           <h2 className="text-lg font-bold af-gradient-text">CAD Studio — 2D drafting</h2>
           <p className="text-xs" style={{ color: '#7688a6' }}>
-            Millimetre sketch editor with an agent command bus and DXF, SVG, and JSON files.
+            Millimetre sketch editor with object snaps, ellipse and spline tools, an agent command bus, and DXF, SVG, and JSON files.
           </p>
         </div>
         <div className="ml-auto flex flex-wrap items-center gap-2">
@@ -1256,7 +1508,7 @@ export const CADStudioPanel: React.FC = () => {
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
-              onPointerLeave={() => setPointerWorld(null)}
+              onPointerLeave={() => { setPointerWorld(null); setSnapCandidate(null); }}
               onPointerCancel={handlePointerUp}
               onDoubleClick={handleDoubleClick}
               onContextMenu={(event) => event.preventDefault()}
@@ -1264,14 +1516,18 @@ export const CADStudioPanel: React.FC = () => {
             <div className="absolute left-2 bottom-2 text-xs font-mono px-2 py-1 rounded" style={{ color: '#8ba8cc', background: 'rgba(5,8,16,0.86)', border: '1px solid rgba(0,212,255,0.12)', fontSize: 10 }}>
               {pointerWorld ? `X ${formatNumber(pointerWorld.x, 2)} · Y ${formatNumber(pointerWorld.y, 2)} mm` : 'X — · Y — mm'}
             </div>
-            {(tool === 'polyline' || tool === 'arc') && draft.points.length > 0 && (
+            {(tool === 'polyline' || tool === 'spline' || tool === 'arc') && draft.points.length > 0 && (
               <button
                 type="button"
-                onClick={() => (tool === 'polyline' ? finishPolyline() : setDraft({ points: [] }))}
+                onClick={() => {
+                  if (tool === 'arc') setDraft({ points: [] });
+                  else if (tool === 'spline') finishSpline();
+                  else finishPolyline();
+                }}
                 className="absolute right-2 top-2 px-2 py-1 rounded text-xs"
                 style={{ background: 'rgba(5,8,16,0.88)', border: '1px solid rgba(255,170,0,0.35)', color: '#ffd27a' }}
               >
-                {tool === 'polyline' ? 'Finish polyline' : 'Cancel arc'}
+                {tool === 'polyline' ? 'Finish polyline' : tool === 'spline' ? 'Finish spline' : 'Cancel arc'}
               </button>
             )}
           </div>
@@ -1375,6 +1631,93 @@ export const CADStudioPanel: React.FC = () => {
             </div>
           </div>
 
+          <div className="rounded-lg p-3" data-testid="cad-studio-blocks" style={{ background: 'rgba(0,0,0,0.2)', border: '1px solid rgba(0,212,255,0.08)' }}>
+            <div className="flex items-center gap-2 mb-2">
+              <Layers size={13} style={{ color: '#00d4ff' }} />
+              <span className="text-xs font-semibold" style={{ color: '#e8f4ff' }}>Blocks</span>
+              <span className="ml-auto text-xs font-mono" style={{ color: '#7688a6', fontSize: 10 }} data-testid="cad-studio-block-count">
+                {blocks.length} defined
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 mb-2">
+              <input
+                type="text"
+                data-testid="cad-studio-block-name"
+                value={newBlockName}
+                onChange={(event) => setNewBlockName(event.target.value)}
+                placeholder="Block name"
+                aria-label="New block name"
+                className="af-input flex-1 text-xs"
+                style={{ padding: '4px 6px', minWidth: 0 }}
+              />
+              <button
+                type="button"
+                data-testid="cad-studio-block-create"
+                onClick={handleCreateBlock}
+                disabled={selectedIds.length === 0}
+                title="Create a block definition from the selected entities"
+                className="flex items-center gap-1 px-2 py-1 rounded text-xs"
+                style={{
+                  background: 'rgba(0,212,255,0.10)',
+                  border: '1px solid rgba(0,212,255,0.25)',
+                  color: selectedIds.length === 0 ? '#4a566d' : '#00d4ff',
+                }}
+              >
+                <Plus size={12} /> Create
+              </button>
+            </div>
+            {blocks.length > 0 ? (
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-1.5">
+                  <select
+                    aria-label="Block definition"
+                    data-testid="cad-studio-block-select"
+                    value={chosenBlockId}
+                    onChange={(event) => setSelectedBlockId(event.target.value)}
+                    className="af-input flex-1 text-xs"
+                    style={{ padding: '4px 6px', minWidth: 0 }}
+                  >
+                    {blocks.map((block) => (
+                      <option key={block.id} value={block.id}>{block.name} ({block.entities.length})</option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    data-testid="cad-studio-block-insert"
+                    onClick={handleInsertBlock}
+                    title="Insert the selected block at the center of the view"
+                    className="flex items-center gap-1 px-2 py-1 rounded text-xs"
+                    style={{ background: 'rgba(0,255,136,0.10)', border: '1px solid rgba(0,255,136,0.25)', color: '#00ff88' }}
+                  >
+                    Insert
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  data-testid="cad-studio-block-explode"
+                  onClick={handleExplodeBlock}
+                  disabled={!selectedEntity || selectedEntity.type !== 'insert'}
+                  title="Explode the selected block insert into separate entities"
+                  className="w-full flex items-center justify-center gap-1 px-2 py-1 rounded text-xs"
+                  style={{
+                    background: 'rgba(255,170,0,0.08)',
+                    border: '1px solid rgba(255,170,0,0.22)',
+                    color: selectedEntity?.type === 'insert' ? '#ffd27a' : '#4a566d',
+                  }}
+                >
+                  Explode selected insert
+                </button>
+              </div>
+            ) : (
+              <div className="text-xs" style={{ color: '#7688a6', fontSize: 10 }}>
+                Select entities, name a block, and create a reusable definition.
+              </div>
+            )}
+            <div className="text-xs mt-2" style={{ color: '#5b6580', fontSize: 9 }}>
+              Blocks are single-level; nested inserts are rejected. DXF export flattens inserts.
+            </div>
+          </div>
+
           <div className="rounded-lg p-3" style={{ background: 'rgba(0,0,0,0.2)', border: '1px solid rgba(0,212,255,0.08)' }}>
             <div className="flex items-center gap-2 mb-2">
               <MousePointer2 size={13} style={{ color: '#00d4ff' }} />
@@ -1420,10 +1763,26 @@ export const CADStudioPanel: React.FC = () => {
                 Nothing selected. Sketch bounds: {formatBounds(documentMeasure)}.
               </div>
             )}
-            <div className="flex items-center gap-2 mt-2">
+            <div className="flex flex-wrap items-center gap-2 mt-2">
               <label className="flex items-center gap-1.5 text-xs" style={{ color: '#8ba8cc' }}>
                 <input type="checkbox" checked={snap} onChange={(event) => setSnap(event.target.checked)} />
                 Snap to grid
+              </label>
+              <label
+                className="flex items-center gap-1.5 text-xs"
+                style={{ color: '#8ba8cc' }}
+                title="Object snap modes: endpoint, intersection, midpoint, center, quadrant, nearest"
+              >
+                <input
+                  type="checkbox"
+                  data-testid="cad-studio-object-snap"
+                  checked={objectSnap}
+                  onChange={(event) => {
+                    setObjectSnap(event.target.checked);
+                    if (!event.target.checked) setSnapCandidate(null);
+                  }}
+                />
+                Object snap
               </label>
               <input
                 type="number"

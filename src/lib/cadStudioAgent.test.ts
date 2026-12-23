@@ -203,4 +203,110 @@ describe('CAD Studio agent dispatcher', () => {
     expect(badDxf.ok).toBe(false);
     expect(badDxf.code).toBe('invalid_dxf');
   });
+
+  it('parses and applies ellipse and spline prompts and typed operations', () => {
+    const ellipse = parseCadStudioPrompt('ellipse at 10, 20 radiusX 30 radiusY 15 rotation 45');
+    expect(ellipse.ok).toBe(true);
+    expect(ellipse.ops[0]).toEqual({
+      op: 'add_ellipse', center: { x: 10, y: 20 }, radiusX: 30, radiusY: 15, rotationDeg: 45,
+    });
+    const defaultEllipse = parseCadStudioPrompt('ellipse at 0,0 rx 10 ry 5');
+    expect(defaultEllipse.ok).toBe(true);
+    expect(defaultEllipse.ops[0]).toEqual({ op: 'add_ellipse', center: { x: 0, y: 0 }, radiusX: 10, radiusY: 5, rotationDeg: 0 });
+    const spline = parseCadStudioPrompt('spline through (0,0) (10,5) (20,0) closed');
+    expect(spline.ok).toBe(true);
+    expect(spline.ops[0]).toEqual({
+      op: 'add_spline', points: [{ x: 0, y: 0 }, { x: 10, y: 5 }, { x: 20, y: 0 }], closed: true,
+    });
+    expect(parseCadStudioPrompt('ellipse at 0,0 radiusX 0 radiusY 5').ok).toBe(false);
+    expect(parseCadStudioPrompt('spline through (0,0)').ok).toBe(false);
+
+    const session = createCadStudioSession();
+    const addedEllipse = dispatchCadStudioRequest(session, {
+      request_id: 'e1', op: 'add_ellipse', center: { x: 0, y: 0 }, radiusX: 12, radiusY: 6,
+    });
+    expect(addedEllipse.ok).toBe(true);
+    expect(addedEllipse.result?.entityId).toBe('ent-1');
+    const addedSpline = dispatchCadStudioRequest(session, {
+      request_id: 's1', op: 'add_spline', points: [{ x: 0, y: 0 }, { x: 5, y: 5 }], closed: false,
+    });
+    expect(addedSpline.ok).toBe(true);
+    expect(addedSpline.result?.entityId).toBe('ent-2');
+    expect(session.state.document.entities.map((entity) => entity.type)).toEqual(['ellipse', 'spline']);
+    expect(CAD_STUDIO_TOOL_SCHEMA.entity_types).toContain('ellipse');
+    expect(CAD_STUDIO_TOOL_SCHEMA.entity_types).toContain('spline');
+    expect(CAD_STUDIO_TOOL_SCHEMA.write_operations).toContain('add_ellipse');
+    expect(CAD_STUDIO_TOOL_SCHEMA.write_operations).toContain('add_spline');
+    const bad = dispatchCadStudioRequest(session, {
+      request_id: 'b1', op: 'add_ellipse', center: { x: 0, y: 0 }, radiusX: -1, radiusY: 2,
+    });
+    expect(bad.ok).toBe(false);
+    expect(session.state.document.entities).toHaveLength(2);
+    const prompt = dispatchCadStudioRequest(session, {
+      request_id: 'p1', op: 'prompt', prompt: 'ellipse at 5,5 radiusX 4 radiusY 2',
+    });
+    expect(prompt.ok).toBe(true);
+    expect(prompt.result?.applied).toBe(1);
+    expect(session.state.document.entities).toHaveLength(3);
+  });
+
+  it('supports define_block, insert_block, and explode_block ops and prompts', () => {
+    const session = createCadStudioSession();
+    expect(dispatchCadStudioRequest(session, { request_id: 'l1', op: 'add_line', p1: { x: 0, y: 0 }, p2: { x: 10, y: 0 } }).ok).toBe(true);
+    expect(dispatchCadStudioRequest(session, { request_id: 'l2', op: 'add_circle', center: { x: 5, y: 5 }, radius: 2 }).ok).toBe(true);
+    const defined = dispatchCadStudioRequest(session, {
+      request_id: 'b1', op: 'define_block', name: 'Fastener', ids: ['ent-1', 'ent-2'], layer: '0',
+    });
+    expect(defined.ok).toBe(true);
+    expect(defined.result?.blockName).toBe('Fastener');
+    expect(session.state.document.blocks).toHaveLength(1);
+    expect(session.state.document.entities.map((entity) => entity.type)).toEqual(['insert']);
+    const blockId = defined.result?.blockId as string;
+    expect(typeof blockId).toBe('string');
+
+    const inserted = dispatchCadStudioRequest(session, {
+      request_id: 'i1', op: 'insert_block', blockId, position: { x: 40, y: 20 }, rotationDeg: 30, scaleX: 2, scaleY: 2,
+    });
+    expect(inserted.ok).toBe(true);
+    expect(typeof inserted.result?.entityId).toBe('string');
+    expect(session.state.document.entities).toHaveLength(2);
+
+    const parsedInsert = parseCadStudioPrompt('insert block Fastener at 100,200 rotation 45 scale 2');
+    expect(parsedInsert.ok).toBe(true);
+    expect(parsedInsert.ops[0]).toMatchObject({
+      op: 'insert_block',
+      blockId: 'Fastener',
+      position: { x: 100, y: 200 },
+      rotationDeg: 45,
+      scaleX: 2,
+      scaleY: 2,
+    });
+    const insertedByPrompt = dispatchCadStudioRequest(session, {
+      request_id: 'p1', op: 'prompt', prompt: 'insert block Fastener at 100,200 rotation 45 scale 2', layer: '0',
+    });
+    expect(insertedByPrompt.ok).toBe(true);
+    expect(insertedByPrompt.result?.applied).toBe(1);
+    expect(session.state.document.entities).toHaveLength(3);
+
+    const definePrompt = parseCadStudioPrompt('define block Pin from ent-1, ent-2 base 5,5');
+    expect(definePrompt.ok).toBe(true);
+    expect(definePrompt.ops[0]).toMatchObject({ op: 'define_block', name: 'Pin', ids: ['ent-1', 'ent-2'], basePoint: { x: 5, y: 5 } });
+    const originalInsertId = defined.result?.entityId as string;
+    const explodePrompt = parseCadStudioPrompt(`explode block ${originalInsertId}`);
+    expect(explodePrompt.ok).toBe(true);
+    expect(explodePrompt.ops[0]).toEqual({ op: 'explode_block', id: originalInsertId });
+
+    const exploded = dispatchCadStudioRequest(session, { request_id: 'x1', op: 'explode_block', id: originalInsertId });
+    expect(exploded.ok).toBe(true);
+    expect(Array.isArray(exploded.result?.entityIds)).toBe(true);
+    expect(session.state.document.entities.some((entity) => entity.id === originalInsertId)).toBe(false);
+
+    const bad = dispatchCadStudioRequest(session, {
+      request_id: 'bad', op: 'insert_block', blockId: 'nope', position: { x: 0, y: 0 },
+    });
+    expect(bad.ok).toBe(false);
+    expect(session.state.document.blocks).toHaveLength(1);
+    expect(CAD_STUDIO_TOOL_SCHEMA.entity_types).toContain('insert');
+    expect(CAD_STUDIO_TOOL_SCHEMA.write_operations).toEqual(expect.arrayContaining(['define_block', 'insert_block', 'explode_block']));
+  });
 });

@@ -45,9 +45,14 @@ export type CadStudioPromptOperation =
   | { op: 'add_rectangle'; origin: Point; width: number; height: number }
   | { op: 'add_circle'; center: Point; radius: number }
   | { op: 'add_arc'; center: Point; radius: number; startAngleDeg: number; endAngleDeg: number }
+  | { op: 'add_ellipse'; center: Point; radiusX: number; radiusY: number; rotationDeg?: number }
+  | { op: 'add_spline'; points: Point[]; closed: boolean }
   | { op: 'add_text'; position: Point; value: string; height: number }
   | { op: 'add_dimension'; start: Point; end: Point; offset: number; label?: string }
   | { op: 'add_layer'; name: string; color?: string }
+  | { op: 'define_block'; name: string; ids: string[]; basePoint?: Point }
+  | { op: 'insert_block'; blockId: string; position: Point; rotationDeg?: number; scaleX?: number; scaleY?: number }
+  | { op: 'explode_block'; id: string }
   | { op: 'move'; ids?: string[]; selected?: boolean; dx: number; dy: number }
   | { op: 'delete'; ids?: string[]; selected?: boolean };
 
@@ -86,10 +91,15 @@ export const CAD_STUDIO_TOOL_SCHEMA = {
     'add_rectangle',
     'add_circle',
     'add_arc',
+    'add_ellipse',
+    'add_spline',
     'add_text',
     'add_dimension',
     'add_layer',
     'update_layer',
+    'define_block',
+    'insert_block',
+    'explode_block',
     'move',
     'transform',
     'delete',
@@ -108,12 +118,17 @@ export const CAD_STUDIO_TOOL_SCHEMA = {
     'text "VALUE" at X,Y [height H]',
     'dimension from X,Y to X,Y [offset O]',
     'arc at X,Y radius R from A to B',
+    'ellipse at X,Y radiusX RX radiusY RY [rotation DEG]',
+    'spline through (X,Y) (X,Y) ... [closed]',
     'add layer NAME [color #rrggbb]',
+    'define block NAME from ID[,ID...] [base X,Y]',
+    'insert block NAME at X,Y [rotation DEG] [scale S]',
+    'explode block ID',
     'move selected|ID [by] DX,DY',
     'delete selected|ID[,ID...]',
     'export [dxf|svg|json] / save [dxf|svg|json]',
   ],
-  entity_types: ['line', 'polyline', 'rectangle', 'circle', 'arc', 'text', 'dimension'],
+  entity_types: ['line', 'polyline', 'rectangle', 'circle', 'arc', 'ellipse', 'spline', 'text', 'dimension', 'insert'],
   units: 'mm',
   formats: ['dxf', 'svg', 'json'],
   limitations: [
@@ -298,7 +313,7 @@ function dispatchPrompt(
         delete operation.selected;
       }
     }
-    if (layer && /^add_/.test(parsedOp.op) && parsedOp.op !== 'add_layer') {
+    if (layer && ((/^add_/.test(parsedOp.op) && parsedOp.op !== 'add_layer') || parsedOp.op === 'insert_block' || parsedOp.op === 'define_block')) {
       operation = { ...operation, layer };
     }
     operation = { ...operation, op: parsedOp.op, request_id: `${requestId}#${index}` };
@@ -317,6 +332,11 @@ function dispatchPrompt(
     working = outcome.state;
     applied += 1;
     if (typeof outcome.result?.entityId === 'string') createdIds.push(outcome.result.entityId);
+    if (Array.isArray(outcome.result?.entityIds)) {
+      for (const id of outcome.result.entityIds) {
+        if (typeof id === 'string') createdIds.push(id);
+      }
+    }
     if (typeof outcome.result?.layerId === 'string') createdIds.push(outcome.result.layerId);
   }
 
@@ -382,6 +402,7 @@ export function dispatchCadStudioRequest(session: CadStudioSession, request: unk
           document: session.state.document,
           entityCount: session.state.document.entities.length,
           layerCount: session.state.document.layers.length,
+          blockCount: session.state.document.blocks?.length ?? 0,
           canUndo: session.state.past.length > 0,
           canRedo: session.state.future.length > 0,
         },
@@ -580,6 +601,56 @@ export function parseCadStudioPrompt(prompt: string): CadStudioPromptParse {
     return result(true, [op], evidence, defaults);
   }
 
+  // define block NAME from ID[,ID...] [base X,Y]
+  const defineBlockMatch = new RegExp(`\\bdefine\\s+block\\s+([A-Za-z0-9_.-]+)\\s+from\\s+([A-Za-z][A-Za-z0-9_-]*(?:\\s*,\\s*[A-Za-z][A-Za-z0-9_-]*)*)(?:\\s+base\\s+${POINT})?`, 'i').exec(text);
+  if (defineBlockMatch) {
+    const name = defineBlockMatch[1];
+    const ids = defineBlockMatch[2].split(/\s*,\s*/).filter(Boolean);
+    const op: CadStudioPromptOperation = { op: 'define_block', name, ids };
+    const evidence: Record<string, string> = { name, ids: ids.join(',') };
+    if (defineBlockMatch[3] !== undefined && defineBlockMatch[4] !== undefined) {
+      const basePoint = parsePointPair(defineBlockMatch[3], defineBlockMatch[4]);
+      if (!basePoint) return rejectedParse(text, 'Block base point must be numeric.');
+      op.basePoint = basePoint;
+      evidence.base = `${defineBlockMatch[3]},${defineBlockMatch[4]}`;
+    }
+    return result(true, [op], evidence);
+  }
+
+  // insert block NAME at X,Y [rotation DEG] [scale S]
+  const insertBlockMatch = new RegExp(`\\binsert\\s+block\\s+([A-Za-z0-9_.-]+)\\s+(?:at\\s+|into\\s+)?${POINT}(?:\\s+(?:rotation|rot)\\s+${NUMBER}(?:\\s*(?:deg|°))?)?(?:\\s+scale\\s+${NUMBER})?`, 'i').exec(text);
+  if (insertBlockMatch) {
+    const blockId = insertBlockMatch[1];
+    const position = parsePointPair(insertBlockMatch[2], insertBlockMatch[3]);
+    const rotationDeg = insertBlockMatch[4] === undefined ? 0 : Number(insertBlockMatch[4]);
+    const scale = insertBlockMatch[5] === undefined ? 1 : Number(insertBlockMatch[5]);
+    if (!position || !Number.isFinite(rotationDeg) || !Number.isFinite(scale) || !(scale > 0)) {
+      return rejectedParse(text, 'Insert block needs numeric position, rotation, and a positive scale.');
+    }
+    const defaults: Record<string, string> = {};
+    if (insertBlockMatch[4] === undefined) defaults.rotationDeg = '0 deg';
+    if (insertBlockMatch[5] === undefined) defaults.scale = '1';
+    return result(true, [{
+      op: 'insert_block',
+      blockId,
+      position,
+      rotationDeg,
+      scaleX: scale,
+      scaleY: scale,
+    }], {
+      block: blockId,
+      position: `${insertBlockMatch[2]},${insertBlockMatch[3]}`,
+      ...(insertBlockMatch[4] === undefined ? {} : { rotationDeg: String(rotationDeg) }),
+      ...(insertBlockMatch[5] === undefined ? {} : { scale: String(scale) }),
+    }, defaults);
+  }
+
+  // explode block ID
+  const explodeBlockMatch = /\bexplode\s+block\s+([A-Za-z][A-Za-z0-9_-]*)/i.exec(text);
+  if (explodeBlockMatch) {
+    return result(true, [{ op: 'explode_block', id: explodeBlockMatch[1] }], { id: explodeBlockMatch[1] });
+  }
+
   // move selected|ID [by] DX,DY
   const moveMatch = new RegExp(`\\bmove\\s+(selected|[A-Za-z][A-Za-z0-9_-]*)\\s+(?:by\\s+)?${POINT}`, 'i').exec(text);
   if (moveMatch) {
@@ -706,6 +777,56 @@ export function parseCadStudioPrompt(prompt: string): CadStudioPromptParse {
       end: `${dimensionMatch[3]},${dimensionMatch[4]}`,
       ...(dimensionMatch[5] === undefined ? {} : { offset: String(offset) }),
     }, defaults);
+  }
+
+  // ellipse at X,Y radiusX RX radiusY RY [rotation DEG]
+  const ellipseMatch = new RegExp(
+    `\\b(?:add\\s+|draw\\s+)?ellipse\\s+(?:at\\s+|center\\s+)?${POINT}\\s+(?:radiusX|rx)\\s*${NUMBER}\\s+(?:radiusY|ry)\\s*${NUMBER}(?:\\s+(?:rotation|rot)\\s*${NUMBER}\\s*(?:deg|°)?)?`,
+    'i',
+  ).exec(text);
+  if (ellipseMatch) {
+    const center = parsePointPair(ellipseMatch[1], ellipseMatch[2]);
+    const radiusX = Number(ellipseMatch[3]);
+    const radiusY = Number(ellipseMatch[4]);
+    const rotationDeg = ellipseMatch[5] === undefined ? 0 : Number(ellipseMatch[5]);
+    if (
+      !center ||
+      !Number.isFinite(radiusX) || !(radiusX > 0) ||
+      !Number.isFinite(radiusY) || !(radiusY > 0) ||
+      !Number.isFinite(rotationDeg)
+    ) {
+      return rejectedParse(text, 'Ellipse needs a center, positive radiusX and radiusY, and numeric rotation.');
+    }
+    const defaults: Record<string, string> = {};
+    if (ellipseMatch[5] === undefined) defaults.rotationDeg = '0 deg';
+    return result(true, [{ op: 'add_ellipse', center, radiusX, radiusY, rotationDeg }], {
+      center: `${ellipseMatch[1]},${ellipseMatch[2]}`,
+      radiusX: String(radiusX),
+      radiusY: String(radiusY),
+      ...(ellipseMatch[5] === undefined ? {} : { rotationDeg: String(rotationDeg) }),
+    }, defaults);
+  }
+
+  // spline (or spline through) (X,Y) (X,Y) ... [closed]
+  const splineMatch = /^\s*(?:(?:add|draw|create)\s+)?spline\s+(?:through\s+)?([\s\S]+)$/i.exec(text);
+  if (splineMatch) {
+    const body = splineMatch[1];
+    const closed = /\bclosed\b/i.test(body);
+    const cleaned = body.replace(/\bclosed\b/gi, ' ');
+    const points: Point[] = [];
+    const pairPattern = new RegExp(`\\(?\\s*${POINT}\\s*\\)?`, 'g');
+    for (const match of cleaned.matchAll(pairPattern)) {
+      const point = parsePointPair(match[1], match[2]);
+      if (point) points.push(point);
+    }
+    const remainder = cleaned.replace(pairPattern, ' ').replace(/[(),\s]/g, '');
+    if (points.length < 2 || remainder.length > 0) {
+      return rejectedParse(text, 'Spline needs two or more X,Y points and no unsupported extra text.');
+    }
+    return result(true, [{ op: 'add_spline', points, closed }], {
+      points: points.map((point) => `${point.x},${point.y}`).join(' '),
+      closed: String(closed),
+    });
   }
 
   // arc at X,Y radius R from A to B

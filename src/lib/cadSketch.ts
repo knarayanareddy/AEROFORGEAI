@@ -69,6 +69,20 @@ export interface ArcEntity extends BaseEntity {
   endAngleDeg: number;
 }
 
+export interface EllipseEntity extends BaseEntity {
+  type: 'ellipse';
+  center: Point;
+  radiusX: number;
+  radiusY: number;
+  rotationDeg?: number;
+}
+
+export interface SplineEntity extends BaseEntity {
+  type: 'spline';
+  points: Point[];
+  closed?: boolean;
+}
+
 export interface TextEntity extends BaseEntity {
   type: 'text';
   position: Point;
@@ -91,11 +105,30 @@ export type SketchEntity =
   | RectangleEntity
   | CircleEntity
   | ArcEntity
+  | EllipseEntity
+  | SplineEntity
   | TextEntity
-  | DimensionEntity;
+  | DimensionEntity
+  | InsertEntity;
+
+export type BlockEntity = Exclude<SketchEntity, InsertEntity>;
+
+export interface InsertEntity extends BaseEntity {
+  type: 'insert';
+  blockId: string;
+  position: Point;
+  scaleX: number;
+  scaleY: number;
+  rotationDeg: number;
+}
+
+export interface SketchBlockDefinition {
+  id: string;
+  name: string;
+  entities: BlockEntity[];
+}
 
 export type SketchEntityType = SketchEntity['type'];
-
 export interface CadSketchDocument {
   schema: typeof CAD_SKETCH_SCHEMA;
   name: string;
@@ -103,6 +136,7 @@ export interface CadSketchDocument {
   units: typeof CAD_SKETCH_UNITS;
   layers: SketchLayer[];
   entities: SketchEntity[];
+  blocks: SketchBlockDefinition[];
   nextId: number;
 }
 
@@ -234,6 +268,7 @@ export function createSketchDocument(name = 'Untitled Sketch'): CadSketchDocumen
     units: CAD_SKETCH_UNITS,
     layers: [defaultLayer()],
     entities: [],
+    blocks: [],
     nextId: 1,
   };
 }
@@ -262,6 +297,32 @@ function nextLayerId(doc: CadSketchDocument): string {
   }
   doc.nextId += 1;
   return id;
+}
+
+function nextBlockId(doc: CadSketchDocument): string {
+  const used = new Set(doc.blocks.map((block) => block.id));
+  let id = `block-${doc.nextId}`;
+  while (used.has(id)) {
+    doc.nextId += 1;
+    id = `block-${doc.nextId}`;
+  }
+  doc.nextId += 1;
+  return id;
+}
+
+function requireBlock(doc: CadSketchDocument, reference: string): SketchBlockDefinition {
+  const value = reference.trim();
+  const block = doc.blocks.find((item) => item.id === value || item.name.toLowerCase() === value.toLowerCase());
+  if (!block) throw new SketchInputError(`Block "${value}" does not exist.`, 'block_absent');
+  return block;
+}
+
+function requirePositiveScale(value: unknown, label: string): number {
+  const number = requirePositive(value, label);
+  if (number < 1e-6 || number > 1e6) {
+    throw new SketchInputError(`${label} must be between 0.000001 and 1000000.`);
+  }
+  return number;
 }
 
 function findLayer(doc: CadSketchDocument, reference: string): SketchLayer | undefined {
@@ -434,6 +495,31 @@ export function applySketchOperation(state: CadSketchState, operation: unknown):
           };
         }, 'id');
       }
+      case 'add_ellipse': {
+        return addEntity(state, operation, ['op', 'request_id', 'layer', 'color', 'center', 'radiusX', 'radiusY', 'rotationDeg'], (draft, layer) => {
+          void draft;
+          void layer;
+          return {
+            type: 'ellipse',
+            center: requirePoint(operation.center, 'center'),
+            radiusX: requirePositive(operation.radiusX, 'radiusX'),
+            radiusY: requirePositive(operation.radiusY, 'radiusY'),
+            rotationDeg: operation.rotationDeg === undefined ? 0 : requireFinite(operation.rotationDeg, 'rotationDeg'),
+          };
+        }, 'id');
+      }
+      case 'add_spline': {
+        return addEntity(state, operation, ['op', 'request_id', 'layer', 'color', 'points', 'closed'], (draft, layer) => {
+          void draft;
+          void layer;
+          const closed = operation.closed === undefined ? false : requireBoolean(operation.closed, 'closed');
+          return {
+            type: 'spline',
+            points: normalizePointMap(operation.points, 'points', 2),
+            closed,
+          };
+        }, 'id');
+      }
       case 'add_text': {
         return addEntity(state, operation, ['op', 'request_id', 'layer', 'color', 'position', 'value', 'height', 'rotationDeg'], (draft, layer) => {
           void draft;
@@ -555,6 +641,122 @@ export function applySketchOperation(state: CadSketchState, operation: unknown):
           layersCreated: created,
         });
       }
+      case 'define_block': {
+        assertOnlyKeys(operation, ['op', 'request_id', 'name', 'ids', 'basePoint', 'layer', 'color'], 'define_block');
+        const draft = clone(state.document);
+        const name = requireString(operation.name, 'name', 64);
+        if (draft.blocks.some((block) => block.name.toLowerCase() === name.toLowerCase())) {
+          throw new SketchInputError(`A block named "${name}" already exists.`);
+        }
+        const ids = requireIds(operation.ids);
+        const sourceEntities: SketchEntity[] = [];
+        for (const id of ids) {
+          const entity = findEntity(draft, id);
+          if (entity.type === 'insert') {
+            throw new SketchInputError('Cannot define a block from a block insert; explode it first.', 'nested_block');
+          }
+          requireUnlockedLayer(draft, entity.layer);
+          sourceEntities.push(entity);
+        }
+        let base: Point;
+        if (operation.basePoint === undefined) {
+          let minX = Number.POSITIVE_INFINITY;
+          let minY = Number.POSITIVE_INFINITY;
+          let maxX = Number.NEGATIVE_INFINITY;
+          let maxY = Number.NEGATIVE_INFINITY;
+          for (const entity of sourceEntities) {
+            const box = entityBounds(entity, draft);
+            minX = Math.min(minX, box.minX);
+            minY = Math.min(minY, box.minY);
+            maxX = Math.max(maxX, box.maxX);
+            maxY = Math.max(maxY, box.maxY);
+          }
+          base = { x: (minX + maxX) / 2, y: (minY + maxY) / 2 };
+        } else {
+          base = requirePoint(operation.basePoint, 'basePoint');
+        }
+        const created: string[] = [];
+        const insertLayer = operation.layer !== undefined
+          ? resolveLayer(draft, requireString(operation.layer, 'layer', 128), created)
+          : draft.layers.find((layer) => layer.id === sourceEntities[0].layer);
+        if (!insertLayer) throw new SketchInputError('Block insert layer does not exist.');
+        if (insertLayer.locked) throw new SketchInputError(`Layer "${insertLayer.name}" is locked.`);
+        const color = requireColorOrUndefined(operation.color, 'color');
+        const localEntities = sourceEntities.map((entity) => {
+          const copy = clone(entity) as BlockEntity;
+          translateEntity(copy, -base.x, -base.y);
+          return copy;
+        });
+        const blockId = nextBlockId(draft);
+        const block: SketchBlockDefinition = { id: blockId, name, entities: localEntities };
+        draft.blocks.push(block);
+        const idSet = new Set(ids);
+        const firstIndex = draft.entities.findIndex((entity) => idSet.has(entity.id));
+        draft.entities = draft.entities.filter((entity) => !idSet.has(entity.id));
+        const insertId = nextEntityId(draft);
+        const insert: InsertEntity = {
+          id: insertId,
+          type: 'insert',
+          layer: insertLayer.id,
+          ...(color ? { color } : {}),
+          blockId,
+          position: base,
+          scaleX: 1,
+          scaleY: 1,
+          rotationDeg: 0,
+        };
+        const insertIndex = Math.max(0, Math.min(draft.entities.length, firstIndex < 0 ? draft.entities.length : firstIndex));
+        draft.entities.splice(insertIndex, 0, insert);
+        draft.revision += 1;
+        return commit(state, draft, {
+          blockId,
+          blockName: name,
+          block,
+          entityId: insertId,
+          insertId,
+          removedIds: ids,
+          entityCount: draft.entities.length,
+          blockCount: draft.blocks.length,
+          layersCreated: created,
+        });
+      }
+      case 'insert_block': {
+        return addEntity(state, operation, ['op', 'request_id', 'layer', 'color', 'blockId', 'position', 'rotationDeg', 'scaleX', 'scaleY'], (draft, layer) => {
+          const block = requireBlock(draft, requireString(operation.blockId, 'blockId', 128));
+          void layer;
+          return {
+            type: 'insert',
+            blockId: block.id,
+            position: requirePoint(operation.position, 'position'),
+            rotationDeg: operation.rotationDeg === undefined ? 0 : requireFinite(operation.rotationDeg, 'rotationDeg'),
+            scaleX: operation.scaleX === undefined ? 1 : requirePositiveScale(operation.scaleX, 'scaleX'),
+            scaleY: operation.scaleY === undefined ? 1 : requirePositiveScale(operation.scaleY, 'scaleY'),
+          };
+        }, 'id');
+      }
+      case 'explode_block': {
+        assertOnlyKeys(operation, ['op', 'request_id', 'id'], 'explode_block');
+        const draft = clone(state.document);
+        const id = requireString(operation.id, 'id', 128);
+        const entity = findEntity(draft, id);
+        if (entity.type !== 'insert') throw new SketchInputError('Only a block insert can be exploded.', 'not_insert');
+        requireUnlockedLayer(draft, entity.layer);
+        requireBlock(draft, entity.blockId);
+        const children = insertWorldEntities(draft, entity, {
+          layerOverride: entity.layer,
+          colorOverride: entity.color,
+          idFactory: () => nextEntityId(draft),
+        });
+        const index = draft.entities.findIndex((item) => item.id === id);
+        const entityIds = children.map((child) => child.id);
+        draft.entities.splice(index, 1, ...children);
+        draft.revision += 1;
+        return commit(state, draft, {
+          explodedId: id,
+          entityIds,
+          entityCount: draft.entities.length,
+        });
+      }
       case 'undo': {
         assertOnlyKeys(operation, ['op', 'request_id'], 'undo');
         if (state.past.length === 0) {
@@ -627,7 +829,11 @@ function translateEntity(entity: SketchEntity, dx: number, dy: number): void {
       break;
     case 'circle':
     case 'arc':
+    case 'ellipse':
       translatePoint(entity.center, dx, dy);
+      break;
+    case 'spline':
+      for (const point of entity.points) translatePoint(point, dx, dy);
       break;
     case 'text':
       translatePoint(entity.position, dx, dy);
@@ -636,7 +842,152 @@ function translateEntity(entity: SketchEntity, dx: number, dy: number): void {
       translatePoint(entity.start, dx, dy);
       translatePoint(entity.end, dx, dy);
       break;
+    case 'insert':
+      translatePoint(entity.position, dx, dy);
+      break;
   }
+}
+
+function insertAngle(insert: InsertEntity): { cos: number; sin: number } {
+  const angle = (insert.rotationDeg * Math.PI) / 180;
+  return { cos: Math.cos(angle), sin: Math.sin(angle) };
+}
+
+/** Transform a block-local point to world coordinates for an insert. */
+export function insertPointToWorld(insert: InsertEntity, point: Point): Point {
+  const { cos, sin } = insertAngle(insert);
+  const sx = point.x * insert.scaleX;
+  const sy = point.y * insert.scaleY;
+  return {
+    x: insert.position.x + sx * cos - sy * sin,
+    y: insert.position.y + sx * sin + sy * cos,
+  };
+}
+
+/** Transform a world point back into the block-local space of an insert. */
+export function worldPointToInsert(insert: InsertEntity, point: Point): Point {
+  const { cos, sin } = insertAngle(insert);
+  const dx = point.x - insert.position.x;
+  const dy = point.y - insert.position.y;
+  const localX = dx * cos + dy * sin;
+  const localY = -dx * sin + dy * cos;
+  return { x: localX / insert.scaleX, y: localY / insert.scaleY };
+}
+
+function transformBlockEntityToWorld(entity: BlockEntity, insert: InsertEntity): SketchEntity {
+  const transform = (point: Point): Point => insertPointToWorld(insert, point);
+  const base = { id: entity.id, layer: entity.layer, ...(entity.color ? { color: entity.color } : {}) };
+  const uniformPositive = Math.abs(insert.scaleX - insert.scaleY) <= 1e-9 && insert.scaleX > 0;
+  switch (entity.type) {
+    case 'line':
+      return { ...base, type: 'line', p1: transform(entity.p1), p2: transform(entity.p2) };
+    case 'polyline':
+      return { ...base, type: 'polyline', points: entity.points.map(transform), closed: entity.closed };
+    case 'rectangle': {
+      const corners = rectangleCorners(entity).map(transform);
+      return { ...base, type: 'polyline', points: corners, closed: true };
+    }
+    case 'circle': {
+      if (uniformPositive) {
+        return {
+          ...base,
+          type: 'circle',
+          center: transform(entity.center),
+          radius: entity.radius * insert.scaleX,
+        };
+      }
+      return {
+        ...base,
+        type: 'ellipse',
+        center: transform(entity.center),
+        radiusX: entity.radius * Math.abs(insert.scaleX),
+        radiusY: entity.radius * Math.abs(insert.scaleY),
+        rotationDeg: insert.rotationDeg,
+      };
+    }
+    case 'arc': {
+      if (uniformPositive) {
+        return {
+          ...base,
+          type: 'arc',
+          center: transform(entity.center),
+          radius: entity.radius * insert.scaleX,
+          startAngleDeg: entity.startAngleDeg + insert.rotationDeg,
+          endAngleDeg: entity.endAngleDeg + insert.rotationDeg,
+        };
+      }
+      const sweep = arcSweepDeg(entity.startAngleDeg, entity.endAngleDeg);
+      const steps = Math.max(4, Math.min(72, Math.ceil(sweep / 5)));
+      const points: Point[] = [];
+      for (let index = 0; index <= steps; index += 1) {
+        points.push(transform(arcPoint(entity.center, entity.radius, entity.startAngleDeg + (sweep * index) / steps)));
+      }
+      return { ...base, type: 'polyline', points, closed: false };
+    }
+    case 'ellipse': {
+      if (uniformPositive) {
+        return {
+          ...base,
+          type: 'ellipse',
+          center: transform(entity.center),
+          radiusX: entity.radiusX * insert.scaleX,
+          radiusY: entity.radiusY * insert.scaleX,
+          rotationDeg: (entity.rotationDeg ?? 0) + insert.rotationDeg,
+        };
+      }
+      return { ...base, type: 'polyline', points: ellipsePolyline(entity, 72).map(transform), closed: true };
+    }
+    case 'spline':
+      return { ...base, type: 'spline', points: entity.points.map(transform), closed: entity.closed ?? false };
+    case 'text':
+      return {
+        ...base,
+        type: 'text',
+        position: transform(entity.position),
+        value: entity.value,
+        height: Math.max(1e-6, entity.height * Math.max(Math.abs(insert.scaleX), Math.abs(insert.scaleY))),
+        rotationDeg: (entity.rotationDeg ?? 0) + insert.rotationDeg,
+      };
+    case 'dimension':
+      return {
+        ...base,
+        type: 'dimension',
+        start: transform(entity.start),
+        end: transform(entity.end),
+        offset: entity.offset * ((Math.abs(insert.scaleX) + Math.abs(insert.scaleY)) / 2),
+        ...(entity.label === undefined ? {} : { label: entity.label }),
+      };
+  }
+}
+
+/**
+ * Return the world-space geometry of a block insert. Useful for rendering,
+ * bounds, hit testing, SVG/DXF flattening, and explode. Blocks cannot contain
+ * inserts, so this is a single level.
+ */
+export function insertWorldEntities(
+  doc: CadSketchDocument,
+  insert: InsertEntity,
+  options: { layerOverride?: string; colorOverride?: string; idFactory?: () => string } = {},
+): SketchEntity[] {
+  const block = doc.blocks?.find((item) => item.id === insert.blockId);
+  if (!block) return [];
+  const result: SketchEntity[] = [];
+  for (const child of block.entities) {
+    if ((child as SketchEntity).type === 'insert') continue;
+    const world = transformBlockEntityToWorld(child, insert);
+    const next: SketchEntity = {
+      ...world,
+      ...(options.idFactory ? { id: options.idFactory() } : {}),
+      ...(options.layerOverride ? { layer: options.layerOverride } : {}),
+    };
+    if (options.colorOverride) {
+      if ('color' in next && next.color === undefined) next.color = options.colorOverride;
+      else if (!('color' in next)) next.color = options.colorOverride;
+    }
+    result.push(next);
+  }
+  return result;
 }
 
 // ── Validation ───────────────────────────────────────────────────────────────
@@ -645,7 +996,11 @@ export type SketchValidationResult =
   | { ok: true; document: CadSketchDocument }
   | { ok: false; error: string };
 
-function validateEntity(value: unknown, layers: Map<string, SketchLayer>): { ok: true; entity: SketchEntity } | { ok: false; error: string } {
+function validateEntity(
+  value: unknown,
+  layers: Map<string, SketchLayer>,
+  options: { blocks?: Set<string>; allowInsert?: boolean } = {},
+): { ok: true; entity: SketchEntity } | { ok: false; error: string } {
   return (() => {
     try {
       if (!isRecord(value)) throw new SketchInputError('Entity must be an object.');
@@ -702,6 +1057,27 @@ function validateEntity(value: unknown, layers: Map<string, SketchLayer>): { ok:
           };
           break;
         }
+        case 'ellipse': {
+          assertOnlyKeys(value, [...baseKeys, 'center', 'radiusX', 'radiusY', 'rotationDeg'], 'ellipse');
+          entity = {
+            id, type, layer, ...(color ? { color } : {}),
+            center: requirePoint(value.center, 'center'),
+            radiusX: requirePositive(value.radiusX, 'radiusX'),
+            radiusY: requirePositive(value.radiusY, 'radiusY'),
+            rotationDeg: value.rotationDeg === undefined ? 0 : requireFinite(value.rotationDeg, 'rotationDeg'),
+          };
+          break;
+        }
+        case 'spline': {
+          assertOnlyKeys(value, [...baseKeys, 'points', 'closed'], 'spline');
+          const closed = value.closed === undefined ? false : requireBoolean(value.closed, 'closed');
+          entity = {
+            id, type, layer, ...(color ? { color } : {}),
+            points: normalizePointMap(value.points, 'points', 2),
+            closed,
+          };
+          break;
+        }
         case 'text': {
           assertOnlyKeys(value, [...baseKeys, 'position', 'value', 'height', 'rotationDeg'], 'text');
           entity = {
@@ -724,6 +1100,25 @@ function validateEntity(value: unknown, layers: Map<string, SketchLayer>): { ok:
           };
           break;
         }
+        case 'insert': {
+          if (!options.allowInsert) {
+            throw new SketchInputError('Block definitions cannot contain other block inserts.', 'nested_block');
+          }
+          assertOnlyKeys(value, [...baseKeys, 'blockId', 'position', 'scaleX', 'scaleY', 'rotationDeg'], 'insert');
+          const blockId = requireString(value.blockId, 'blockId', 128);
+          if (!options.blocks || !options.blocks.has(blockId)) {
+            throw new SketchInputError(`Entity "${id}" references missing block "${blockId}".`);
+          }
+          entity = {
+            id, type, layer, ...(color ? { color } : {}),
+            blockId,
+            position: requirePoint(value.position, 'position'),
+            scaleX: requirePositiveScale(value.scaleX, 'scaleX'),
+            scaleY: requirePositiveScale(value.scaleY, 'scaleY'),
+            rotationDeg: value.rotationDeg === undefined ? 0 : requireFinite(value.rotationDeg, 'rotationDeg'),
+          };
+          break;
+        }
         default:
           throw new SketchInputError(`Unknown entity type "${type}".`, 'unknown_entity_type');
       }
@@ -737,7 +1132,7 @@ function validateEntity(value: unknown, layers: Map<string, SketchLayer>): { ok:
 export function validateSketchDocument(value: unknown): SketchValidationResult {
   try {
     if (!isRecord(value)) throw new SketchInputError('Sketch document must be an object.');
-    assertOnlyKeys(value, ['schema', 'name', 'revision', 'units', 'layers', 'entities', 'nextId'], 'document');
+    assertOnlyKeys(value, ['schema', 'name', 'revision', 'units', 'layers', 'entities', 'blocks', 'nextId'], 'document');
     if (value.schema !== CAD_SKETCH_SCHEMA) throw new SketchInputError(`Unsupported sketch schema "${String(value.schema)}".`);
     const name = requireString(value.name, 'name', 200);
     const revision = requireFinite(value.revision, 'revision');
@@ -773,10 +1168,45 @@ export function validateSketchDocument(value: unknown): SketchValidationResult {
       validatedLayers.push(layer);
     }
 
+    const rawBlocks = value.blocks === undefined ? [] : value.blocks;
+    if (!Array.isArray(rawBlocks)) throw new SketchInputError('blocks must be an array.');
+    if (rawBlocks.length > 500) throw new SketchInputError('blocks has too many definitions.');
+    const blockIds = new Set<string>();
+    const blockNames = new Set<string>();
+    const validatedBlocks: SketchBlockDefinition[] = [];
+    for (let index = 0; index < rawBlocks.length; index += 1) {
+      const raw = rawBlocks[index];
+      if (!isRecord(raw)) throw new SketchInputError(`blocks[${index}] must be an object.`);
+      assertOnlyKeys(raw, ['id', 'name', 'entities'], `blocks[${index}]`);
+      const blockId = requireString(raw.id, `blocks[${index}].id`, 128);
+      if (blockIds.has(blockId)) throw new SketchInputError(`Duplicate block id "${blockId}".`);
+      const blockName = requireString(raw.name, `blocks[${index}].name`, 64);
+      if (blockNames.has(blockName.toLowerCase())) throw new SketchInputError(`Duplicate block name "${blockName}".`);
+      if (!Array.isArray(raw.entities) || raw.entities.length === 0) {
+        throw new SketchInputError(`blocks[${index}].entities must contain at least one entity.`);
+      }
+      if (raw.entities.length > 2000) throw new SketchInputError(`blocks[${index}].entities has too many entities.`);
+      const childIds = new Set<string>();
+      const childEntities: BlockEntity[] = [];
+      for (let childIndex = 0; childIndex < raw.entities.length; childIndex += 1) {
+        const result = validateEntity(raw.entities[childIndex], layers, { allowInsert: false });
+        if (!result.ok) throw new SketchInputError(`blocks[${index}].entities[${childIndex}]: ${result.error}`);
+        if (result.entity.type === 'insert') throw new SketchInputError(`blocks[${index}] cannot contain block inserts.`);
+        if (childIds.has(result.entity.id)) {
+          throw new SketchInputError(`Duplicate entity id "${result.entity.id}" in block "${blockName}".`);
+        }
+        childIds.add(result.entity.id);
+        childEntities.push(result.entity as BlockEntity);
+      }
+      blockIds.add(blockId);
+      blockNames.add(blockName.toLowerCase());
+      validatedBlocks.push({ id: blockId, name: blockName, entities: childEntities });
+    }
+
     const entityIds = new Set<string>();
     const validatedEntities: SketchEntity[] = [];
     for (let index = 0; index < value.entities.length; index += 1) {
-      const result = validateEntity(value.entities[index], layers);
+      const result = validateEntity(value.entities[index], layers, { blocks: blockIds, allowInsert: true });
       if (!result.ok) throw new SketchInputError(`entities[${index}]: ${result.error}`);
       if (entityIds.has(result.entity.id)) throw new SketchInputError(`Duplicate entity id "${result.entity.id}".`);
       entityIds.add(result.entity.id);
@@ -792,6 +1222,7 @@ export function validateSketchDocument(value: unknown): SketchValidationResult {
         units: CAD_SKETCH_UNITS,
         layers: validatedLayers,
         entities: validatedEntities,
+        blocks: validatedBlocks,
         nextId,
       },
     };
@@ -865,6 +1296,82 @@ export function arcPoint(center: Point, radius: number, angleDeg: number): Point
   return { x: center.x + radius * Math.cos(angle), y: center.y + radius * Math.sin(angle) };
 }
 
+/** Sample a rotated ellipse as a closed polyline of points (last point repeats the first). */
+export function sampleEllipse(
+  center: Point,
+  radiusX: number,
+  radiusY: number,
+  rotationDeg = 0,
+  segments = 64,
+): Point[] {
+  const count = Math.max(8, Math.min(360, Math.round(segments)));
+  const rotation = (rotationDeg * Math.PI) / 180;
+  const cosR = Math.cos(rotation);
+  const sinR = Math.sin(rotation);
+  const points: Point[] = [];
+  for (let index = 0; index <= count; index += 1) {
+    const angle = (index / count) * Math.PI * 2;
+    const localX = radiusX * Math.cos(angle);
+    const localY = radiusY * Math.sin(angle);
+    points.push({
+      x: center.x + localX * cosR - localY * sinR,
+      y: center.y + localX * sinR + localY * cosR,
+    });
+  }
+  return points;
+}
+
+export function ellipsePolyline(entity: EllipseEntity, segments = 64): Point[] {
+  return sampleEllipse(entity.center, entity.radiusX, entity.radiusY, entity.rotationDeg ?? 0, segments);
+}
+
+function catmullRomPoint(p0: Point, p1: Point, p2: Point, p3: Point, t: number): Point {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  return {
+    x: 0.5 * ((2 * p1.x) + (-p0.x + p2.x) * t + (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * t2 + (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * t3),
+    y: 0.5 * ((2 * p1.y) + (-p0.y + p2.y) * t + (2 * p0.y - 5 * p1.y + 4 * p2.y - p3.y) * t2 + (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * t3),
+  };
+}
+
+/** Sample a Catmull-Rom curve through the given interpolation points. */
+export function sampleSpline(
+  points: readonly Point[],
+  closed = false,
+  samplesPerSegment = 16,
+): Point[] {
+  if (points.length === 0) return [];
+  if (points.length === 1) return [{ ...points[0] }];
+  const samples = Math.max(2, Math.min(64, Math.round(samplesPerSegment)));
+  const count = points.length;
+  const segmentCount = closed ? count : count - 1;
+  const at = (index: number): Point => {
+    if (closed) {
+      const wrapped = ((index % count) + count) % count;
+      return points[wrapped];
+    }
+    if (index < 0) return points[0];
+    if (index >= count) return points[count - 1];
+    return points[index];
+  };
+  const result: Point[] = [];
+  for (let segment = 0; segment < segmentCount; segment += 1) {
+    const p0 = at(segment - 1);
+    const p1 = at(segment);
+    const p2 = at(segment + 1);
+    const p3 = at(segment + 2);
+    for (let step = 0; step < samples; step += 1) {
+      result.push(catmullRomPoint(p0, p1, p2, p3, step / samples));
+    }
+  }
+  result.push(closed ? { ...points[0] } : { ...points[count - 1] });
+  return result;
+}
+
+export function splinePoints(entity: SplineEntity, samplesPerSegment = 16): Point[] {
+  return sampleSpline(entity.points, entity.closed ?? false, samplesPerSegment);
+}
+
 function dimensionGeometry(entity: DimensionEntity): { offsetStart: Point; offsetEnd: Point; labelPoint: Point } {
   const dx = entity.end.x - entity.start.x;
   const dy = entity.end.y - entity.start.y;
@@ -883,7 +1390,7 @@ function dimensionGeometry(entity: DimensionEntity): { offsetStart: Point; offse
   };
 }
 
-export function entityBounds(entity: SketchEntity): Bounds {
+export function entityBounds(entity: SketchEntity, doc?: CadSketchDocument): Bounds {
   const bounds = emptyBounds();
   switch (entity.type) {
     case 'line':
@@ -912,6 +1419,19 @@ export function entityBounds(entity: SketchEntity): Bounds {
       }
       break;
     }
+    case 'ellipse': {
+      const rotation = ((entity.rotationDeg ?? 0) * Math.PI) / 180;
+      const cosR = Math.cos(rotation);
+      const sinR = Math.sin(rotation);
+      const halfX = Math.hypot(entity.radiusX * cosR, entity.radiusY * sinR);
+      const halfY = Math.hypot(entity.radiusX * sinR, entity.radiusY * cosR);
+      includePoint(bounds, { x: entity.center.x - halfX, y: entity.center.y - halfY });
+      includePoint(bounds, { x: entity.center.x + halfX, y: entity.center.y + halfY });
+      break;
+    }
+    case 'spline':
+      for (const point of splinePoints(entity, 8)) includePoint(bounds, point);
+      break;
     case 'text': {
       const width = Math.max(entity.height * 0.6, entity.value.length * entity.height * 0.6);
       const rotation = ((entity.rotationDeg ?? 0) * Math.PI) / 180;
@@ -938,6 +1458,19 @@ export function entityBounds(entity: SketchEntity): Bounds {
       includePoint(bounds, geometry.offsetEnd);
       break;
     }
+    case 'insert': {
+      const children = doc ? insertWorldEntities(doc, entity) : [];
+      if (children.length === 0) {
+        includePoint(bounds, entity.position);
+      } else {
+        for (const child of children) {
+          const childBox = entityBounds(child, doc);
+          includePoint(bounds, { x: childBox.minX, y: childBox.minY });
+          includePoint(bounds, { x: childBox.maxX, y: childBox.maxY });
+        }
+      }
+      break;
+    }
   }
   return finishBounds(bounds);
 }
@@ -946,7 +1479,7 @@ export function documentBounds(doc: CadSketchDocument): Bounds | null {
   if (doc.entities.length === 0) return null;
   const bounds = emptyBounds();
   for (const entity of doc.entities) {
-    const entityBox = entityBounds(entity);
+    const entityBox = entityBounds(entity, doc);
     bounds.minX = Math.min(bounds.minX, entityBox.minX);
     bounds.minY = Math.min(bounds.minY, entityBox.minY);
     bounds.maxX = Math.max(bounds.maxX, entityBox.maxX);
@@ -966,8 +1499,8 @@ function polygonArea(points: Point[]): number {
   return Math.abs(twice) / 2;
 }
 
-export function measureEntity(entity: SketchEntity): EntityMeasure {
-  const bounds = entityBounds(entity);
+export function measureEntity(entity: SketchEntity, doc?: CadSketchDocument): EntityMeasure {
+  const bounds = entityBounds(entity, doc);
   let length = 0;
   let area = 0;
   switch (entity.type) {
@@ -999,11 +1532,38 @@ export function measureEntity(entity: SketchEntity): EntityMeasure {
     case 'arc':
       length = entity.radius * ((arcSweepDeg(entity.startAngleDeg, entity.endAngleDeg) * Math.PI) / 180);
       break;
+    case 'ellipse': {
+      const a = Math.max(entity.radiusX, entity.radiusY);
+      const b = Math.min(entity.radiusX, entity.radiusY);
+      length = Math.PI * (3 * (a + b) - Math.sqrt((3 * a + b) * (a + 3 * b)));
+      area = Math.PI * a * b;
+      break;
+    }
+    case 'spline': {
+      const curve = splinePoints(entity);
+      for (let index = 1; index < curve.length; index += 1) {
+        const a = curve[index - 1];
+        const b = curve[index];
+        length += Math.hypot(b.x - a.x, b.y - a.y);
+      }
+      if (entity.closed) area = polygonArea(curve);
+      break;
+    }
     case 'text':
       break;
     case 'dimension':
       length = Math.hypot(entity.end.x - entity.start.x, entity.end.y - entity.start.y);
       break;
+    case 'insert': {
+      if (doc) {
+        for (const child of insertWorldEntities(doc, entity)) {
+          const childMeasure = measureEntity(child, doc);
+          length += childMeasure.length;
+          area += childMeasure.area;
+        }
+      }
+      break;
+    }
   }
   return { length, area, bounds };
 }
@@ -1041,8 +1601,24 @@ function svgColor(entity: SketchEntity, layers: Map<string, SketchLayer>): strin
   return entity.color ?? layers.get(entity.layer)?.color ?? '#00d4ff';
 }
 
+function flattenedEntitiesForExport(doc: CadSketchDocument): SketchEntity[] {
+  const result: SketchEntity[] = [];
+  for (const entity of doc.entities) {
+    if (entity.type === 'insert') {
+      result.push(...insertWorldEntities(doc, entity, {
+        layerOverride: entity.layer,
+        colorOverride: entity.color,
+      }));
+    } else {
+      result.push(entity);
+    }
+  }
+  return result;
+}
+
 export function exportSketchSvg(doc: CadSketchDocument): string {
   const bounds = documentBounds(doc) ?? { minX: 0, minY: 0, maxX: 200, maxY: 120 };
+  const exportEntities = flattenedEntitiesForExport(doc);
   const padding = Math.max(5, Math.max(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY) * 0.08);
   const minX = bounds.minX - padding;
   const maxY = bounds.maxY + padding;
@@ -1060,7 +1636,7 @@ export function exportSketchSvg(doc: CadSketchDocument): string {
 
   for (const layer of doc.layers) {
     if (!layer.visible) continue;
-    const entities = doc.entities.filter((entity) => entity.layer === layer.id);
+    const entities = exportEntities.filter((entity) => entity.layer === layer.id);
     if (entities.length === 0) continue;
     lines.push(`  <g data-layer="${escapeXml(layer.name)}">`);
     for (const entity of entities) {
@@ -1089,6 +1665,16 @@ export function exportSketchSvg(doc: CadSketchDocument): string {
           lines.push(`    <path d="M ${tx(start.x)} ${ty(start.y)} A ${formatNumber(entity.radius)} ${formatNumber(entity.radius)} 0 ${largeArc} 0 ${tx(end.x)} ${ty(end.y)}" ${common} />`);
           break;
         }
+        case 'ellipse': {
+          const points = ellipsePolyline(entity, 72).map((point) => `${tx(point.x)},${ty(point.y)}`).join(' ');
+          lines.push(`    <polygon points="${points}" ${common} />`);
+          break;
+        }
+        case 'spline': {
+          const points = splinePoints(entity).map((point) => `${tx(point.x)},${ty(point.y)}`).join(' ');
+          lines.push(`    <${entity.closed ? 'polygon' : 'polyline'} points="${points}" ${common} />`);
+          break;
+        }
         case 'text': {
           const rotation = -(entity.rotationDeg ?? 0);
           lines.push(`    <text x="${tx(entity.position.x)}" y="${ty(entity.position.y)}" fill="${color}" font-family="monospace" font-size="${formatNumber(entity.height)}" dominant-baseline="text-after-edge" transform="rotate(${formatNumber(rotation)} ${tx(entity.position.x)} ${ty(entity.position.y)})">${escapeXml(entity.value)}</text>`);
@@ -1103,6 +1689,8 @@ export function exportSketchSvg(doc: CadSketchDocument): string {
           lines.push(`    <text x="${tx(geometry.labelPoint.x)}" y="${ty(geometry.labelPoint.y)}" fill="${color}" font-family="monospace" font-size="${formatNumber(Math.max(2.5, entity.offset * 0.12))}">${escapeXml(label)}</text>`);
           break;
         }
+        case 'insert':
+          break;
       }
     }
     lines.push('  </g>');
@@ -1158,6 +1746,7 @@ function dxfNumber(value: number): string {
 
 export function exportSketchDxf(doc: CadSketchDocument): string {
   const bounds = documentBounds(doc) ?? { minX: 0, minY: 0, maxX: 0, maxY: 0 };
+  const exportEntities = flattenedEntitiesForExport(doc);
   const layers = new Map(doc.layers.map((layer) => [layer.id, layer]));
   const layerName = (id: string) => layers.get(id)?.name ?? '0';
   const out: string[] = [];
@@ -1182,8 +1771,9 @@ export function exportSketchDxf(doc: CadSketchDocument): string {
 
   for (const layer of doc.layers) {
     if (!layer.visible) continue;
-    const entities = doc.entities.filter((entity) => entity.layer === layer.id);
+    const entities = exportEntities.filter((entity) => entity.layer === layer.id);
     for (const entity of entities) {
+      if (entity.type === 'insert') continue;
       const base = [dxfPair(0, ''), dxfPair(8, layerName(entity.layer))];
       if (entity.color) base.push(dxfPair(62, hexToAci(entity.color)));
       switch (entity.type) {
@@ -1226,6 +1816,43 @@ export function exportSketchDxf(doc: CadSketchDocument): string {
             dxfPair(51, dxfNumber(entity.endAngleDeg)),
           );
           break;
+        case 'ellipse': {
+          const major = Math.max(entity.radiusX, entity.radiusY);
+          const minor = Math.min(entity.radiusX, entity.radiusY);
+          const angleDeg = (entity.rotationDeg ?? 0) + (entity.radiusY > entity.radiusX ? 90 : 0);
+          const angle = (angleDeg * Math.PI) / 180;
+          out.push(
+            dxfPair(0, 'ELLIPSE'), ...base.slice(1),
+            dxfPair(10, dxfNumber(entity.center.x)), dxfPair(20, dxfNumber(entity.center.y)), dxfPair(30, 0),
+            dxfPair(11, dxfNumber(major * Math.cos(angle))), dxfPair(21, dxfNumber(major * Math.sin(angle))), dxfPair(31, 0),
+            dxfPair(40, dxfNumber(minor / major)),
+            dxfPair(41, 0), dxfPair(42, dxfNumber(Math.PI * 2)),
+          );
+          break;
+        }
+        case 'spline': {
+          const control = entity.points;
+          const degree = Math.min(3, Math.max(1, control.length - 1));
+          const knots: number[] = [];
+          for (let index = 0; index <= degree; index += 1) knots.push(0);
+          for (let index = 0; index < control.length - degree - 1; index += 1) knots.push(index + 1);
+          for (let index = 0; index <= degree; index += 1) knots.push(control.length - degree);
+          out.push(
+            dxfPair(0, 'SPLINE'), ...base.slice(1),
+            dxfPair(100, 'AcDbSpline'),
+            dxfPair(210, 0), dxfPair(220, 0), dxfPair(230, 1),
+            dxfPair(70, (entity.closed ? 1 : 0) | 8),
+            dxfPair(71, degree),
+            dxfPair(72, knots.length),
+            dxfPair(73, control.length),
+            dxfPair(74, 0),
+          );
+          for (const knot of knots) out.push(dxfPair(40, dxfNumber(knot)));
+          for (const point of control) {
+            out.push(dxfPair(10, dxfNumber(point.x)), dxfPair(20, dxfNumber(point.y)), dxfPair(30, 0));
+          }
+          break;
+        }
         case 'text':
           out.push(
             dxfPair(0, 'TEXT'), ...base.slice(1),
@@ -1441,6 +2068,78 @@ export function importSketchDxf(dxf: string): CadSketchDocument {
         entity = {
           id: nextEntityId(doc),
           type: 'polyline',
+          layer,
+          ...(color ? { color } : {}),
+          points,
+          closed,
+        };
+      }
+    } else if (type === 'ELLIPSE') {
+      const center = { x: numberValue(data, 10, 0), y: numberValue(data, 20, 0) };
+      const majorX = numberValue(data, 11, 1);
+      const majorY = numberValue(data, 21, 0);
+      const ratio = numberValue(data, 40, 1);
+      const major = Math.hypot(majorX, majorY);
+      if (major > 0 && ratio > 0) {
+        const minor = major * ratio;
+        const rotationDeg = (Math.atan2(majorY, majorX) * 180) / Math.PI;
+        const start = numberValue(data, 41, 0);
+        const end = numberValue(data, 42, Math.PI * 2);
+        const span = end - start;
+        if (Math.abs(span) >= Math.PI * 2 - 1e-6) {
+          entity = {
+            id: nextEntityId(doc),
+            type: 'ellipse',
+            layer,
+            ...(color ? { color } : {}),
+            center,
+            radiusX: major,
+            radiusY: minor,
+            rotationDeg,
+          };
+        } else if (span > 0) {
+          const steps = Math.max(8, Math.min(180, Math.ceil((span / (Math.PI * 2)) * 96)));
+          const rotation = (rotationDeg * Math.PI) / 180;
+          const cosR = Math.cos(rotation);
+          const sinR = Math.sin(rotation);
+          const points: Point[] = [];
+          for (let index = 0; index <= steps; index += 1) {
+            const angle = start + (span * index) / steps;
+            const localX = major * Math.cos(angle);
+            const localY = minor * Math.sin(angle);
+            points.push({
+              x: center.x + localX * cosR - localY * sinR,
+              y: center.y + localX * sinR + localY * cosR,
+            });
+          }
+          if (points.length >= 2) {
+            entity = {
+              id: nextEntityId(doc),
+              type: 'polyline',
+              layer,
+              ...(color ? { color } : {}),
+              points,
+              closed: false,
+            };
+          }
+        }
+      }
+    } else if (type === 'SPLINE') {
+      const xs = data.filter((pair) => pair.code === 10).map((pair) => Number(pair.value.trim()));
+      const ys = data.filter((pair) => pair.code === 20).map((pair) => Number(pair.value.trim()));
+      const count = Math.min(xs.length, ys.length);
+      const points: Point[] = [];
+      for (let index = 0; index < count; index += 1) {
+        if (Number.isFinite(xs[index]) && Number.isFinite(ys[index])) {
+          points.push({ x: xs[index], y: ys[index] });
+        }
+      }
+      if (points.length >= 2) {
+        const flags = data.filter((pair) => pair.code === 70).map((pair) => Number(pair.value.trim()));
+        const closed = flags.some((flag) => Number.isFinite(flag) && (Math.abs(flag) & 1) === 1);
+        entity = {
+          id: nextEntityId(doc),
+          type: 'spline',
           layer,
           ...(color ? { color } : {}),
           points,

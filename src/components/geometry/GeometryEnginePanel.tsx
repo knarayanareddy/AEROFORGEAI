@@ -6,12 +6,17 @@ import { AlertTriangle, Box, CheckCircle, ChevronRight, Layers, RefreshCw } from
 import { ProvenanceChip } from '@aeroforge-provenance';
 import { jobServiceAuthHeaders } from '../../lib/jobService';
 import { CADArtifactViewer } from '../cad/CADArtifactViewer';
+import { CADPartPreview } from '../cad/CADPartPreview';
+import { designFromWireRequest } from '../../lib/cadPartDesign';
 import {
   arcPoint,
   arcSweepDeg,
   documentBounds,
+  ellipsePolyline,
   formatNumber,
+  insertWorldEntities,
   rectangleCorners,
+  splinePoints,
   validateSketchDocument,
   type CadSketchDocument,
   type SketchEntity,
@@ -136,10 +141,10 @@ function SketchPreview({ doc }: { doc: CadSketchDocument }) {
   const ty = (y: number) => viewH - (y - minY);
   const layers = new Map(doc.layers.map((layer) => [layer.id, layer]));
 
-  const renderEntity = (entity: SketchEntity): React.ReactNode => {
+  const renderEntity = (entity: SketchEntity, inheritedColor?: string, skipLayerCheck = false): React.ReactNode => {
     const layer = layers.get(entity.layer);
-    if (!layer || !layer.visible) return null;
-    const color = entity.color ?? layer.color;
+    if (!skipLayerCheck && (!layer || !layer.visible)) return null;
+    const color = entity.color ?? inheritedColor ?? layer?.color ?? '#00d4ff';
     const common = { fill: 'none', stroke: color, strokeWidth: Math.max(viewW, viewH) * 0.003 };
     switch (entity.type) {
       case 'line':
@@ -162,6 +167,16 @@ function SketchPreview({ doc }: { doc: CadSketchDocument }) {
         }
         return <polyline points={points.join(' ')} {...common} />;
       }
+      case 'ellipse': {
+        const points = ellipsePolyline(entity, 72).map((point) => `${formatNumber(tx(point.x), 3)},${formatNumber(ty(point.y), 3)}`).join(' ');
+        return <polygon points={points} {...common} />;
+      }
+      case 'spline': {
+        const points = splinePoints(entity).map((point) => `${formatNumber(tx(point.x), 3)},${formatNumber(ty(point.y), 3)}`).join(' ');
+        return entity.closed
+          ? <polygon points={points} {...common} />
+          : <polyline points={points} {...common} />;
+      }
       case 'text':
         return (
           <text
@@ -174,6 +189,16 @@ function SketchPreview({ doc }: { doc: CadSketchDocument }) {
             {entity.value}
           </text>
         );
+      case 'insert': {
+        const children = insertWorldEntities(doc, entity, { colorOverride: entity.color });
+        return (
+          <g data-insert-id={entity.id} data-block-id={entity.blockId}>
+            {children.map((child) => (
+              <React.Fragment key={`${entity.id}-${child.id}`}>{renderEntity(child, color, true)}</React.Fragment>
+            ))}
+          </g>
+        );
+      }
       case 'dimension': {
         const dx = entity.end.x - entity.start.x;
         const dy = entity.end.y - entity.start.y;
@@ -332,6 +357,11 @@ const GeometryEnginePanel: React.FC<GeometryEnginePanelProps> = ({ onOpenStudio 
     return { entityCount: sketch.entities.length, layerCount: sketch.layers.length, visibleLayers, bounds: box, entitySummary };
   }, [sketch]);
 
+  const rawJobRequest = latestJob?.request as { template?: unknown; parameters?: unknown } | undefined;
+  const partDesign = rawJobRequest
+    ? designFromWireRequest(rawJobRequest.template, rawJobRequest.parameters)
+    : null;
+
   const renderGate = (label: string, loadable: Loadable<{ passed: boolean }>, testId: string, children?: React.ReactNode) => {
     if (loadable.state === 'idle') return null;
     if (loadable.state === 'missing') {
@@ -446,17 +476,25 @@ const GeometryEnginePanel: React.FC<GeometryEnginePanelProps> = ({ onOpenStudio 
                 </div>
               )}
 
-              {stl && (
+              {partDesign ? (
+                <div className="space-y-1" data-testid="geometry-part-preview">
+                  <CADPartPreview
+                    design={partDesign}
+                    stlTriangles={partDesign.template === 'mounting-bracket-3d' ? stl?.triangles ?? null : null}
+                    stlLabel={stl ? `part.stl ${stl.format}` : 'part.stl'}
+                  />
+                </div>
+              ) : stl ? (
                 <div className="space-y-1">
                   <CADArtifactViewer triangles={stl.triangles} label={`part.stl ${stl.format}`} />
                 </div>
-              )}
+              ) : null}
               {stlError && (
                 <div className="text-xs" style={{ color: '#ffd27a' }} data-testid="geometry-stl-error">
                   STL preview unavailable: {stlError}
                 </div>
               )}
-              {!stl && !stlError && faces.state === 'loaded' && faces.value.dimension === 2 && (
+              {!partDesign && !stl && !stlError && faces.state === 'loaded' && faces.value.dimension === 2 && (
                 <div className="text-xs" style={{ color: '#7688a6', fontSize: 10 }}>
                   2-D template: the manifest has no STL; use the sketch/mesh artifacts in Export.
                 </div>

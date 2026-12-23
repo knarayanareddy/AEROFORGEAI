@@ -16,6 +16,13 @@ describe('CAD Studio panel', () => {
       'cad-studio-tool-line',
       'cad-studio-tool-rectangle',
       'cad-studio-tool-circle',
+      'cad-studio-tool-ellipse',
+      'cad-studio-tool-spline',
+      'cad-studio-object-snap',
+      'cad-studio-blocks',
+      'cad-studio-block-name',
+      'cad-studio-block-create',
+      'cad-studio-block-count',
       'cad-studio-undo',
       'cad-studio-redo',
       'cad-studio-command',
@@ -42,5 +49,8 @@ describe('CAD Studio panel', () => {
     expect(text).toContain('Formats: DXF, SVG, JSON');
     expect(text).toContain('No DWG or STEP editing');
     expect(text).toContain('0 entities · 1 layers');
+    expect(text).toContain('Blocks');
+    expect(text).toContain('Select entities, name a block, and create a reusable definition.');
+    expect(text).toContain('DXF export flattens inserts');
   });
 });
