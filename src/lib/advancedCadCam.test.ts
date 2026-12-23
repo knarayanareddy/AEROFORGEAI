@@ -148,6 +148,22 @@ describe('advanced CAD/CAM request helpers', () => {
     expect(isServerEngineJobV1(indexedFive)).toBe(true);
   });
 
+  it('ships visible sample defaults for torus, hole, mates, turning allowance, and surface options', () => {
+    const generalJson = JSON.stringify(SAMPLE_GENERAL_PARAMETERS);
+    expect(generalJson).toContain('"torus"');
+    expect(generalJson).toContain('"hole"');
+    expect(validateAdvancedTemplateParameters('general-3d', SAMPLE_GENERAL_PARAMETERS)).toBeNull();
+    const assemblyJson = JSON.stringify(SAMPLE_ASSEMBLY_PARAMETERS);
+    expect(assemblyJson).toContain('"mates"');
+    expect(assemblyJson).toContain('"coincident"');
+    expect(validateAdvancedTemplateParameters('assembly-3d', SAMPLE_ASSEMBLY_PARAMETERS)).toBeNull();
+    expect(JSON.stringify(SAMPLE_TURNING_PARAMETERS)).toContain('"finish_allowance_mm"');
+    expect(validateProcessParameters('turning', SAMPLE_TURNING_PARAMETERS)).toBeNull();
+    expect(JSON.stringify(SAMPLE_SURFACE_PARAMETERS)).toContain('"direction"');
+    expect(JSON.stringify(SAMPLE_SURFACE_PARAMETERS)).toContain('"tool_type"');
+    expect(validateProcessParameters('surface_3d', SAMPLE_SURFACE_PARAMETERS)).toBeNull();
+  });
+
   it('validates base64 STEP data and bytes', () => {
     const encoded = bytesToBase64(SAMPLE_STEP_BYTES);
     expect(validateStepBase64(encoded)).toBeNull();

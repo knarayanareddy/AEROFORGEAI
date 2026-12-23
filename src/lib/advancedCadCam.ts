@@ -1315,7 +1315,18 @@ export const SAMPLE_GENERAL_PARAMETERS: Record<string, unknown> = {
       type: 'box',
       length_m: 0.04,
       width_m: 0.02,
-      height_m: 0.004,
+      height_m: 0.006,
+    },
+    {
+      type: 'torus',
+      major_radius_m: 0.012,
+      minor_radius_m: 0.0025,
+    },
+    {
+      type: 'hole',
+      diameter_m: 0.005,
+      position_m: [0, 0, 0.003],
+      through: true,
     },
   ],
 };
@@ -1334,6 +1345,15 @@ export const SAMPLE_ASSEMBLY_PARAMETERS: Record<string, unknown> = {
       translation_m: [0.01, 0, 0],
     },
   ],
+  mates: [
+    {
+      type: 'coincident',
+      component: 'right',
+      target: 'left',
+      component_point_m: [-0.01, 0, 0],
+      target_point_m: [0.01, 0, 0],
+    },
+  ],
 };
 
 export const SAMPLE_SURFACE_PARAMETERS: Record<string, unknown> = {
@@ -1346,6 +1366,8 @@ export const SAMPLE_SURFACE_PARAMETERS: Record<string, unknown> = {
       [-2, 0, 2],
     ],
   },
+  direction: 'y',
+  tool_type: 'ball_end_mill',
   tool_diameter_mm: 2,
   stepover_mm: 1,
   spindle_rpm: 8000,
@@ -1362,6 +1384,7 @@ export const SAMPLE_TURNING_PARAMETERS: Record<string, unknown> = {
   feed_mm_per_rev: 0.2,
   spindle_rpm: 2000,
   depth_of_cut_mm: 5,
+  finish_allowance_mm: 0.5,
 };
 
 export const SAMPLE_INDEXED_PARAMETERS: Record<string, unknown> = {
