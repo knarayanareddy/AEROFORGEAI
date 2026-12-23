@@ -45,6 +45,20 @@ BRACKET_REQUEST = {
     },
 }
 BRACKET_BODY = {"engine": "cad-parametric", "request": BRACKET_REQUEST}
+FLANGE_REQUEST = {
+    "schema": "aeroforge.cad-request.v1",
+    "template": "flange-3d",
+    "units": "m",
+    "parameters": {
+        "outer_diameter_m": 0.12,
+        "thickness_m": 0.008,
+        "bore_diameter_m": 0.04,
+        "bolt_circle_diameter_m": 0.09,
+        "bolt_hole_diameter_m": 0.008,
+        "bolt_hole_count": 6,
+    },
+}
+FLANGE_BODY = {"engine": "cad-parametric", "request": FLANGE_REQUEST}
 
 
 def key_for(body: dict[str, object]) -> str:
@@ -191,12 +205,18 @@ class LocalCadJobTests(unittest.TestCase):
                             "geometry-qa.json",
                             "wedge.msh",
                             "mesh-gate.json",
+                            "wedge.gcode",
+                            "cam-plan.json",
                         },
                         expected_template="wedge-2d",
                     )
                     self.assertTrue(wedge["wedge.step"].startswith(b"ISO-10303-21"))
                     self.assertTrue(wedge["wedge.msh"].lstrip().startswith(b"$MeshFormat"))
                     self.assertEqual(json.loads(wedge["faces.json"])["schema"], "aeroforge.geometry.v2")
+                    self.assertTrue(wedge["wedge.gcode"].startswith(b"%\n(AEROFORGE CAM"))
+                    wedge_cam = json.loads(wedge["cam-plan.json"])
+                    self.assertEqual(wedge_cam["schema"], "aeroforge.cam-plan.v1")
+                    self.assertTrue(wedge_cam["passed"])
 
                     bracket = self._run_cad_job(
                         client,
@@ -204,16 +224,78 @@ class LocalCadJobTests(unittest.TestCase):
                         required_artifacts={
                             "part.step",
                             "part.stl",
+                            "drawing.svg",
+                            "drawing.dxf",
+                            "drawing.pdf",
+                            "drawing.json",
                             "faces.json",
                             "geometry-qa.json",
                             "part.msh",
                             "mesh-gate.json",
+                            "part.gcode",
+                            "cam-plan.json",
                         },
                         expected_template="mounting-bracket-3d",
                     )
                     self.assertTrue(bracket["part.step"].startswith(b"ISO-10303-21"))
                     self.assertGreater(len(bracket["part.stl"]), 0)
                     self.assertTrue(bracket["part.msh"].lstrip().startswith(b"$MeshFormat"))
+                    self.assertIn(b"T2 M6", bracket["part.gcode"])
+                    self.assertIn(b"T1 M6", bracket["part.gcode"])
+                    bracket_cam = json.loads(bracket["cam-plan.json"])
+                    self.assertEqual(bracket_cam["schema"], "aeroforge.cam-plan.v1")
+                    self.assertTrue(bracket_cam["passed"])
+                    self.assertEqual(len(bracket_cam["operations"][0]["holes"]), 4)
+                    self.assertTrue(bracket["drawing.pdf"].startswith(b"%PDF"))
+                    bracket_manifest = json.loads(bracket["manifest.json"])
+                    self.assertEqual(bracket_manifest["drawing"]["sheet"], "drawing.pdf")
+
+    def test_local_flange_job_runs_end_to_end_with_drawing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(
+                os.environ,
+                {"SU2_BIN": "/nonexistent/SU2_CFD", "AEROFORGE_SU2_TIMEOUT": "60"},
+                clear=False,
+            ):
+                os.environ.pop("AEROFORGE_PYTHON", None)
+                app = create_app(
+                    data_dir=Path(tmp), token=TOKEN, runner_enabled=True
+                )
+                with TestClient(app) as client:
+                    flange = self._run_cad_job(
+                        client,
+                        FLANGE_BODY,
+                        required_artifacts={
+                            "flange.step",
+                            "flange.stl",
+                            "drawing.svg",
+                            "drawing.dxf",
+                            "drawing.pdf",
+                            "drawing.json",
+                            "faces.json",
+                            "geometry-qa.json",
+                            "flange.msh",
+                            "mesh-gate.json",
+                            "flange.gcode",
+                            "cam-plan.json",
+                        },
+                        expected_template="flange-3d",
+                    )
+                    self.assertTrue(flange["flange.step"].startswith(b"ISO-10303-21"))
+                    self.assertGreater(len(flange["flange.stl"]), 0)
+                    self.assertTrue(flange["flange.msh"].lstrip().startswith(b"$MeshFormat"))
+                    self.assertTrue(flange["flange.gcode"].startswith(b"%\n(AEROFORGE CAM"))
+                    self.assertTrue(flange["drawing.pdf"].startswith(b"%PDF"))
+                    self.assertIn(b"flange-3d", flange["flange.gcode"])
+                    manifest = json.loads(flange["manifest.json"])
+                    self.assertEqual(manifest["drawing"]["passed"], True)
+                    self.assertEqual(manifest["drawing"]["sheet"], "drawing.pdf")
+                    self.assertFalse(manifest["drawing"]["dwg_supported"])
+                    flange_cam = json.loads(flange["cam-plan.json"])
+                    self.assertEqual(
+                        [operation["id"] for operation in flange_cam["operations"]],
+                        ["drill_bolt_holes", "pocket_center_bore", "profile_outer"],
+                    )
 
     def test_invalid_cad_request_and_unknown_engine_are_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

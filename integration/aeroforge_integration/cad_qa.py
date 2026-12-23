@@ -108,6 +108,9 @@ def verify_step_artifact(
         "face_count": len(built_shape.Faces()),
         "edge_count": len(built_shape.Edges()),
     }
+    expected_solid_count = int(
+        expected.get("solid_count", 1 if expected["dimension"] == 3 else 0)
+    )
     checks: dict[str, bool] = {
         "built_shape_valid": bool(built_shape.isValid()),
         "step_nonempty": bool(step_exists and step_bytes > 0),
@@ -121,32 +124,46 @@ def verify_step_artifact(
         except Exception as exc:  # noqa: BLE001 - record any STEP import failure as QA failure
             reimport_error = f"{type(exc).__name__}: {exc}"[:512]
 
-    reimport_valid = bool(reimported is not None and reimported.isValid())
-    checks["reimport_valid"] = reimport_valid
-
-    actual_bounds = shape_bounds(reimported) if reimported is not None else None
-    actual_area = float(reimported.Area()) if reimported is not None else None
+    reimport_valid = False
+    actual_bounds = None
+    actual_area: float | None = None
     actual_volume: float | None = None
-    if reimported is not None and expected["dimension"] == 3:
+    actual_counts = None
+    if reimported is not None:
         try:
-            actual_volume = float(reimported.Volume())
-        except Exception:  # noqa: BLE001 - a non-solid cannot satisfy volume QA
+            reimport_valid = bool(reimported.isValid())
+            actual_bounds = shape_bounds(reimported)
+            actual_area = float(reimported.Area())
+            if expected["dimension"] == 3:
+                try:
+                    actual_volume = float(reimported.Volume())
+                except Exception:  # noqa: BLE001 - a non-solid cannot satisfy volume QA
+                    actual_volume = None
+            actual_counts = {
+                "solid_count": len(reimported.Solids()),
+                "face_count": len(reimported.Faces()),
+                "edge_count": len(reimported.Edges()),
+            }
+        except Exception as exc:  # noqa: BLE001 - record any reimport inspection failure as QA failure
+            reimport_error = f"{type(exc).__name__}: {exc}"[:512]
+            reimport_valid = False
+            reimported = None
+            actual_bounds = None
+            actual_area = None
             actual_volume = None
-    actual_counts = (
-        {
-            "solid_count": len(reimported.Solids()),
-            "face_count": len(reimported.Faces()),
-            "edge_count": len(reimported.Edges()),
-        }
-        if reimported is not None
-        else None
-    )
+            actual_counts = None
+    checks["reimport_valid"] = reimport_valid
 
     checks["bounds_match"] = bool(
         actual_bounds is not None and _bounds_match(actual_bounds, expected_bounds, bbox_tol)
     )
     checks["entity_counts_match"] = bool(
         actual_counts is not None and actual_counts == built_counts
+    )
+    checks["solid_count_match"] = bool(
+        built_counts["solid_count"] == expected_solid_count
+        and actual_counts is not None
+        and actual_counts["solid_count"] == expected_solid_count
     )
     checks["area_match"] = bool(
         actual_area is not None
@@ -184,7 +201,12 @@ def verify_step_artifact(
         if tagged_count != len(built_entities[entity_type]):
             checks["tags_cover_all_entities"] = False
         if reimported is not None:
-            actual_entities[entity_type] = describe_shape_entities(reimported, entity_type)
+            try:
+                actual_entities[entity_type] = describe_shape_entities(
+                    reimported, entity_type
+                )
+            except Exception:  # noqa: BLE001 - failed entity inspection is a QA failure
+                actual_entities[entity_type] = []
 
     matched_tags: dict[str, list[dict[str, Any]]] = {name: [] for name in expected["tags"]}
     used: dict[str, set[int]] = {entity_type: set() for entity_type in expected_types}
@@ -238,7 +260,7 @@ def verify_step_artifact(
             "bounds_m": expected_bounds,
             "area_m2": expected_area,
             "volume_m3": expected_volume,
-            "solid_count": built_counts["solid_count"],
+            "solid_count": expected_solid_count,
             "face_count": built_counts["face_count"],
             "edge_count": built_counts["edge_count"],
         },
@@ -258,7 +280,7 @@ def verify_step_artifact(
         },
         "limitations": [
             "STEP re-import QA verifies geometric consistency and stable tagged entities; it is not certification-grade translator validation.",
-            "Only approved parametric templates are supported; arbitrary STEP import, model repair, and general feature-tree CAD are not implemented.",
+            "Only approved templates are supported; model repair and fully arbitrary unconstrained CAD are not implemented.",
         ],
     }
     if template is not None:

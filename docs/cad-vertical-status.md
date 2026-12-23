@@ -14,10 +14,10 @@ general-purpose CAD.
 
 ## Implemented in this branch
 
-- **Typed CAD contract**: schema `aeroforge.cad-request.v1` for two
-  deterministic templates: `wedge-2d` and `mounting-bracket-3d`. Unknown
-  fields, non-finite values, and out-of-range or inconsistent dimensions fail
-  closed.
+- **Typed CAD contract**: schema `aeroforge.cad-request.v1` for six
+  deterministic templates: `wedge-2d`, `mounting-bracket-3d`, `flange-3d`,
+  `general-3d`, `step-import-3d`, and `assembly-3d`. Unknown fields, non-finite
+  values, and out-of-range or inconsistent dimensions fail closed.
 - **Parametric builders**: real CadQuery geometry for the 2-D verification
   wedge and a 3-D mounting bracket with through-holes and corner fillets. Each
   build returns expected dimensions and stable tag descriptors.
@@ -86,6 +86,14 @@ general-purpose CAD.
   `wedge.step` reported `hash verified` and the artifact bytes matched the job
   manifest. The bracket job listed `part.step`, `part.stl`, `part.msh`,
   `faces.json`, `geometry-qa.json`, and `mesh-gate.json`.
+- Flange template check on 2026-12-23: a 120 mm × 8 mm `flange-3d` with a
+  40 mm center bore and 6 × 8 mm bolt holes passed STEP re-import QA, produced
+  `flange.step`, `flange.stl`, `flange.msh`, and `flange.gcode`, and carried
+  the tags `base_bottom`, `base_top`, `outer_wall`, `center_bore`, and
+  `mounting_holes` (6). CAM produced `drill_bolt_holes`, `pocket_center_bore`,
+  and `profile_outer` with one tool change per tool. Focused tests passed in
+  the sandbox; full CI and browser interaction for the new fields were not run
+  in this pass.
 - CAD Studio / Geometry / Export browser check on 2026-12-22 (production build
   and demo build): the prompt `rectangle 120 x 80 at 10, 20` created one
   rectangle (`applied 1 operation(s)`), persisted `aeroforge.cad.latestSketch.v1`,
@@ -136,6 +144,171 @@ general-purpose CAD.
   supplied, while the demo build keeps the local dev proxy. Deployment steps,
   proxy routing, and gates are in `docs/same-origin-job-service.md`.
 
+## Update 2026-12-23 — independent CAM toolpaths and G-code
+
+- **Pure-Python CAM stage added** (`integration/aeroforge_integration/cam_adapter.py`):
+  it reads the validated CAD request and `faces.json` geometry metadata, checks
+  template/dimension/QA/bounds consistency, and writes a deterministic
+  `cam-plan.json` (`aeroforge.cam-plan.v1`) plus `wedge.gcode` or `part.gcode`.
+  It has no OpenCADStudio dependency and adds no new package.
+- **Template toolpaths**: `wedge-2d` uses a 3 mm end mill outer profile with
+  3 mm maximum stepdown through an assumed 6 mm plate. `mounting-bracket-3d`
+  drills the four mounting holes with a diameter-matched drill, then profiles
+  the rounded outer contour with the 3 mm end mill. The profile tool centre
+  path is offset outward by the 1.5 mm tool radius. G-code is in millimetres;
+  Z=0 is the stock top and cutting depths are negative.
+- **Pipeline publication**: the `cad-parametric` runner publishes
+  `wedge.gcode`/`part.gcode` (`text/x-gcode`) and `cam-plan.json`
+  (`application/json`), and records a `cam` summary in `manifest.json`. A
+  failed CAM check fails the job without publishing a manifest.
+- **Optional per-job CAM settings**: a CAD request can include an optional
+  `cam` object with `stock_thickness_mm`, `tool_diameter_mm`, `feed_mm_min`,
+  `plunge_mm_min`, and `spindle_rpm`. The contract rejects unknown fields,
+  out-of-range values, non-whole spindle speeds, and bracket stock thickness
+  that does not match `thickness_m`. The resolved settings are recorded in
+  `cam-plan.json`, and the CAD Job panel shows optional inputs that leave
+  blank fields at the defaults.
+- **UI**: the CAD Job panel loads and hash-verifies `cam-plan.json` and shows a
+  CAM gate with operation count, tool count, and estimated cut length. The
+  G-code and CAM plan also appear in the existing manifest-declared artifact
+  lists.
+- **Verified locally on 2026-12-23**: `test_cam_adapter.py` (5 tests),
+  `test_cad_runner.py` (6 tests), and `test_local_cad_job.py` (4 tests) passed
+  with the pinned CadQuery/Gmsh environment; focused frontend tests and
+  typecheck passed for the CAD Job panel. Optional CAM override tests were added
+  to the contract, CAM adapter, runner, and frontend request suites. Full GitHub
+  Actions CI for this change has not been run in this workspace. Design,
+  assumptions, settings, and limits: `docs/cam-initial-feature.md`.
+
+## Update 2026-12-23 — `flange-3d` template and flange CAM
+
+- **New `flange-3d` server template** in `cad_templates.py`, with schema
+  parameters `outer_diameter_m`, `thickness_m`, `bore_diameter_m`,
+  `bolt_circle_diameter_m`, `bolt_hole_diameter_m`, and whole-number
+  `bolt_hole_count` (3–12). The contract enforces bore < bolt circle < outer,
+  at least 0.5 mm of web between the bore and bolt holes, at least 0.5 mm of
+  outer edge margin, and at least 0.5 mm between adjacent holes.
+- **Real 3-D geometry**: a cylindrical flange with a through center bore and
+  a circular bolt-hole pattern. STEP re-import QA and tagged faces use
+  `base_bottom`, `base_top`, `outer_wall`, `center_bore`, and
+  `mounting_holes` (one face per bolt hole). Artifact stem is `flange`
+  (`flange.step`, `flange.stl`, `flange.msh`, `flange.gcode`).
+- **Deterministic prompt parser**: a prompt that names a flange and gives an
+  outer diameter and thickness is accepted. Missing bore, bolt-circle diameter,
+  bolt-hole diameter, and count default to 40% of outer diameter, 75%, 8%, and
+  6 holes; defaults are recorded explicitly. Non-flange fields fail closed.
+- **Flange CAM**: `flange-3d` drills the bolt-hole pattern with a
+  diameter-matched drill, clears the center bore with concentric circular
+  `pocket` rings using the end mill, then cuts the outer circular `profile`
+  offset outward by the tool radius. Stock thickness defaults to the flange
+  thickness and must match when overridden. The G-code renderer emits a tool
+  change only when the tool changes, and now handles `pocket` passes.
+- **UI**: the CAD Job panel adds the `flange-3d` template option, millimetre
+  inputs for all six parameters, client-side cross-rule validation, prompt
+  parsing branch, and CAM stock-thickness placeholder. `docs` and the OpenAPI
+  schema are updated.
+- **Verified locally on 2026-12-23**: focused Python contract/intent/CAD/CAM/
+  runner/Gmsh tests and focused frontend Vitest, typecheck, ESLint, production
+  profile/bundle checks, and production build; full CI and browser interaction
+  for the new flange fields are not run in this pass.
+
+## Update 2026-12-23 — advanced CAD, drawings, and CAM
+
+- **General CAD**: added `general-3d` (validated feature tree with box,
+  cylinder, sphere, cone, extrude, revolve, sweep, and loft base features;
+  optional translate/rotate; fillet, chamfer, and shell; boolean
+  union/cut/intersect with inline base tools; 1–24 features),
+  `step-import-3d` (base64 STEP up to 2,000,000 bytes with ISO-10303-21 header
+  check, imported through CadQuery, provenance `STEP_IMPORTED`), and
+  `assembly-3d` (2–12 named components with optional assembly name combined
+  into a multi-solid compound, provenance `CADQUERY_ASSEMBLY_GENERATED`).
+  Assembly metadata in `faces.json` records the assembly name and each
+  component's `name`, `translation_m`, `rotation_deg`, `solid_count`, and
+  `bounds_m`. Stems are `model`, `imported`, and `assembly`; STEP QA checks
+  expected solid count and all faces are tagged `body`. The feature tree is an
+  explicit JSON language, not arbitrary code.
+- **Engineering drawings**: every 3-D job now generates `drawing.svg`,
+  `drawing.dxf`, `drawing.pdf`, and `drawing.json` (`aeroforge.drawing.v1`)
+  from real OpenCASCADE hidden-line projections (front, top, right,
+  isometric) on an A3 sheet with border and title block (A4 sheets and custom
+  title blocks were added in the hardening update below). DXF is R2018 with
+  layers `OUTLINE`, `HIDDEN`, `DIM`, `TITLE`, `BORDER` and native ezdxf
+  `DIMENSION` entities. The manifest includes a `drawing` summary. DWG writing
+  is not implemented (`dwg_supported: false`); `export_dwg` fails closed unless
+  an external converter is configured.
+- **Advanced CAM and machine validation**: `general-3d`, `step-import-3d`, and
+  `assembly-3d` require an explicit `cam.process` (`turning`, `surface_3d`, or
+  `indexed_4_axis`), `cam.process_parameters`, and `cam.machine` profile.
+  Turning is a 2-axis profile plan; `surface_3d` is a 3-axis heightfield raster
+  finish; `indexed_4_axis` is indexed 4-axis drilling (not simultaneous
+  5-axis); `indexed_5_axis` A/C drilling was added in the hardening update
+  below. Fixed templates keep 2.5-D milling and can optionally validate
+  G-code against a machine profile. Validation checks declared travel, rotary,
+  feed, spindle, axis, and tool-change limits only; it is not collision
+  simulation or machine certification. Toolpath bounds are checked against
+  CAD metadata.
+- **UI and defect fixes**: the CAD Job panel now exposes all six templates,
+  JSON feature-tree/assembly input, STEP upload/base64, and advanced CAM
+  process/parameters/machine JSON fields. Geometry selects the real STL
+  artifact for flange/model/imported/assembly jobs. Browser CAM now validates
+  tool types, honors profile targets, fails on stock-bound violations, and
+  clears/fails GRBL multi-tool plans; pocket targets are aligned to supported
+  shapes. Browser DXF import/export includes native linear/aligned DIMENSION
+  entities. Browser CAM remains 2.5-D G0/G1 only; closed-polyline pocket clearing
+  was added in the later parallel hardening pass.
+- **Verified locally on 2026-12-23**: 93 focused Python tests passed across
+  contract, intent, CAD adapter, general CAD, CAM adapter/advanced/general,
+  drawing adapter, Gmsh, runner, local job, and advanced job suites; 86 focused
+  frontend tests passed; `npx tsc --noEmit` and focused ESLint passed. The
+  production PostgreSQL CAD tests compiled but were not run because the test
+  DSN was unset; production profile check, production bundle check, and
+  `npm run build:production` passed. A live local demo browser run submitted
+  `general-3d` with the default feature-tree box and `surface_3d` CAM; it
+  completed with STEP QA (11/11), mesh (432 elements, minimum quality 0.436),
+  CAM (1 operation, 1 tool, 844.2 mm cut length), and published STEP/STL/
+  drawing SVG/DXF/PDF/JSON, mesh, G-code, and CAM plan artifacts. Full CI,
+  real-cluster execution, and production certification remain unverified.
+  `docs/adr-003-advanced-cad-cam.md` records the scope, limits, and remaining
+  gates.
+
+## Update 2026-12-23 — parallel hardening of geometry, drawings, CAM, and DXF
+
+- **Feature tree and assemblies**: added validated `mirror` (`xy`/`xz`/`yz`,
+  optional `keep_original`), `linear_pattern` (normalized direction, spacing,
+  whole count 2–24), and `circular_pattern` (X/Y/Z axis, count 2–24, optional
+  partial angle). Hardened validation against self-intersecting or zero-area
+  polygons, zero-volume solids, and non-intersecting boolean cuts. Assembly
+  metadata now also records overall `bounds_m` and `solid_count`, and
+  multi-solid STEP imports preserve their solid count through QA.
+- **Drawings**: added optional top-level `drawing` request settings
+  (`title`, `drawing_number`, `revision`, `material`, `sheet_size` A3/A4) with
+  strict validation. The drawing adapter supports A3 and A4 landscape layouts,
+  custom title-block rows, and output validation for SVG/PDF/DXF. Runner
+  manifests and `drawing.json` record the resolved title block and sheet size.
+  DWG remains optional through a licensed external converter; no real converter
+  is bundled.
+- **Server CAM**: added `indexed_5_axis` indexed A/C drilling with optional
+  machine `max_c_deg`. G-code validation now parses A and C words, requires a
+  5-axis profile with both rotary limits for 5-axis jobs, and rejects missing
+  or exceeded limits. Existing turning, 3-D surface, indexed 4-axis, and
+  fixed-template CAM remain intact.
+- **Browser CAM and DXF**: closed-polyline pocket clearing now uses inward
+  offset rings with a bounded core fallback and fails closed on self-
+  intersecting, zero-area, or too-small geometry. The browser CAD Job panel
+  exposes drawing settings and indexed 5-axis. Sketch DXF export was rewritten
+  as structurally valid R2000 DXF with native aligned `DIMENSION` entities,
+  blocks, tables, and handles; import rejects malformed files and preserves
+  layers and old-style polylines.
+- **Verified locally on 2026-12-23 after integration**: full Python suite
+  **268 tests OK (29 skipped)**; full frontend suite **588 passed (4 skipped)**;
+  `npm run typecheck`, `npm run lint`, profile check, production build,
+  production bundle check, and static header check passed. Focused tests cover
+  new pattern features, assembly metadata, drawing config and A4 output,
+  indexed 5-axis limits/G-code, browser polygon pockets, and native DXF
+  round-trip with an ezdxf audit. Not verified: real ODA/LibreDWG conversion,
+  production PostgreSQL DSN/worker, real Kubernetes cluster, deployed OIDC
+  same-origin service, physical machining, or collision simulation.
+
 ## Pending or unverified
 
 - The updated CI workflow has not been executed on GitHub Actions for this
@@ -155,21 +328,68 @@ no LLM is called and no model-written code runs.
   authorization are covered by unit and PostgreSQL API tests; a staging browser
   check must follow `docs/same-origin-job-service.md` before claiming external
   CAD jobs work in a deployed environment.
-- OpenCADStudio is not included. Publishing a GPL-3.0 OpenCADStudio bundle would
-  need a separate license and size decision.
+- OpenCADStudio and CADAM are not included. Copying or bundling their GPL-3.0
+  code would need a separate license and size decision; the implemented
+  features are original AeroForge code and use no code from either project.
+- Fixed-template CAM is deterministic 2.5-D milling; the general CAM
+  processes are a 2-axis turning profile, a 3-axis heightfield surface finish,
+  indexed 4-axis drilling, and indexed 5-axis A/C drilling. Indexed 5-axis is
+  positioning for drilling, not simultaneous five-axis contouring. Machine
+  validation checks declared profile limits only; it is not collision
+  simulation or machine certification.
 
 ## Deliberate boundaries
 
-- Templates are deterministic and constrained; this is not arbitrary STEP
-  import, free-form feature trees, assemblies, engineering drawings, GD&T, or
-  tolerance analysis.
-- STEP/DXF/STL are supported for the implemented templates. IGES, BREP, OBJ,
-  glTF, OpenFOAM, VTK, and PDF remain unsupported.
+- General CAD uses an explicit, validated JSON feature language (including
+  revolve, sweep, loft, shell, mirror, and linear/circular patterns), base64
+  STEP upload, and a multi-solid compound assembly with name, overall bounds,
+  and placement metadata. It is not arbitrary scripted CAD, an associative
+  feature tree, named assembly mates/constraints, or general B-rep editing.
+  The browser UI exposes these inputs as JSON and STEP file upload; it is not
+  a free-form browser B-rep modeler.
+- Engineering drawings are generated from the job STEP for 3-D templates with
+  projected views, border, A3/A4 sheet selection, custom title block, SVG, DXF
+  (native dimensions), and PDF.
+  DWG is optional through an operator-installed, licensed external converter
+  (ODA File Converter or GNU LibreDWG) selected by `AEROFORGE_DWG_CONVERTER`;
+  no converter is bundled. With no converter, no DWG is created and the
+  manifest reports `dwg_supported: false`; `export_dwg` fails closed. A
+  configured converter that is missing or fails also fails closed. Associative
+  dimensions, GD&T, and tolerance analysis are not implemented. The 2-D wedge
+  still exports a profile DXF, not a drawing sheet. See `docs/dwg-export.md`.
+- STEP/DXF/STL, drawing SVG/PDF, and optionally drawing DWG, MSH, and G-code
+  are supported for the implemented templates. IGES, BREP, OBJ, glTF,
+  OpenFOAM, and VTK remain unsupported.
 - Gmsh is GPLv2+ with a linking exception; commercial distribution of a
   closed-source image needs licence review. CadQuery/OpenCascade and other
   dependency licences still require the existing counsel review.
 - No physics validation, certification, or production deployment claim is
   added by this CAD vertical.
+
+## Update 2026-12-23 — independent browser CAD-CAM studio
+
+- Added `src/lib/camStudio.ts` (`aeroforge.cam-studio.v1` and
+  `aeroforge.cam-studio-plan.v1`): strict project validation; stock, tool,
+  operation, and post model; deterministic facing, profile, pocket, and drill
+  toolpath planning; `grbl`, `linuxcnc`, and `fanuc` G-code presets; Markdown
+  setup sheet; and a coarse 2-D stock-removal coverage simulation.
+- Added `src/components/cad/CadCamStudioPanel.tsx`, mounted inside the existing
+  CAD Studio workspace. It edits stock, tools, operations, safe Z, work offset,
+  and post; previews toolpaths in SVG; simulates coverage/playback; and offers
+  local G-code, setup-sheet, and project JSON downloads plus project import.
+  The latest CAD Studio sketch is loaded and kept in sync through the existing
+  `aeroforge-cad-sketch-change` event and latest-sketch key.
+- Added `docs/cadam-research-and-parity.md` with the CADAM research record,
+  comparison matrix, independence statement, architecture, and honest limits.
+  CADAM is a GPL-3.0 text-to-CAD/OpenSCAD WASM app with no CAM; this studio does
+  not copy or depend on CADAM or OpenCADStudio.
+- Guarded CAD Studio autosave until the saved-sketch load attempt finishes, so a
+  page reload cannot overwrite the saved sketch with the empty initial
+  document under React StrictMode double effects. Verified in the browser that
+  reload restores the sketch and the CAM operations.
+- Server template CAM (`cam_adapter.py`) remains separate and intact. The
+  browser studio is a local 2.5-D starting planner, not a machine-validated
+  post-processor, general 3-D kernel, or voxel collision simulator.
 
 ## Local checks
 

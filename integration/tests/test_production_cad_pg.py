@@ -336,7 +336,7 @@ class ProductionCadEndToEndTests(unittest.TestCase):
         )
 
         descriptors = {item["name"]: item for item in manifest["published_artifacts"]}
-        required = {"faces.json", "geometry-qa.json"}
+        required = {"faces.json", "geometry-qa.json", "cam-plan.json"}
         self.assertTrue(required.issubset(descriptors), f"missing required descriptors: {descriptors}")
         for name, descriptor in descriptors.items():
             response = self.download(job_id, name)
@@ -362,6 +362,11 @@ class ProductionCadEndToEndTests(unittest.TestCase):
         if "mesh-gate.json" in descriptors:
             mesh_gate = json.loads(self.download(job_id, "mesh-gate.json").content.decode("utf-8"))
             self.assertIs(mesh_gate.get("passed"), True, mesh_gate)
+        cam_plan = json.loads(self.download(job_id, "cam-plan.json").content.decode("utf-8"))
+        self.assertIs(cam_plan.get("passed"), True, cam_plan)
+        self.assertEqual(cam_plan.get("schema"), "aeroforge.cam-plan.v1")
+        gcode_name = cam_plan.get("gcode", {}).get("path")
+        self.assertIn(gcode_name, descriptors)
         return descriptors
 
     def test_wedge_cad_job_runs_through_api_worker_and_downloads(self):
@@ -387,7 +392,7 @@ class ProductionCadEndToEndTests(unittest.TestCase):
 
         descriptors = self.assert_published_artifacts_downloadable(job_id)
         self.assertTrue(
-            {"wedge.step", "wedge.dxf", "faces.json", "geometry-qa.json"}.issubset(descriptors),
+            {"wedge.step", "wedge.dxf", "faces.json", "geometry-qa.json", "wedge.gcode"}.issubset(descriptors),
             descriptors,
         )
         if any(name in descriptors for name in ("wedge.msh", "wedge.su2", "mesh-gate.json")):
@@ -408,7 +413,17 @@ class ProductionCadEndToEndTests(unittest.TestCase):
         self.assertEqual(state["engine"], ENGINE_ID)
         descriptors = self.assert_published_artifacts_downloadable(job_id)
         self.assertTrue(
-            {"part.step", "part.stl", "faces.json", "geometry-qa.json"}.issubset(descriptors),
+            {
+                "part.step",
+                "part.stl",
+                "drawing.svg",
+                "drawing.dxf",
+                "drawing.pdf",
+                "drawing.json",
+                "faces.json",
+                "geometry-qa.json",
+                "part.gcode",
+            }.issubset(descriptors),
             descriptors,
         )
         if any(name in descriptors for name in ("part.msh", "mesh-gate.json")):

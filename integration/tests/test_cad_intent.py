@@ -103,6 +103,54 @@ class CadIntentParserTests(unittest.TestCase):
         self.assertIn("hole_diameter_m", result["defaults"])
         self.assertIn("hole_inset_m", result["defaults"])
 
+    def test_flange_natural_language_converts_mm_and_records_evidence(self):
+        prompt = (
+            "flange 120 mm outer diameter, 8 mm thick, 40 mm bore, "
+            "90 mm bolt circle, 8 mm bolt hole diameter, 6 bolt holes"
+        )
+        result = parse_cad_prompt(prompt)
+        self.assertEqual(result["request"]["template"], "flange-3d")
+        self.assertEqual(
+            result["request"]["parameters"],
+            {
+                "outer_diameter_m": 0.12,
+                "thickness_m": 0.008,
+                "bore_diameter_m": 0.04,
+                "bolt_circle_diameter_m": 0.09,
+                "bolt_hole_diameter_m": 0.008,
+                "bolt_hole_count": 6,
+            },
+        )
+        self.assertEqual(result["defaults"], {})
+        self.assertEqual(result["rejected"], [])
+        for field in result["request"]["parameters"]:
+            self.assertTrue(result["evidence"][field], field)
+
+    def test_flange_defaults_are_proportional_and_explicit(self):
+        result = parse_cad_prompt("make a flange 200 mm outer diameter, 12 mm thick")
+        self.assertEqual(
+            result["request"]["parameters"],
+            {
+                "outer_diameter_m": 0.2,
+                "thickness_m": 0.012,
+                "bore_diameter_m": 0.08,
+                "bolt_circle_diameter_m": 0.15,
+                "bolt_hole_diameter_m": 0.016,
+                "bolt_hole_count": 6,
+            },
+        )
+        self.assertEqual(
+            set(result["defaults"]),
+            {
+                "bore_diameter_m",
+                "bolt_circle_diameter_m",
+                "bolt_hole_diameter_m",
+                "bolt_hole_count",
+            },
+        )
+        for field in result["defaults"]:
+            self.assertEqual(result["evidence"][field], "")
+
     def test_invalid_or_ambiguous_prompts_fail_closed(self):
         cases = (
             ("", "empty"),
@@ -111,6 +159,14 @@ class CadIntentParserTests(unittest.TestCase):
             ("make a wedge that is also a bracket", "both"),
             ("make a wedge 10 mm long", "bracket-only"),
             ("make a bracket with wedge 12 degree ramp", "both"),
+            ("flange 120 mm outer diameter, 8 mm thick, 6 mm thick", "conflicting"),
+            ("flange 120 mm outer diameter, 8 mm thick, 88 mm bore, 90 mm bolt circle, 8 mm bolt hole diameter, 6 bolt holes", "between bore and bolt holes"),
+            ("flange 20 mm outer diameter, 8 mm thick, 10 mm bore, 15 mm bolt circle, 6 mm bolt hole diameter", "between bore and bolt holes"),
+            ("flange 120 mm outer diameter, 8 mm thick, 40 mm bore, 90 mm bolt circle, 45 mm bolt hole diameter, 6 bolt holes", "edge margin"),
+            ("flange 120 mm outer diameter, 8 mm thick, 40 mm bore, 90 mm bolt circle, 25 mm bolt hole diameter, 12 bolt holes", "between adjacent holes"),
+            ("flange 8 mm thick, 40 mm bore", "missing required flange dimension"),
+            ("flange 120 mm outer diameter, 8 mm thick, 40 mm bore, 90 mm bolt circle, 8 mm bolt hole diameter, 6.5 bolt holes", "bolt_hole_count|whole|range"),
+            ("make a wedge and a flange", "more than one"),
             ("bracket 120 inches long 80 mm wide 6 mm thick", "unsupported unit"),
             ("bracket 120 mm long", "missing required"),
             ("bracket 120 mm long 80 mm wide 6 mm thick hole diameter -8 mm", "finite|negative|range"),

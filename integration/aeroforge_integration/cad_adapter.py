@@ -1,6 +1,7 @@
 """Deterministic CadQuery CAD builder with STEP re-import QA and exports.
 
-Supports the approved ``wedge-2d`` and ``mounting-bracket-3d`` templates. Every
+Supports the approved ``wedge-2d``, ``mounting-bracket-3d``, ``flange-3d``,
+``general-3d``, ``step-import-3d``, and ``assembly-3d`` templates. Every
 request is schema-validated, built by CadQuery, exported to STEP plus a
 secondary format (DXF for planar profiles, STL for solids), re-imported for
 geometry QA, and tagged with stable geometric descriptors. A failed QA gate
@@ -69,15 +70,15 @@ def _write_json(path: Path, payload: dict[str, object]) -> None:
 def build_cad(request: dict[str, Any], outdir: Path) -> dict[str, object]:
     """Validate, build, export, re-import and QA one CAD artifact set."""
     validated = validate_cad_request(request)
-    cq = _require_cadquery()
-    shape, expected = build_cad_shape(validated)
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    # Fail closed: never leave a validated faces.json from an earlier build
-    # beside a failed new QA report.
+    # Fail closed: an earlier build's validated metadata must not survive a
+    # kernel or export failure in this build.
     for stale in (outdir / "faces.json", outdir / "geometry-qa.json"):
-        if stale.is_file():
+        if stale.is_symlink() or stale.is_file():
             stale.unlink()
+    cq = _require_cadquery()
+    shape, expected = build_cad_shape(validated)
 
     stem = str(expected["artifact_stem"])
     dimension = int(expected["dimension"])
@@ -111,17 +112,29 @@ def build_cad(request: dict[str, Any], outdir: Path) -> dict[str, object]:
         "step": _file_record(step_path),
         secondary_ext: _file_record(secondary_path),
     }
+    template = str(validated["template"])
+    if template == "step-import-3d":
+        provenance = "STEP_IMPORTED"
+    elif template == "assembly-3d":
+        provenance = "CADQUERY_ASSEMBLY_GENERATED"
+    else:
+        provenance = "CADQUERY_GENERATED"
+    public_parameters = dict(validated["parameters"])
+    if template == "step-import-3d":
+        step_bytes = expected.get("step_bytes", 0)
+        public_parameters["step_base64"] = f"<redacted: {step_bytes} STEP bytes>"
     metadata: dict[str, object] = {
         "schema": GEOMETRY_SCHEMA,
-        "template": validated["template"],
-        "provenance": "CADQUERY_GENERATED",
+        "template": template,
+        "provenance": provenance,
         "tool": {"name": "CadQuery", "version": cq.__version__, "kernel": "OpenCascade"},
         "units": "m",
         "dimension": dimension,
-        "parameters": validated["parameters"],
+        "parameters": public_parameters,
         "expected_bounds_m": expected["expected_bounds_m"],
         "expected_area_m2": expected["expected_area_m2"],
         "expected_volume_m3": expected["expected_volume_m3"],
+        "solid_count": int(expected.get("solid_count", 1)),
         "tags": matched_tags,
         "step": exports["step"],
         "exports": exports,
@@ -131,8 +144,20 @@ def build_cad(request: dict[str, Any], outdir: Path) -> dict[str, object]:
             "passed": True,
         },
     }
-    if validated["template"] == "wedge-2d":
+    if template == "wedge-2d":
         metadata["boundary_tags"] = LEGACY_BOUNDARY_TAGS
+    if template == "assembly-3d":
+        metadata["component_count"] = int(expected.get("component_count", 0))
+        assembly = expected.get("assembly")
+        if isinstance(assembly, dict):
+            metadata["assembly"] = assembly
+    if template == "step-import-3d":
+        metadata["step_import"] = {
+            "source": "base64_step_upload",
+            "name": validated["parameters"]["name"],
+            "bytes": int(expected.get("step_bytes", 0)),
+            "sha256": expected.get("step_sha256"),
+        }
     _write_json(outdir / "faces.json", metadata)
     return metadata
 

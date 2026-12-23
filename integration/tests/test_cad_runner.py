@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import time
@@ -33,6 +34,19 @@ BRACKET_REQUEST = {
         "hole_diameter_m": 0.008,
         "hole_inset_m": 0.012,
         "corner_radius_m": 0.004,
+    },
+}
+FLANGE_REQUEST = {
+    "schema": "aeroforge.cad-request.v1",
+    "template": "flange-3d",
+    "units": "m",
+    "parameters": {
+        "outer_diameter_m": 0.12,
+        "thickness_m": 0.008,
+        "bore_diameter_m": 0.04,
+        "bolt_circle_diameter_m": 0.09,
+        "bolt_hole_diameter_m": 0.008,
+        "bolt_hole_count": 6,
     },
 }
 
@@ -88,9 +102,11 @@ class CadRunnerTests(unittest.TestCase):
                     "wedge.dxf",
                     "wedge.msh",
                     "wedge.su2",
+                    "wedge.gcode",
                     "faces.json",
                     "geometry-qa.json",
                     "mesh-gate.json",
+                    "cam-plan.json",
                 },
             )
             self.assertEqual(manifest["engine"], ENGINE_ID)
@@ -98,6 +114,10 @@ class CadRunnerTests(unittest.TestCase):
             self.assertEqual(manifest["mesh"]["gate"], "mesh-gate.json")
             self.assertTrue(manifest["mesh"]["passed"])
             self.assertEqual(manifest["mesh"]["dimension"], 2)
+            self.assertTrue(manifest["cam"]["passed"])
+            self.assertEqual(manifest["cam"]["plan"], "cam-plan.json")
+            self.assertEqual(manifest["cam"]["gcode"], "wedge.gcode")
+            self.assertEqual(manifest["cam"]["operations"], 1)
             published = {item["name"]: item for item in manifest["published_artifacts"]}
             self.assertEqual(
                 set(published),
@@ -106,9 +126,11 @@ class CadRunnerTests(unittest.TestCase):
                     "wedge.dxf",
                     "wedge.msh",
                     "wedge.su2",
+                    "wedge.gcode",
                     "faces.json",
                     "geometry-qa.json",
                     "mesh-gate.json",
+                    "cam-plan.json",
                 },
             )
             for item in published.values():
@@ -119,6 +141,12 @@ class CadRunnerTests(unittest.TestCase):
             self.assertTrue(gate["passed"])
             self.assertEqual(gate["dimension"], 2)
             self.assertEqual(set(gate["tags"]), {"inlet", "outlet", "farfield", "wall"})
+            cam_plan = json.loads((workdir / "cam-plan.json").read_text(encoding="utf-8"))
+            self.assertEqual(cam_plan["schema"], "aeroforge.cam-plan.v1")
+            self.assertTrue(cam_plan["passed"])
+            gcode = (workdir / "wedge.gcode").read_text(encoding="utf-8")
+            self.assertIn("T1 M6", gcode)
+            self.assertTrue(gcode.rstrip().endswith("M30\n%"))
 
     def test_runner_generates_bracket_artifacts_and_publishable_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -138,9 +166,15 @@ class CadRunnerTests(unittest.TestCase):
                     "part.step",
                     "part.stl",
                     "part.msh",
+                    "part.gcode",
+                    "drawing.svg",
+                    "drawing.dxf",
+                    "drawing.pdf",
+                    "drawing.json",
                     "faces.json",
                     "geometry-qa.json",
                     "mesh-gate.json",
+                    "cam-plan.json",
                 },
             )
             qa = json.loads((workdir / "geometry-qa.json").read_text(encoding="utf-8"))
@@ -149,6 +183,22 @@ class CadRunnerTests(unittest.TestCase):
             self.assertEqual(manifest["mesh"]["gate"], "mesh-gate.json")
             self.assertTrue(manifest["mesh"]["passed"])
             self.assertEqual(manifest["mesh"]["dimension"], 3)
+            self.assertTrue(manifest["cam"]["passed"])
+            self.assertEqual(manifest["cam"]["gcode"], "part.gcode")
+            self.assertEqual(manifest["cam"]["operations"], 2)
+            self.assertEqual(manifest["drawing"]["passed"], True)
+            self.assertEqual(manifest["drawing"]["sheet"], "drawing.pdf")
+            self.assertEqual(manifest["drawing"]["formats"], ["pdf", "dxf", "svg", "json"])
+            self.assertFalse(manifest["drawing"]["dwg_supported"])
+            self.assertTrue((workdir / "drawing.pdf").read_bytes().startswith(b"%PDF"))
+            self.assertTrue((workdir / "drawing.dxf").is_file())
+            self.assertTrue((workdir / "drawing.svg").is_file())
+            drawing_json = json.loads((workdir / "drawing.json").read_text(encoding="utf-8"))
+            self.assertEqual(drawing_json["schema"], "aeroforge.drawing.v1")
+            self.assertTrue(drawing_json["passed"])
+            cam_plan = json.loads((workdir / "cam-plan.json").read_text(encoding="utf-8"))
+            self.assertTrue(cam_plan["passed"])
+            self.assertEqual(len(cam_plan["operations"][0]["holes"]), 4)
             gate = json.loads((workdir / "mesh-gate.json").read_text(encoding="utf-8"))
             self.assertEqual(gate["schema"], "aeroforge.mesh-gate.v2")
             self.assertTrue(gate["passed"])
@@ -157,6 +207,203 @@ class CadRunnerTests(unittest.TestCase):
                 set(gate["tags"]),
                 {"base_bottom", "base_top", "outer_wall", "mounting_holes"},
             )
+
+    def test_runner_propagates_drawing_title_block_and_sheet_size(self):
+        drawing = {
+            "title": "CUSTOM BRACKET",
+            "drawing_number": "AF-CUSTOM-01",
+            "revision": "C",
+            "material": "STEEL 304",
+            "sheet_size": "A4",
+        }
+        request = {**BRACKET_REQUEST, "drawing": drawing}
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            outcome = run_cad_engine(make_context(workdir, request))
+            self.assertEqual(outcome.status, "succeeded", outcome.error_detail)
+            manifest, _artifacts = load_publication_artifacts(
+                workdir,
+                expect_engine=ENGINE_ID,
+                expect_engine_version=ENGINE_VERSION,
+            )
+            self.assertEqual(manifest["drawing"]["sheet_size"], "A4")
+            title_block = manifest["drawing"]["title_block"]
+            for key, value in drawing.items():
+                self.assertEqual(title_block[key], value)
+            self.assertTrue((workdir / "drawing.pdf").read_bytes().startswith(b"%PDF"))
+            drawing_json = json.loads((workdir / "drawing.json").read_text(encoding="utf-8"))
+            self.assertEqual(drawing_json["sheet_size"], "A4")
+            for key, value in drawing.items():
+                self.assertEqual(drawing_json["title_block"][key], value)
+
+    def test_runner_clears_stale_artifacts_before_validation_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            stale_names = (
+                "manifest.json",
+                "faces.json",
+                "geometry-qa.json",
+                "drawing.json",
+                "drawing.dwg",
+                "wedge.step",
+                "model.gcode",
+                "cam-plan.json",
+            )
+            for name in stale_names:
+                (workdir / name).write_text("stale", encoding="utf-8")
+            request = {**WEDGE_REQUEST, "parameters": {"theta_deg": 30.0}}
+            outcome = run_cad_engine(make_context(workdir, request))
+            self.assertEqual(outcome.status, "failed")
+            for name in stale_names:
+                self.assertFalse((workdir / name).exists(), name)
+
+    def test_runner_rejects_invalid_drawing_config_fail_closed(self):
+        request = {**BRACKET_REQUEST, "drawing": {"sheet_size": "A5"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            outcome = run_cad_engine(make_context(workdir, request))
+            self.assertEqual(outcome.status, "failed")
+            self.assertEqual(outcome.error_code, "cad_build_failed")
+            self.assertIn("sheet_size", outcome.error_detail or "")
+            self.assertFalse((workdir / "manifest.json").exists())
+            self.assertFalse((workdir / "drawing.json").exists())
+
+    def test_runner_publishes_dwg_when_oda_converter_is_configured(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bindir = root / "bin"
+            bindir.mkdir()
+            converter = bindir / "ODAFileConverter"
+            converter.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "if len(args) >= 7 and args[3] == 'DWG':\n"
+                "    out = Path(args[1]) / 'drawing.dwg'\n"
+                "    out.parent.mkdir(parents=True, exist_ok=True)\n"
+                "    out.write_bytes(b'AC1032' + b'0' * 120)\n"
+                "else:\n"
+                "    sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            converter.chmod(0o755)
+            workdir = root / "work"
+            workdir.mkdir()
+            env = dict(os.environ)
+            env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
+            env["DISPLAY"] = ":99"
+            env["AEROFORGE_DWG_CONVERTER"] = "oda"
+            with mock.patch.dict(os.environ, env, clear=True):
+                outcome = run_cad_engine(make_context(workdir, BRACKET_REQUEST))
+            self.assertEqual(outcome.status, "succeeded", outcome.error_detail)
+            manifest, artifacts = load_publication_artifacts(
+                workdir,
+                expect_engine=ENGINE_ID,
+                expect_engine_version=ENGINE_VERSION,
+            )
+            names = {artifact.name for artifact in artifacts}
+            self.assertIn("drawing.dwg", names)
+            self.assertTrue(manifest["drawing"]["dwg_supported"])
+            self.assertIn("dwg", manifest["drawing"]["formats"])
+            self.assertEqual(manifest["drawing"]["dwg"], "drawing.dwg")
+            self.assertEqual((workdir / "drawing.dwg").read_bytes()[:6], b"AC1032")
+
+    def test_runner_generates_flange_artifacts_and_publishable_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            outcome = run_cad_engine(make_context(workdir, FLANGE_REQUEST))
+            self.assertEqual(outcome.status, "succeeded", outcome.error_detail)
+            manifest, artifacts = load_publication_artifacts(
+                workdir,
+                expect_engine=ENGINE_ID,
+                expect_engine_version=ENGINE_VERSION,
+            )
+            names = {artifact.name for artifact in artifacts}
+            self.assertEqual(
+                names,
+                {
+                    "manifest.json",
+                    "flange.step",
+                    "flange.stl",
+                    "flange.msh",
+                    "flange.gcode",
+                    "drawing.svg",
+                    "drawing.dxf",
+                    "drawing.pdf",
+                    "drawing.json",
+                    "faces.json",
+                    "geometry-qa.json",
+                    "mesh-gate.json",
+                    "cam-plan.json",
+                },
+            )
+            qa = json.loads((workdir / "geometry-qa.json").read_text(encoding="utf-8"))
+            self.assertTrue(qa["passed"])
+            self.assertEqual(manifest["template"], "flange-3d")
+            self.assertEqual(manifest["mesh"]["gate"], "mesh-gate.json")
+            self.assertTrue(manifest["mesh"]["passed"])
+            self.assertEqual(manifest["mesh"]["dimension"], 3)
+            self.assertTrue(manifest["cam"]["passed"])
+            self.assertEqual(manifest["cam"]["gcode"], "flange.gcode")
+            self.assertEqual(manifest["cam"]["operations"], 3)
+            self.assertTrue(manifest["drawing"]["passed"])
+            self.assertEqual(manifest["drawing"]["sheet"], "drawing.pdf")
+            self.assertFalse(manifest["drawing"]["dwg_supported"])
+            drawing_json = json.loads((workdir / "drawing.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                {view["name"] for view in drawing_json["views"]},
+                {"front", "top", "right", "isometric"},
+            )
+            self.assertEqual(drawing_json["capabilities"]["native_dxf_dimensions"], True)
+            cam_plan = json.loads((workdir / "cam-plan.json").read_text(encoding="utf-8"))
+            self.assertTrue(cam_plan["passed"])
+            self.assertEqual(
+                [operation["id"] for operation in cam_plan["operations"]],
+                ["drill_bolt_holes", "pocket_center_bore", "profile_outer"],
+            )
+            self.assertEqual(len(cam_plan["operations"][0]["holes"]), 6)
+            gate = json.loads((workdir / "mesh-gate.json").read_text(encoding="utf-8"))
+            self.assertEqual(gate["schema"], "aeroforge.mesh-gate.v2")
+            self.assertTrue(gate["passed"])
+            self.assertEqual(gate["dimension"], 3)
+            self.assertEqual(
+                set(gate["tags"]),
+                {"base_bottom", "base_top", "outer_wall", "center_bore", "mounting_holes"},
+            )
+            gcode = (workdir / "flange.gcode").read_text(encoding="utf-8")
+            self.assertEqual(gcode.count("T2 M6"), 1)
+            self.assertEqual(gcode.count("T1 M6"), 1)
+
+    def test_runner_applies_optional_cam_overrides(self):
+        request = {
+            **WEDGE_REQUEST,
+            "cam": {
+                "stock_thickness_mm": 8.0,
+                "tool_diameter_mm": 4.0,
+                "feed_mm_min": 420.0,
+                "plunge_mm_min": 140.0,
+                "spindle_rpm": 11000,
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            outcome = run_cad_engine(make_context(workdir, request))
+            self.assertEqual(outcome.status, "succeeded", outcome.error_detail)
+            manifest, _artifacts = load_publication_artifacts(
+                workdir,
+                expect_engine=ENGINE_ID,
+                expect_engine_version=ENGINE_VERSION,
+            )
+            self.assertTrue(manifest["cam"]["passed"])
+            cam_plan = json.loads((workdir / "cam-plan.json").read_text(encoding="utf-8"))
+            self.assertTrue(cam_plan["passed"])
+            self.assertEqual(cam_plan["stock"]["thickness_mm"], 8.0)
+            self.assertEqual(cam_plan["settings"]["tool_diameter_mm"], 4.0)
+            self.assertEqual(cam_plan["settings"]["spindle_rpm"], 11000)
+            gcode = (workdir / "wedge.gcode").read_text(encoding="utf-8")
+            self.assertIn("S11000 M3", gcode)
+            self.assertIn("F420.000", gcode)
 
     def test_runner_returns_failed_outcome_when_build_or_qa_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
