@@ -15,9 +15,12 @@ route. Without that adapter, the production panels fail closed.
 - **Authenticated production API route:** `POST /v1/cad/intent` now exists in
   `production_api.py`. It requires an OIDC bearer token, `X-Project-ID` matching
   the token's single project, an `engineer` or `admin` token role, and an
-  engineer/admin `project_members` row in PostgreSQL. It parses only the two
-  deterministic CAD templates and writes a `cad.intent.parse` audit event. It
-  does not accept a prompt through `GET` or query parameters.
+  engineer/admin `project_members` row in PostgreSQL. It parses only the three
+  deterministic prompt-supported CAD templates (`wedge-2d`,
+  `mounting-bracket-3d`, and `flange-3d`) and writes a `cad.intent.parse` audit
+  event. The typed job route also accepts explicit `general-3d`,
+  `step-import-3d`, and `assembly-3d` requests. It does not accept a prompt
+  through `GET` or query parameters.
 - **Production job/artifact routes:** `POST /v1/jobs`, `GET /v1/jobs/{id}`,
   `POST /v1/jobs/{id}/cancel`, `GET /v1/jobs/{id}/events`, and
   `GET /v1/jobs/{id}/artifacts/{name}` require the same OIDC bearer token and

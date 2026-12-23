@@ -18,12 +18,34 @@ import { parseArtifactDescriptor, type ArtifactDescriptorV1 } from '../../lib/jo
 import { clearLatestCadJob, publishLatestCadJob } from '../../lib/cadWorkspaceStore';
 import {
   BRACKET_DEFAULT_MM,
+  CAD_CAM_DEFAULT_INPUT,
+  FLANGE_DEFAULT_MM,
   WEDGE_DEFAULT_THETA_DEG,
   buildBracketCadJob,
+  buildFlangeCadJob,
   buildWedgeCadJob,
   type BracketInputMm,
+  type CadCamSettingsInput,
   type CadTemplate,
+  type FlangeInputMm,
 } from '../../lib/cadJobRequest';
+import {
+  ADVANCED_CAD_TEMPLATES,
+  ADVANCED_CAM_PROCESSES,
+  ADVANCED_MACHINE_SAMPLE_JSON,
+  ADVANCED_PROCESS_SAMPLE_JSON,
+  ADVANCED_TEMPLATE_SAMPLE_JSON,
+  MAX_STEP_BYTES,
+  buildAdvancedCadJob,
+  bytesToBase64,
+  isAdvancedCadTemplate,
+  parseJsonObject,
+  validateStepBytes,
+  type AdvancedCadTemplate,
+  type AdvancedCamProcess,
+  type DrawingConfigInput,
+  type DrawingSheetSize,
+} from '../../lib/advancedCadCam';
 
 interface GateState {
   state: 'waiting' | 'loading' | 'passed' | 'failed' | 'missing' | 'error';
@@ -59,7 +81,9 @@ function gateColor(state: GateState['state']): string {
   return '#8ba8cc';
 }
 
-function summarizeGate(name: 'geometry-qa.json' | 'mesh-gate.json', parsed: unknown): GateState {
+type GateReportName = 'geometry-qa.json' | 'mesh-gate.json' | 'cam-plan.json';
+
+function summarizeGate(name: GateReportName, parsed: unknown): GateState {
   if (!isRecord(parsed) || typeof parsed.passed !== 'boolean') {
     return { state: 'error', detail: 'Report does not contain a boolean passed field.' };
   }
@@ -71,6 +95,18 @@ function summarizeGate(name: 'geometry-qa.json' | 'mesh-gate.json', parsed: unkn
       ? `${passedChecks} of ${entries.length} QA checks passed.`
       : 'No per-check detail was included.';
     return { state: parsed.passed ? 'passed' : 'failed', detail };
+  }
+  if (name === 'cam-plan.json') {
+    const operations = Array.isArray(parsed.operations) ? parsed.operations : [];
+    const tools = Array.isArray(parsed.tools) ? parsed.tools : [];
+    const pieces = [`${operations.length} operations`, `${tools.length} tools`];
+    if (typeof parsed.estimated_cut_length_mm === 'number' && Number.isFinite(parsed.estimated_cut_length_mm)) {
+      pieces.push(`${parsed.estimated_cut_length_mm.toFixed(1)} mm cut length`);
+    }
+    return {
+      state: parsed.passed ? 'passed' : 'failed',
+      detail: `${pieces.join(' · ')}.`,
+    };
   }
   const quality = isRecord(parsed.quality) ? parsed.quality : null;
   const pieces: string[] = [];
@@ -110,6 +146,103 @@ const BRACKET_FIELDS: Array<{
   { key: 'cornerRadiusMm', label: 'Corner radius (mm)', min: 0, max: 500, step: 0.5, testId: 'cad-bracket-corner-radius' },
 ];
 
+const FLANGE_FIELDS: Array<{
+  key: keyof FlangeInputMm;
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+  testId: string;
+}> = [
+  { key: 'outerDiameterMm', label: 'Outer diameter (mm)', min: 20, max: 1000, step: 1, testId: 'cad-flange-outer-diameter' },
+  { key: 'thicknessMm', label: 'Thickness (mm)', min: 2, max: 200, step: 0.5, testId: 'cad-flange-thickness' },
+  { key: 'boreDiameterMm', label: 'Center bore diameter (mm)', min: 2, max: 500, step: 1, testId: 'cad-flange-bore-diameter' },
+  { key: 'boltCircleDiameterMm', label: 'Bolt circle diameter (mm)', min: 5, max: 950, step: 1, testId: 'cad-flange-bolt-circle' },
+  { key: 'boltHoleDiameterMm', label: 'Bolt hole diameter (mm)', min: 1, max: 100, step: 0.5, testId: 'cad-flange-bolt-hole-diameter' },
+  { key: 'boltHoleCount', label: 'Bolt hole count', min: 3, max: 12, step: 1, testId: 'cad-flange-bolt-hole-count' },
+];
+
+const ADVANCED_TEMPLATE_LABELS: Record<AdvancedCadTemplate, string> = {
+  'general-3d': 'General 3D feature tree · general-3d',
+  'step-import-3d': 'STEP import (3D) · step-import-3d',
+  'assembly-3d': 'Assembly (3D) · assembly-3d',
+};
+
+const ADVANCED_PROCESS_LABELS: Record<AdvancedCamProcess, string> = {
+  turning: 'Turning (2-axis lathe)',
+  surface_3d: '3D surface heightfield finish',
+  indexed_4_axis: 'Indexed 4-axis drilling',
+  indexed_5_axis: 'Indexed 5-axis drilling (A + C)',
+};
+
+interface DrawingFormState {
+  title: string;
+  drawing_number: string;
+  revision: string;
+  material: string;
+  sheet_size: '' | DrawingSheetSize;
+}
+
+const EMPTY_DRAWING_FORM: DrawingFormState = {
+  title: '',
+  drawing_number: '',
+  revision: '',
+  material: '',
+  sheet_size: '',
+};
+
+export type StepUploadResult =
+  | { ok: true; base64: string; bytes: number }
+  | { ok: false; error: string };
+
+// Exported for focused unit tests.
+// eslint-disable-next-line react-refresh/only-export-components
+export async function readStepFileForUpload(
+  file: Pick<File, 'size' | 'arrayBuffer'>,
+): Promise<StepUploadResult> {
+  if (file.size === 0) return { ok: false, error: 'Selected STEP file is empty.' };
+  if (file.size > MAX_STEP_BYTES) {
+    return { ok: false, error: `Selected STEP file must be at most ${MAX_STEP_BYTES} bytes.` };
+  }
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const problem = validateStepBytes(bytes);
+    if (problem) return { ok: false, error: problem };
+    return { ok: true, base64: bytesToBase64(bytes), bytes: bytes.length };
+  } catch (error) {
+    return {
+      ok: false,
+      error: `Could not read STEP file: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+function drawingInputFromForm(form: DrawingFormState): DrawingConfigInput | undefined {
+  const input: DrawingConfigInput = {};
+  if (form.title !== '') input.title = form.title;
+  if (form.drawing_number !== '') input.drawing_number = form.drawing_number;
+  if (form.revision !== '') input.revision = form.revision;
+  if (form.material !== '') input.material = form.material;
+  if (form.sheet_size !== '') input.sheet_size = form.sheet_size;
+  return Object.keys(input).length > 0 ? input : undefined;
+}
+
+const CAM_FIELDS: Array<{
+  key: keyof CadCamSettingsInput;
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+  testId: string;
+  placeholder: string;
+}> = [
+  { key: 'stockThicknessMm', label: 'CAM stock thickness (mm)', min: 1, max: 250, step: 0.5, testId: 'cad-cam-stock-thickness', placeholder: 'default 6' },
+  { key: 'toolDiameterMm', label: 'CAM tool diameter (mm)', min: 0.5, max: 20, step: 0.5, testId: 'cad-cam-tool-diameter', placeholder: 'default 3' },
+  { key: 'feedMmMin', label: 'CAM cutting feed (mm/min)', min: 10, max: 5000, step: 10, testId: 'cad-cam-feed', placeholder: 'default 300' },
+  { key: 'plungeMmMin', label: 'CAM plunge feed (mm/min)', min: 5, max: 2000, step: 5, testId: 'cad-cam-plunge', placeholder: 'default 100' },
+  { key: 'spindleRpm', label: 'CAM spindle speed (rpm)', min: 1000, max: 30000, step: 100, testId: 'cad-cam-spindle', placeholder: 'default 12000' },
+];
+
 function saveBlob(blob: Blob, name: string): void {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
@@ -119,17 +252,40 @@ function saveBlob(blob: Blob, name: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
-export const CADJobPanel: React.FC = () => {
-  const [template, setTemplate] = useState<CadTemplate>('wedge-2d');
+interface CADJobPanelProps {
+  initialTemplate?: CadTemplate;
+}
+
+export const CADJobPanel: React.FC<CADJobPanelProps> = ({ initialTemplate = 'wedge-2d' }) => {
+  const [template, setTemplate] = useState<CadTemplate>(initialTemplate);
   const [thetaDeg, setThetaDeg] = useState<number>(WEDGE_DEFAULT_THETA_DEG);
   const [bracket, setBracket] = useState<BracketInputMm>({ ...BRACKET_DEFAULT_MM });
+  const [flange, setFlange] = useState<FlangeInputMm>({ ...FLANGE_DEFAULT_MM });
+  const [camSettings, setCamSettings] = useState<CadCamSettingsInput>({ ...CAD_CAM_DEFAULT_INPUT });
+  const initialAdvanced = isAdvancedCadTemplate(initialTemplate) ? initialTemplate : null;
+  const [advancedParameters, setAdvancedParameters] = useState<string>(
+    initialAdvanced ? ADVANCED_TEMPLATE_SAMPLE_JSON[initialAdvanced] : ADVANCED_TEMPLATE_SAMPLE_JSON['general-3d'],
+  );
+  const [stepBase64, setStepBase64] = useState('');
+  const [stepName, setStepName] = useState('');
+  const [stepFileName, setStepFileName] = useState<string | null>(null);
+  const [stepBytes, setStepBytes] = useState<number | null>(null);
+  const [advancedProcess, setAdvancedProcess] = useState<AdvancedCamProcess>('surface_3d');
+  const [advancedProcessParameters, setAdvancedProcessParameters] = useState(
+    ADVANCED_PROCESS_SAMPLE_JSON.surface_3d,
+  );
+  const [advancedMachine, setAdvancedMachine] = useState(ADVANCED_MACHINE_SAMPLE_JSON.surface_3d);
+  const [drawingForm, setDrawingForm] = useState<DrawingFormState>({ ...EMPTY_DRAWING_FORM });
   const [validationError, setValidationError] = useState<string | null>(null);
   const [actionNote, setActionNote] = useState<string | null>(null);
   const [geometryGate, setGeometryGate] = useState<GateState>(WAITING);
   const [meshGate, setMeshGate] = useState<GateState>(WAITING);
+  const [camGate, setCamGate] = useState<GateState>(WAITING);
   const [prompt, setPrompt] = useState('');
   const [parsing, setParsing] = useState(false);
   const [intentNote, setIntentNote] = useState<string | null>(null);
+
+  const isAdvanced = isAdvancedCadTemplate(template);
 
   const service = useMemo(() => resolveJobService(), []);
   const transport = useMemo(() => createJobServiceTransport(service), [service]);
@@ -168,9 +324,12 @@ export const CADJobPanel: React.FC = () => {
     let cancelled = false;
     setGeometryGate({ state: 'loading', detail: '' });
     setMeshGate({ state: 'loading', detail: '' });
+    setCamGate({ state: 'loading', detail: '' });
 
-    const loadGate = async (name: 'geometry-qa.json' | 'mesh-gate.json') => {
-      const setGate = name === 'geometry-qa.json' ? setGeometryGate : setMeshGate;
+    const loadGate = async (name: GateReportName) => {
+      const setGate = name === 'geometry-qa.json'
+        ? setGeometryGate
+        : name === 'mesh-gate.json' ? setMeshGate : setCamGate;
       const entry = descriptorRef.current?.artifacts.find((item) => item.name === name);
       if (!entry) {
         if (!cancelled) setGate({ state: 'missing', detail: 'Not included in this job manifest.' });
@@ -203,6 +362,7 @@ export const CADJobPanel: React.FC = () => {
 
     void loadGate('geometry-qa.json');
     void loadGate('mesh-gate.json');
+    void loadGate('cam-plan.json');
     return () => { cancelled = true; };
   }, [jobId, jobStatus, artifactSignature, downloadArtifact]);
 
@@ -223,13 +383,38 @@ export const CADJobPanel: React.FC = () => {
     setActionNote(null);
     let request;
     try {
-      request = template === 'wedge-2d' ? buildWedgeCadJob(thetaDeg) : buildBracketCadJob(bracket);
+      const drawing = drawingInputFromForm(drawingForm);
+      if (template === 'wedge-2d') {
+        request = buildWedgeCadJob(thetaDeg, camSettings, drawing);
+      } else if (template === 'mounting-bracket-3d') {
+        request = buildBracketCadJob(bracket, camSettings, drawing);
+      } else if (template === 'flange-3d') {
+        request = buildFlangeCadJob(flange, camSettings, drawing);
+      } else {
+        const parameters = template === 'step-import-3d'
+          ? {
+              step_base64: stepBase64,
+              ...(stepName.trim() ? { name: stepName.trim() } : {}),
+            }
+          : parseJsonObject(advancedParameters, `${template} JSON parameters`);
+        const processParameters = parseJsonObject(
+          advancedProcessParameters,
+          'Advanced CAM process parameters',
+        );
+        const machine = parseJsonObject(advancedMachine, 'Machine profile');
+        request = buildAdvancedCadJob(template, parameters, {
+          process: advancedProcess,
+          processParameters,
+          machine,
+        }, drawing);
+      }
     } catch (error) {
       setValidationError(error instanceof Error ? error.message : String(error));
       return;
     }
     setGeometryGate(WAITING);
     setMeshGate(WAITING);
+    setCamGate(WAITING);
     loadedJobRef.current = '';
     submittedTemplateRef.current = template;
     clearLatestCadJob();
@@ -245,7 +430,7 @@ export const CADJobPanel: React.FC = () => {
       return;
     }
     if (!prompt.trim()) {
-      setValidationError('Enter a CAD prompt that names a wedge or a mounting bracket.');
+      setValidationError('Enter a CAD prompt that names a wedge, a mounting bracket, or a flange.');
       return;
     }
     setParsing(true);
@@ -278,7 +463,10 @@ export const CADJobPanel: React.FC = () => {
       const request = payload.request;
       const templateValue = request.template;
       const parameters = request.parameters;
-      if (!isRecord(parameters) || (templateValue !== 'wedge-2d' && templateValue !== 'mounting-bracket-3d')) {
+      if (
+        !isRecord(parameters)
+        || (templateValue !== 'wedge-2d' && templateValue !== 'mounting-bracket-3d' && templateValue !== 'flange-3d')
+      ) {
         setValidationError('Prompt parser returned an unsupported CAD request.');
         return;
       }
@@ -289,7 +477,7 @@ export const CADJobPanel: React.FC = () => {
         }
         setTemplate('wedge-2d');
         setThetaDeg(parameters.theta_deg);
-      } else {
+      } else if (templateValue === 'mounting-bracket-3d') {
         const fieldMap: Array<[keyof BracketInputMm, string, number]> = [
           ['lengthMm', 'length_m', 1000],
           ['widthMm', 'width_m', 1000],
@@ -309,6 +497,31 @@ export const CADJobPanel: React.FC = () => {
         }
         setTemplate('mounting-bracket-3d');
         setBracket(next);
+      } else {
+        const fieldMap: Array<[keyof Omit<FlangeInputMm, 'boltHoleCount'>, string, number]> = [
+          ['outerDiameterMm', 'outer_diameter_m', 1000],
+          ['thicknessMm', 'thickness_m', 1000],
+          ['boreDiameterMm', 'bore_diameter_m', 1000],
+          ['boltCircleDiameterMm', 'bolt_circle_diameter_m', 1000],
+          ['boltHoleDiameterMm', 'bolt_hole_diameter_m', 1000],
+        ];
+        const next = { ...flange };
+        for (const [key, wireKey, scale] of fieldMap) {
+          const value = parameters[wireKey];
+          if (typeof value !== 'number' || !Number.isFinite(value)) {
+            setValidationError(`Prompt parser returned an invalid ${wireKey}.`);
+            return;
+          }
+          next[key] = value * scale;
+        }
+        const count = parameters.bolt_hole_count;
+        if (typeof count !== 'number' || !Number.isInteger(count)) {
+          setValidationError('Prompt parser returned an invalid bolt_hole_count.');
+          return;
+        }
+        next.boltHoleCount = count;
+        setTemplate('flange-3d');
+        setFlange(next);
       }
       const evidence = isRecord(payload.evidence) ? Object.values(payload.evidence).filter((item) => typeof item === 'string') : [];
       const defaults = isRecord(payload.defaults) ? Object.keys(payload.defaults) : [];
@@ -323,6 +536,26 @@ export const CADJobPanel: React.FC = () => {
     } finally {
       setParsing(false);
     }
+  };
+
+  const handleStepFile = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    setValidationError(null);
+    setActionNote(null);
+    const file = event.target.files?.[0];
+    if (!file) return;
+    // Clear the previous STEP payload first so a rejected upload cannot leave
+    // stale base64 data active for submission.
+    setStepBase64('');
+    setStepFileName(null);
+    setStepBytes(null);
+    const result = await readStepFileForUpload(file);
+    if (!result.ok) {
+      setValidationError(result.error);
+      return;
+    }
+    setStepBase64(result.base64);
+    setStepFileName(file.name);
+    setStepBytes(result.bytes);
   };
 
   const download = async (name: string, sha256: string) => {
@@ -347,22 +580,27 @@ export const CADJobPanel: React.FC = () => {
       <div className="flex flex-wrap items-center gap-2 mb-2">
         <Server size={14} style={{ color: '#00d4ff' }} />
         <span className="text-sm font-semibold" style={{ color: '#e8f4ff' }}>
-          CAD job — CadQuery geometry, QA and Gmsh mesh
+          CAD job — geometry, QA, CAM toolpaths, Gmsh mesh and G-code
         </span>
         <ProvenanceChip
           source={job.status === 'succeeded' ? 'solved' : 'unavailable'}
           detail={
             job.status === 'succeeded'
-              ? 'Artifacts came from a real CadQuery/Gmsh server job. QA reports and file hashes are shown. This is not general CAD, physics validation, or certification.'
+              ? 'Artifacts came from a real CadQuery/Gmsh/CAM server job. QA, mesh, and CAM reports and file hashes are shown. The G-code is a deterministic starting plan; advanced CAM checks declared machine limits only, not machine certification, physical validation, or certification.'
               : 'A typed request is sent to the configured same-origin job service. No result exists until the job succeeds and its QA reports pass.'
           }
           className="ml-auto"
         />
       </div>
       <p className="text-xs mb-3" style={{ color: '#7688a6', fontSize: 10, lineHeight: 1.5 }}>
-        Two constrained templates only: <span className="font-mono">wedge-2d</span> and{' '}
-        <span className="font-mono">mounting-bracket-3d</span>. The job service runs CadQuery, STEP re-import QA,
-        DXF/STL export, and tag-driven Gmsh meshing.         No LLM is called and no model-written code runs.
+        Six templates only: <span className="font-mono">wedge-2d</span>,{' '}
+        <span className="font-mono">mounting-bracket-3d</span>, <span className="font-mono">flange-3d</span>,{' '}
+        <span className="font-mono">general-3d</span>, <span className="font-mono">step-import-3d</span>, and{' '}
+        <span className="font-mono">assembly-3d</span>. The job service runs CadQuery, STEP re-import QA,
+        DXF/STL export, deterministic CAM toolpath planning, G-code export, and tag-driven Gmsh meshing.
+        3D jobs also publish drawing sheet artifacts: PDF, DXF with native dimensions, SVG, and JSON; DWG is published only when the server has a configured licensed converter.
+        Advanced CAM adds turning, 3D surface heightfield finishing, indexed 4-axis drilling, indexed 5-axis drilling, and declared machine-limit validation.
+        No LLM is called and no model-written code runs.
         Files are offered only from the validated job manifest.
       </p>
 
@@ -388,7 +626,7 @@ export const CADJobPanel: React.FC = () => {
             data-testid="cad-prompt"
             type="text"
             className="af-input flex-1 min-w-[240px] text-xs"
-            placeholder="e.g. mounting bracket 120 mm long, 80 mm wide, 6 mm thick, 8 mm holes, 12 mm inset, 4 mm corner radius"
+            placeholder="e.g. flange 120 mm outer diameter, 8 mm thick, 40 mm bore, 6 bolt holes"
             value={prompt}
             disabled={busy || parsing || serviceUnavailable}
             onChange={(event) => setPrompt(event.target.value)}
@@ -425,13 +663,27 @@ export const CADJobPanel: React.FC = () => {
             value={template}
             disabled={busy}
             onChange={(event) => {
-              setTemplate(event.target.value as CadTemplate);
+              const next = event.target.value as CadTemplate;
+              setTemplate(next);
+              if (isAdvancedCadTemplate(next)) {
+                setAdvancedParameters(ADVANCED_TEMPLATE_SAMPLE_JSON[next]);
+                if (next === 'step-import-3d') {
+                  setStepBase64('');
+                  setStepName('');
+                  setStepFileName(null);
+                  setStepBytes(null);
+                }
+              }
               setValidationError(null);
               setActionNote(null);
             }}
           >
             <option value="wedge-2d">Wedge (2D) · wedge-2d</option>
             <option value="mounting-bracket-3d">Mounting bracket (3D) · mounting-bracket-3d</option>
+            <option value="flange-3d">Flange (3D) · flange-3d</option>
+            {ADVANCED_CAD_TEMPLATES.map((option) => (
+              <option key={option} value={option}>{ADVANCED_TEMPLATE_LABELS[option]}</option>
+            ))}
           </select>
         </label>
 
@@ -450,7 +702,7 @@ export const CADJobPanel: React.FC = () => {
               onChange={(event) => setThetaDeg(event.target.value === '' ? Number.NaN : Number(event.target.value))}
             />
           </label>
-        ) : (
+        ) : template === 'mounting-bracket-3d' ? (
           BRACKET_FIELDS.map((field) => (
             <label key={field.key} className="block">
               <span className="text-xs" style={{ color: '#8ba8cc', fontSize: 10 }}>{field.label}</span>
@@ -470,14 +722,292 @@ export const CADJobPanel: React.FC = () => {
               />
             </label>
           ))
-        )}
+        ) : template === 'flange-3d' ? (
+          FLANGE_FIELDS.map((field) => (
+            <label key={field.key} className="block">
+              <span className="text-xs" style={{ color: '#8ba8cc', fontSize: 10 }}>{field.label}</span>
+              <input
+                data-testid={field.testId}
+                type="number"
+                className="af-input w-full text-xs"
+                min={field.min}
+                max={field.max}
+                step={field.step}
+                value={Number.isFinite(flange[field.key]) ? flange[field.key] : ''}
+                disabled={busy}
+                onChange={(event) => {
+                  const value = event.target.value === '' ? Number.NaN : Number(event.target.value);
+                  setFlange((previous) => ({ ...previous, [field.key]: value }));
+                }}
+              />
+            </label>
+          ))
+        ) : null}
       </div>
 
       <p className="text-xs mt-2" style={{ color: '#7688a6', fontSize: 10 }}>
         {template === 'wedge-2d'
           ? 'Wedge angle must be between 0 and 25 degrees. Units on the wire are degrees and metres.'
-          : 'Bracket dimensions are entered in millimetres and converted to metres. Four through-holes are placed symmetrically.'}
+          : template === 'mounting-bracket-3d'
+            ? 'Bracket dimensions are entered in millimetres and converted to metres. Four through-holes are placed symmetrically.'
+            : template === 'flange-3d'
+              ? 'Flange dimensions are entered in millimetres and converted to metres. The flange has one center bore and a symmetric bolt-hole circle.'
+              : template === 'general-3d'
+                ? 'Feature-tree JSON uses metres. Supported features include box, cylinder, sphere, cone, extrude, revolve, sweep, loft, shell, fillet, chamfer, mirror, linear_pattern, circular_pattern, boolean, translate, and rotate (up to 24 features).'
+                : template === 'step-import-3d'
+                  ? 'Upload an ISO-10303-21 STEP file up to 2,000,000 bytes or paste base64 data. The imported solid is re-checked by STEP QA.'
+                  : 'Assembly JSON uses metres with 2 to 12 named components. Each component has a feature list and optional translation or rotation.'}
       </p>
+
+      <div
+        className="mt-3 rounded-md p-3"
+        data-testid="cad-drawing-settings"
+        style={{ background: 'rgba(0,0,0,0.18)', border: '1px solid rgba(0,212,255,0.08)' }}
+      >
+        <div className="text-xs font-semibold" style={{ color: '#e8f4ff' }}>
+          Drawing sheet metadata (optional)
+        </div>
+        <p className="text-xs mt-1" style={{ color: '#7688a6', fontSize: 10, lineHeight: 1.5 }}>
+          Blank fields use the server defaults. The title block and sheet size apply to 3D drawing sheets.
+        </p>
+        <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-5 gap-3 mt-2">
+          <label className="block">
+            <span className="text-xs" style={{ color: '#8ba8cc', fontSize: 10 }}>Drawing title</span>
+            <input
+              data-testid="cad-drawing-title"
+              type="text"
+              className="af-input w-full text-xs"
+              maxLength={80}
+              placeholder="e.g. Pump housing"
+              value={drawingForm.title}
+              disabled={busy}
+              onChange={(event) => setDrawingForm((previous) => ({ ...previous, title: event.target.value }))}
+            />
+          </label>
+          <label className="block">
+            <span className="text-xs" style={{ color: '#8ba8cc', fontSize: 10 }}>Drawing number</span>
+            <input
+              data-testid="cad-drawing-number"
+              type="text"
+              className="af-input w-full text-xs"
+              maxLength={32}
+              placeholder="e.g. AF-1001"
+              value={drawingForm.drawing_number}
+              disabled={busy}
+              onChange={(event) => setDrawingForm((previous) => ({ ...previous, drawing_number: event.target.value }))}
+            />
+          </label>
+          <label className="block">
+            <span className="text-xs" style={{ color: '#8ba8cc', fontSize: 10 }}>Revision</span>
+            <input
+              data-testid="cad-drawing-revision"
+              type="text"
+              className="af-input w-full text-xs"
+              maxLength={8}
+              placeholder="e.g. A"
+              value={drawingForm.revision}
+              disabled={busy}
+              onChange={(event) => setDrawingForm((previous) => ({ ...previous, revision: event.target.value }))}
+            />
+          </label>
+          <label className="block">
+            <span className="text-xs" style={{ color: '#8ba8cc', fontSize: 10 }}>Material</span>
+            <input
+              data-testid="cad-drawing-material"
+              type="text"
+              className="af-input w-full text-xs"
+              maxLength={40}
+              placeholder="e.g. Aluminium 6061"
+              value={drawingForm.material}
+              disabled={busy}
+              onChange={(event) => setDrawingForm((previous) => ({ ...previous, material: event.target.value }))}
+            />
+          </label>
+          <label className="block">
+            <span className="text-xs" style={{ color: '#8ba8cc', fontSize: 10 }}>Sheet size</span>
+            <select
+              data-testid="cad-drawing-sheet-size"
+              className="af-input w-full text-xs"
+              value={drawingForm.sheet_size}
+              disabled={busy}
+              onChange={(event) => setDrawingForm((previous) => ({
+                ...previous,
+                sheet_size: event.target.value as '' | DrawingSheetSize,
+              }))}
+            >
+              <option value="">Server default (A3)</option>
+              <option value="A3">A3 landscape</option>
+              <option value="A4">A4 landscape</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      {isAdvanced && (
+        <div className="mt-3 rounded-md p-3" data-testid="cad-advanced-cad-parameters" style={{ background: 'rgba(0,0,0,0.18)', border: '1px solid rgba(0,212,255,0.08)' }}>
+          <div className="text-xs font-semibold" style={{ color: '#e8f4ff' }}>
+            {template === 'step-import-3d' ? 'STEP import' : template === 'general-3d' ? 'Feature-tree parameters' : 'Assembly parameters'}
+          </div>
+          {template === 'step-import-3d' ? (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-2">
+              <label className="block">
+                <span className="text-xs" style={{ color: '#8ba8cc', fontSize: 10 }}>STEP file (max 2,000,000 bytes)</span>
+                <input
+                  data-testid="cad-step-file"
+                  type="file"
+                  accept=".step,.stp"
+                  className="af-input w-full text-xs"
+                  disabled={busy}
+                  onChange={(event) => void handleStepFile(event)}
+                />
+              </label>
+              <label className="block">
+                <span className="text-xs" style={{ color: '#8ba8cc', fontSize: 10 }}>Part name (optional)</span>
+                <input
+                  data-testid="cad-step-name"
+                  type="text"
+                  className="af-input w-full text-xs"
+                  maxLength={32}
+                  placeholder="e.g. pump housing"
+                  value={stepName}
+                  disabled={busy}
+                  onChange={(event) => setStepName(event.target.value)}
+                />
+              </label>
+              <div className="text-xs self-end" style={{ color: '#7688a6', fontSize: 10 }} data-testid="cad-step-file-note">
+                {stepFileName && stepBytes !== null
+                  ? `${stepFileName} · ${stepBytes} bytes loaded`
+                  : 'Choose a STEP file, or paste base64 below.'}
+              </div>
+              <label className="block md:col-span-3">
+                <span className="text-xs" style={{ color: '#8ba8cc', fontSize: 10 }}>STEP base64 (filled by upload or paste)</span>
+                <textarea
+                  data-testid="cad-step-base64"
+                  className="af-input w-full text-xs font-mono"
+                  rows={4}
+                  value={stepBase64}
+                  disabled={busy}
+                  onChange={(event) => {
+                    setStepBase64(event.target.value);
+                    setStepFileName(null);
+                    setStepBytes(null);
+                  }}
+                />
+              </label>
+            </div>
+          ) : (
+            <label className="block mt-2">
+              <span className="text-xs" style={{ color: '#8ba8cc', fontSize: 10 }}>
+                {template === 'general-3d' ? 'Feature tree JSON (metres)' : 'Assembly JSON (metres)'}
+              </span>
+              <textarea
+                data-testid="cad-advanced-parameters"
+                className="af-input w-full text-xs font-mono"
+                rows={10}
+                spellCheck={false}
+                value={advancedParameters}
+                disabled={busy}
+                onChange={(event) => setAdvancedParameters(event.target.value)}
+              />
+            </label>
+          )}
+        </div>
+      )}
+
+      {isAdvanced ? (
+        <div className="mt-3 rounded-md p-3" data-testid="cad-advanced-cam-settings" style={{ background: 'rgba(0,0,0,0.18)', border: '1px solid rgba(0,212,255,0.08)' }}>
+          <div className="text-xs font-semibold" style={{ color: '#e8f4ff' }}>
+            Advanced CAM (required)
+          </div>
+          <p className="text-xs mt-1" style={{ color: '#7688a6', fontSize: 10, lineHeight: 1.5 }}>
+            Requires an explicit process, process parameters, and a machine profile. The server checks toolpath bounds against CAD bounds and validates the rendered G-code against the declared travel, rotary, feed, spindle, axis, and tool-change limits. This is a deterministic starting plan, not machine certification.
+            {advancedProcess === 'indexed_4_axis' && ' Indexed 4-axis drilling needs machine axes >= 4 and max_a_deg.'}
+            {advancedProcess === 'indexed_5_axis' && ' Indexed 5-axis (A + C) drilling needs machine axes = 5, max_a_deg, and max_c_deg. It is indexed, not simultaneous 5-axis.'}
+          </p>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-2">
+            <label className="block">
+              <span className="text-xs" style={{ color: '#8ba8cc', fontSize: 10 }}>Advanced CAM process</span>
+              <select
+                data-testid="cad-advanced-process"
+                className="af-input w-full text-xs"
+                value={advancedProcess}
+                disabled={busy}
+                onChange={(event) => {
+                  const next = event.target.value as AdvancedCamProcess;
+                  setAdvancedProcess(next);
+                  setAdvancedProcessParameters(ADVANCED_PROCESS_SAMPLE_JSON[next]);
+                  setAdvancedMachine(ADVANCED_MACHINE_SAMPLE_JSON[next]);
+                }}
+              >
+                {ADVANCED_CAM_PROCESSES.map((process) => (
+                  <option key={process} value={process}>{ADVANCED_PROCESS_LABELS[process]} · {process}</option>
+                ))}
+              </select>
+            </label>
+            <label className="block md:col-span-3">
+              <span className="text-xs" style={{ color: '#8ba8cc', fontSize: 10 }}>Process parameters (JSON)</span>
+              <textarea
+                data-testid="cad-advanced-process-parameters"
+                className="af-input w-full text-xs font-mono"
+                rows={8}
+                spellCheck={false}
+                value={advancedProcessParameters}
+                disabled={busy}
+                onChange={(event) => setAdvancedProcessParameters(event.target.value)}
+              />
+            </label>
+            <label className="block md:col-span-3">
+              <span className="text-xs" style={{ color: '#8ba8cc', fontSize: 10 }}>Machine profile (JSON)</span>
+              <textarea
+                data-testid="cad-advanced-machine"
+                className="af-input w-full text-xs font-mono"
+                rows={8}
+                spellCheck={false}
+                value={advancedMachine}
+                disabled={busy}
+                onChange={(event) => setAdvancedMachine(event.target.value)}
+              />
+            </label>
+          </div>
+        </div>
+      ) : (
+        <div className="mt-3 rounded-md p-3" data-testid="cad-cam-settings" style={{ background: 'rgba(0,0,0,0.18)', border: '1px solid rgba(0,212,255,0.08)' }}>
+          <div className="text-xs font-semibold" style={{ color: '#e8f4ff' }}>
+            CAM settings (optional)
+          </div>
+          <p className="text-xs mt-1" style={{ color: '#7688a6', fontSize: 10, lineHeight: 1.5 }}>
+            Leave a field blank to use the default. These values apply to the profile and center-bore pocket end mill; drilling keeps the diameter-matched drill defaults.
+            {template === 'mounting-bracket-3d' && ' If set, CAM stock thickness must equal the bracket thickness.'}
+            {template === 'flange-3d' && ' If set, CAM stock thickness must equal the flange thickness.'}
+          </p>
+          <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-5 gap-3 mt-2">
+            {CAM_FIELDS.map((field) => (
+              <label key={field.key} className="block">
+                <span className="text-xs" style={{ color: '#8ba8cc', fontSize: 10 }}>{field.label}</span>
+                <input
+                  data-testid={field.testId}
+                  type="number"
+                  className="af-input w-full text-xs"
+                  min={field.min}
+                  max={field.max}
+                  step={field.step}
+                  placeholder={field.key === 'stockThicknessMm' && template === 'mounting-bracket-3d'
+                    ? `default ${Number.isFinite(bracket.thicknessMm) ? bracket.thicknessMm : 6}`
+                    : field.key === 'stockThicknessMm' && template === 'flange-3d'
+                      ? `default ${Number.isFinite(flange.thicknessMm) ? flange.thicknessMm : 8}`
+                      : field.placeholder}
+                  value={camSettings[field.key] ?? ''}
+                  disabled={busy}
+                  onChange={(event) => {
+                    const value = event.target.value === '' ? null : Number(event.target.value);
+                    setCamSettings((previous) => ({ ...previous, [field.key]: value }));
+                  }}
+                />
+              </label>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-2 mt-3">
         <button
@@ -547,7 +1077,7 @@ export const CADJobPanel: React.FC = () => {
         </div>
       )}
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-2 mt-3">
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-2 mt-3">
         <div
           data-testid="cad-qa-status"
           className="rounded-md px-3 py-2 text-xs"
@@ -572,6 +1102,19 @@ export const CADJobPanel: React.FC = () => {
           </div>
           {meshGate.detail && (
             <div style={{ color: '#8ba8cc', fontSize: 10, marginTop: 3 }}>{meshGate.detail}</div>
+          )}
+        </div>
+        <div
+          data-testid="cad-cam-status"
+          className="rounded-md px-3 py-2 text-xs"
+          style={{ background: 'rgba(0,0,0,0.22)', border: '1px solid rgba(0,212,255,0.10)', color: gateColor(camGate.state) }}
+        >
+          <div className="flex items-center gap-2">
+            {camGate.state === 'passed' ? <CheckCircle size={12} /> : <Activity size={12} />}
+            <span data-testid="cad-cam-text">{gateText('CAM gate', camGate)}</span>
+          </div>
+          {camGate.detail && (
+            <div style={{ color: '#8ba8cc', fontSize: 10, marginTop: 3 }}>{camGate.detail}</div>
           )}
         </div>
       </div>
@@ -620,8 +1163,8 @@ export const CADJobPanel: React.FC = () => {
 
       {job.status === 'succeeded' && (
         <p className="text-xs mt-2" style={{ color: '#ffd27a', fontSize: 10 }}>
-          Job completed with validated artifacts. This confirms geometry/mesh gates and file hashes only;
-          it is not a physics result, design validation, or certification.
+          Job completed with validated artifacts. This confirms geometry, mesh, and CAM gates and file hashes only.
+          The G-code is a deterministic starting CAM plan; for advanced CAM it is checked against the declared machine profile limits only. It is not machine certification, a physics result, design validation, or certification.
         </p>
       )}
     </div>

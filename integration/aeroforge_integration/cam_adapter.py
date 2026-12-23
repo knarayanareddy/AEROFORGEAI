@@ -1,0 +1,775 @@
+"""Deterministic CAM toolpath generation and G-code export for CAD templates.
+
+This module is independent of OpenCADStudio and of the CAD kernel. It turns a
+validated ``aeroforge.cad-request.v1`` request plus the CAD geometry metadata
+(``faces.json``) into an explicit 2.5-D CNC milling plan for the fixed
+templates, or dispatches general templates to the advanced CAM planner
+(turning, 3-D surface finishing, indexed 4-axis drilling, and indexed 5-axis
+drilling). It does not guess machine parameters from external services,
+does not execute generated code, and never claims machine certification or
+collision simulation.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+from .cad_contract import validate_cad_request
+from .cam_advanced import (
+    ADVANCED_PROCESSES,
+    CAM_GENERATOR,
+    CAM_PLAN_SCHEMA,
+    GEOMETRY_SCHEMA,
+    _all_finite,
+    _clean,
+    _format,
+    generate_advanced_cam,
+    validate_gcode_against_machine,
+)
+
+CAM_GENERATOR_NAME = CAM_GENERATOR["name"]
+CAM_GENERATOR_VERSION = CAM_GENERATOR["version"]
+CAM_PROCESS = "cnc_milling_2_5d"
+CAM_STEM_BY_TEMPLATE = {
+    "wedge-2d": "wedge",
+    "mounting-bracket-3d": "part",
+    "flange-3d": "flange",
+    "general-3d": "model",
+    "step-import-3d": "imported",
+    "assembly-3d": "assembly",
+}
+GENERAL_CAM_TEMPLATES = ("general-3d", "step-import-3d", "assembly-3d")
+
+SAFE_Z_MM = 10.0
+STOCK_MARGIN_MM = 5.0
+THROUGH_ALLOWANCE_MM = 0.5
+MAX_STEPDOWN_MM = 3.0
+END_MILL_DIAMETER_MM = 3.0
+END_MILL_RADIUS_MM = END_MILL_DIAMETER_MM / 2.0
+END_MILL_FLUTES = 2
+END_MILL_SPINDLE_RPM = 12000
+END_MILL_FEED_MM_MIN = 300.0
+END_MILL_PLUNGE_MM_MIN = 100.0
+DRILL_FLUTES = 2
+DRILL_SPINDLE_RPM = 3000
+DRILL_FEED_MM_MIN = 80.0
+DRILL_PLUNGE_MM_MIN = 80.0
+WEDGE_ASSUMED_STOCK_THICKNESS_MM = 6.0
+CORNER_ARC_SEGMENTS = 16
+CIRCLE_SEGMENTS = 64
+BORE_STEPOVER_FRACTION = 0.5
+
+
+def _point(x: float, y: float) -> list[float]:
+    return [_clean(x), _clean(y)]
+
+
+def _signed_area(points_m: list[tuple[float, float]]) -> float:
+    total = 0.0
+    count = len(points_m)
+    for index in range(count):
+        x0, y0 = points_m[index]
+        x1, y1 = points_m[(index + 1) % count]
+        total += x0 * y1 - y0 * x1
+    return total / 2.0
+
+
+def _outline_bounds_m(points_m: list[tuple[float, float]]) -> dict[str, list[float]]:
+    xs = [point[0] for point in points_m]
+    ys = [point[1] for point in points_m]
+    return {
+        "x": [_clean(min(xs), 12), _clean(max(xs), 12)],
+        "y": [_clean(min(ys), 12), _clean(max(ys), 12)],
+    }
+
+
+def _wedge_outline_m(parameters: dict[str, float]) -> list[tuple[float, float]]:
+    theta_deg = parameters["theta_deg"]
+    x0, nose_x, ramp_end_x, x1, height = -1.0, 0.0, 1.0, 3.0, 1.0
+    ramp_y = math.tan(math.radians(theta_deg)) * (ramp_end_x - nose_x)
+    outline = [
+        (x0, 0.0),
+        (nose_x, 0.0),
+        (ramp_end_x, ramp_y),
+        (x1, ramp_y),
+        (x1, height),
+        (x0, height),
+    ]
+    if _signed_area(outline) < 0.0:
+        outline.reverse()
+    return outline
+
+
+def _bracket_outline_m(parameters: dict[str, float]) -> list[tuple[float, float]]:
+    half_length = parameters["length_m"] / 2.0
+    half_width = parameters["width_m"] / 2.0
+    radius = parameters["corner_radius_m"]
+    if radius <= 0.0:
+        outline = [
+            (-half_length, -half_width),
+            (half_length, -half_width),
+            (half_length, half_width),
+            (-half_length, half_width),
+        ]
+        return outline if _signed_area(outline) > 0.0 else list(reversed(outline))
+
+    points: list[tuple[float, float]] = [(-(half_length - radius), -half_width)]
+    corners = [
+        (half_length - radius, -half_width + radius, -90.0, 0.0),
+        (half_length - radius, half_width - radius, 0.0, 90.0),
+        (-half_length + radius, half_width - radius, 90.0, 180.0),
+        (-half_length + radius, -half_width + radius, 180.0, 270.0),
+    ]
+    for cx, cy, start_deg, end_deg in corners:
+        for index in range(CORNER_ARC_SEGMENTS + 1):
+            angle = math.radians(start_deg + (end_deg - start_deg) * index / CORNER_ARC_SEGMENTS)
+            points.append((cx + radius * math.cos(angle), cy + radius * math.sin(angle)))
+
+    deduped: list[tuple[float, float]] = []
+    for point in points:
+        if deduped and math.hypot(point[0] - deduped[-1][0], point[1] - deduped[-1][1]) < 1e-12:
+            continue
+        deduped.append(point)
+    if len(deduped) > 1 and math.hypot(deduped[0][0] - deduped[-1][0], deduped[0][1] - deduped[-1][1]) < 1e-12:
+        deduped.pop()
+    if _signed_area(deduped) < 0.0:
+        deduped.reverse()
+    return deduped
+
+
+def _bracket_hole_centres_m(parameters: dict[str, float]) -> list[tuple[float, float]]:
+    length = parameters["length_m"]
+    width = parameters["width_m"]
+    inset = parameters["hole_inset_m"]
+    return [
+        (sx * (length / 2.0 - inset), sy * (width / 2.0 - inset))
+        for sx in (-1.0, 1.0)
+        for sy in (-1.0, 1.0)
+    ]
+
+
+def _circle_outline_m(
+    radius_m: float, segments: int = CIRCLE_SEGMENTS
+) -> list[tuple[float, float]]:
+    if not math.isfinite(radius_m) or radius_m <= 0.0:
+        raise ValueError("CAM circle outline radius must be positive and finite")
+    return [
+        (
+            radius_m * math.cos(2.0 * math.pi * index / segments),
+            radius_m * math.sin(2.0 * math.pi * index / segments),
+        )
+        for index in range(segments)
+    ]
+
+
+def _flange_bolt_circle_centres_m(parameters: dict[str, Any]) -> list[tuple[float, float]]:
+    radius = parameters["bolt_circle_diameter_m"] / 2.0
+    count = int(parameters["bolt_hole_count"])
+    return [
+        (
+            radius * math.cos(2.0 * math.pi * index / count),
+            radius * math.sin(2.0 * math.pi * index / count),
+        )
+        for index in range(count)
+    ]
+
+
+def _circle_path_mm(radius_mm: float, segments: int = CIRCLE_SEGMENTS) -> list[list[float]]:
+    if not math.isfinite(radius_mm) or radius_mm <= 0.0:
+        raise ValueError("CAM circle path radius must be positive and finite")
+    return [
+        _point(
+            radius_mm * math.cos(2.0 * math.pi * index / segments),
+            radius_mm * math.sin(2.0 * math.pi * index / segments),
+        )
+        for index in range(segments)
+    ]
+
+
+def _circular_pocket_rings_mm(
+    bore_diameter_mm: float,
+    tool_radius_mm: float,
+    segments: int = CIRCLE_SEGMENTS,
+) -> list[list[list[float]]]:
+    if not math.isfinite(bore_diameter_mm) or bore_diameter_mm <= 0.0:
+        raise ValueError("CAM flange bore diameter must be positive and finite")
+    if not math.isfinite(tool_radius_mm) or tool_radius_mm <= 0.0:
+        raise ValueError("CAM tool radius must be positive and finite")
+    bore_radius_mm = bore_diameter_mm / 2.0
+    max_radius_mm = bore_radius_mm - tool_radius_mm
+    if max_radius_mm <= 1e-9:
+        raise ValueError("CAM tool diameter must be smaller than the flange bore diameter")
+    stepover_mm = max(0.01, tool_radius_mm * 2.0 * BORE_STEPOVER_FRACTION)
+    current = min(tool_radius_mm, max_radius_mm)
+    radii: list[float] = []
+    while current < max_radius_mm - 1e-9:
+        radii.append(round(current, 6))
+        current += stepover_mm
+    radii.append(round(max_radius_mm, 6))
+    return [_circle_path_mm(radius, segments) for radius in radii]
+
+
+def _offset_polygon(points: list[list[float]], distance: float) -> list[list[float]]:
+    """Offset a CCW polygon outward by ``distance`` with miter joins."""
+    count = len(points)
+    if count < 3:
+        raise ValueError("CAM profile needs at least three points")
+    normals: list[tuple[float, float]] = []
+    directions: list[tuple[float, float]] = []
+    for index in range(count):
+        x0, y0 = points[index]
+        x1, y1 = points[(index + 1) % count]
+        dx, dy = x1 - x0, y1 - y0
+        length = math.hypot(dx, dy)
+        if length <= 1e-12:
+            raise ValueError("CAM profile has a zero-length edge")
+        directions.append((dx / length, dy / length))
+        normals.append((dy / length, -dx / length))
+
+    result: list[list[float]] = []
+    for index in range(count):
+        p = points[index]
+        prev_n = normals[index - 1]
+        cur_n = normals[index]
+        ax, ay = p[0] + prev_n[0] * distance, p[1] + prev_n[1] * distance
+        bx, by = p[0] + cur_n[0] * distance, p[1] + cur_n[1] * distance
+        d1 = directions[index - 1]
+        d2 = directions[index]
+        denominator = d1[0] * d2[1] - d1[1] * d2[0]
+        if abs(denominator) <= 1e-12:
+            result.append(_point(bx, by))
+            continue
+        t = ((bx - ax) * d2[1] - (by - ay) * d2[0]) / denominator
+        result.append(_point(ax + d1[0] * t, ay + d1[1] * t))
+    return result
+
+
+def _distance(a: list[float], b: list[float]) -> float:
+    return math.hypot(b[0] - a[0], b[1] - a[1])
+
+
+def _path_length(points: list[list[float]], *, closed: bool) -> float:
+    total = 0.0
+    for index in range(len(points) - 1):
+        total += _distance(points[index], points[index + 1])
+    if closed and len(points) > 1:
+        total += _distance(points[-1], points[0])
+    return total
+
+
+def _depth_passes(total_depth_mm: float, stepdown_mm: float = MAX_STEPDOWN_MM) -> list[float]:
+    if not math.isfinite(total_depth_mm) or total_depth_mm <= 0.0:
+        raise ValueError("CAM cut depth must be positive and finite")
+    if not math.isfinite(stepdown_mm) or stepdown_mm <= 0.0:
+        raise ValueError("CAM stepdown must be positive and finite")
+    depths: list[float] = []
+    current = 0.0
+    while current + stepdown_mm < total_depth_mm - 1e-9:
+        current += stepdown_mm
+        depths.append(_clean(-current))
+    depths.append(_clean(-total_depth_mm))
+    return depths
+
+
+def _end_mill_tool(settings: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": "T1",
+        "number": 1,
+        "type": "end_mill",
+        "diameter_mm": settings["tool_diameter_mm"],
+        "flutes": END_MILL_FLUTES,
+        "spindle_rpm": settings["spindle_rpm"],
+        "feed_mm_min": settings["feed_mm_min"],
+        "plunge_mm_min": settings["plunge_mm_min"],
+    }
+
+
+def _drill_tool(hole_diameter_mm: float) -> dict[str, Any]:
+    return {
+        "id": "T2",
+        "number": 2,
+        "type": "drill",
+        "diameter_mm": _clean(hole_diameter_mm),
+        "flutes": DRILL_FLUTES,
+        "spindle_rpm": DRILL_SPINDLE_RPM,
+        "feed_mm_min": DRILL_FEED_MM_MIN,
+        "plunge_mm_min": DRILL_PLUNGE_MM_MIN,
+    }
+
+
+def _check_geometry_metadata(
+    validated: dict[str, Any],
+    geometry_metadata: dict[str, Any],
+) -> dict[str, Any]:
+    if not isinstance(geometry_metadata, dict):
+        raise ValueError("CAD geometry metadata must be a JSON object")
+    if geometry_metadata.get("schema") != GEOMETRY_SCHEMA:
+        raise ValueError(f"CAM requires geometry metadata schema {GEOMETRY_SCHEMA!r}")
+    if geometry_metadata.get("template") != validated["template"]:
+        raise ValueError("CAD geometry metadata template does not match the CAM request")
+    qa = geometry_metadata.get("qa")
+    if not isinstance(qa, dict) or qa.get("passed") is not True:
+        raise ValueError("CAM requires a passed CAD geometry QA report")
+    dimension = geometry_metadata.get("dimension")
+    expected_dimension = 2 if validated["template"] == "wedge-2d" else 3
+    if isinstance(dimension, bool) or dimension != expected_dimension:
+        raise ValueError(f"CAM template requires dimension {expected_dimension}")
+    bounds = geometry_metadata.get("expected_bounds_m")
+    if not isinstance(bounds, dict):
+        raise ValueError("CAD geometry metadata is missing expected bounds")
+    for axis in ("x", "y", "z"):
+        values = bounds.get(axis)
+        if (
+            not isinstance(values, list)
+            or len(values) != 2
+            or any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) for value in values)
+            or float(values[0]) > float(values[1])
+        ):
+            raise ValueError(f"CAD geometry metadata bounds.{axis} is invalid")
+    return bounds
+
+
+def _bounds_close(
+    actual: dict[str, list[float]],
+    expected: dict[str, Any],
+    *,
+    tolerance: float,
+) -> bool:
+    for axis in ("x", "y", "z"):
+        for index in (0, 1):
+            if abs(float(actual[axis][index]) - float(expected[axis][index])) > tolerance:
+                return False
+    return True
+
+
+def _toolpath_within_stock(plan: dict[str, Any]) -> bool:
+    bounds = plan["stock"]["bounds_mm"]
+    x_low, x_high = bounds["x"]
+    y_low, y_high = bounds["y"]
+    z_low = bounds["z"][0]
+    for operation in plan["operations"]:
+        tool = next(item for item in plan["tools"] if item["id"] == operation["tool"])
+        radius = float(tool["diameter_mm"]) / 2.0
+        if operation["type"] in ("profile", "pocket"):
+            for path_pass in operation["passes"]:
+                if not (z_low - THROUGH_ALLOWANCE_MM - 1e-6 <= path_pass["z_mm"] <= 0.0):
+                    return False
+                for x, y in path_pass["points_mm"]:
+                    if (
+                        x - radius < x_low - 1e-6
+                        or x + radius > x_high + 1e-6
+                        or y - radius < y_low - 1e-6
+                        or y + radius > y_high + 1e-6
+                    ):
+                        return False
+        elif operation["type"] == "drill":
+            for hole in operation["holes"]:
+                if not (z_low - THROUGH_ALLOWANCE_MM - 1e-6 <= hole["depth_mm"] <= 0.0):
+                    return False
+                if (
+                    hole["x_mm"] - radius < x_low - 1e-6
+                    or hole["x_mm"] + radius > x_high + 1e-6
+                    or hole["y_mm"] - radius < y_low - 1e-6
+                    or hole["y_mm"] + radius > y_high + 1e-6
+                ):
+                    return False
+    return True
+
+
+def _resolved_cam_settings(validated: dict[str, Any]) -> dict[str, Any]:
+    template = validated["template"]
+    parameters = validated["parameters"]
+    overrides = validated.get("cam") or {}
+    if template == "wedge-2d":
+        default_stock_thickness_mm = WEDGE_ASSUMED_STOCK_THICKNESS_MM
+        stock_thickness_source = "assumed_default_6_mm_plate"
+    else:
+        default_stock_thickness_mm = _clean(parameters["thickness_m"] * 1000.0)
+        stock_thickness_source = "cad_thickness_parameter"
+    if "stock_thickness_mm" in overrides:
+        stock_thickness_mm = _clean(float(overrides["stock_thickness_mm"]))
+        stock_thickness_source = "request_cam_stock_thickness"
+    else:
+        stock_thickness_mm = default_stock_thickness_mm
+    tool_diameter_mm = _clean(float(overrides.get("tool_diameter_mm", END_MILL_DIAMETER_MM)))
+    tool_radius_mm = _clean(tool_diameter_mm / 2.0)
+    return {
+        "stock_thickness_mm": stock_thickness_mm,
+        "stock_thickness_source": stock_thickness_source,
+        "tool_diameter_mm": tool_diameter_mm,
+        "tool_radius_mm": tool_radius_mm,
+        "feed_mm_min": _clean(float(overrides.get("feed_mm_min", END_MILL_FEED_MM_MIN))),
+        "plunge_mm_min": _clean(float(overrides.get("plunge_mm_min", END_MILL_PLUNGE_MM_MIN))),
+        "spindle_rpm": int(overrides.get("spindle_rpm", END_MILL_SPINDLE_RPM)),
+        "stock_margin_mm": _clean(max(STOCK_MARGIN_MM, tool_diameter_mm + 2.0)),
+    }
+
+
+def _build_plan(
+    validated: dict[str, Any],
+    geometry_metadata: dict[str, Any],
+) -> dict[str, Any]:
+    template = validated["template"]
+    parameters = validated["parameters"]
+    stem = CAM_STEM_BY_TEMPLATE[template]
+    expected_geometry_bounds = _check_geometry_metadata(validated, geometry_metadata)
+    settings = _resolved_cam_settings(validated)
+
+    bore_diameter_mm: float | None = None
+    if template == "wedge-2d":
+        outline_m = _wedge_outline_m(parameters)
+        geometry_bounds = _outline_bounds_m(outline_m)
+        geometry_bounds["z"] = [0.0, 0.0]
+        outline_mm = [_point(x * 1000.0, y * 1000.0) for x, y in outline_m]
+        hole_centres_mm: list[list[float]] = []
+        hole_diameter_mm = 0.0
+    elif template == "mounting-bracket-3d":
+        outline_m = _bracket_outline_m(parameters)
+        geometry_bounds = _outline_bounds_m(outline_m)
+        geometry_bounds["z"] = [0.0, _clean(parameters["thickness_m"], 12)]
+        outline_mm = [_point(x * 1000.0, y * 1000.0) for x, y in outline_m]
+        hole_centres_mm = [
+            _point(x * 1000.0, y * 1000.0)
+            for x, y in _bracket_hole_centres_m(parameters)
+        ]
+        hole_diameter_mm = _clean(parameters["hole_diameter_m"] * 1000.0)
+    else:
+        outline_m = _circle_outline_m(parameters["outer_diameter_m"] / 2.0)
+        geometry_bounds = _outline_bounds_m(outline_m)
+        geometry_bounds["z"] = [0.0, _clean(parameters["thickness_m"], 12)]
+        outline_mm = [_point(x * 1000.0, y * 1000.0) for x, y in outline_m]
+        hole_centres_mm = [
+            _point(x * 1000.0, y * 1000.0)
+            for x, y in _flange_bolt_circle_centres_m(parameters)
+        ]
+        hole_diameter_mm = _clean(parameters["bolt_hole_diameter_m"] * 1000.0)
+        bore_diameter_mm = _clean(parameters["bore_diameter_m"] * 1000.0)
+
+    stock_thickness_mm = settings["stock_thickness_mm"]
+    stock_thickness_source = settings["stock_thickness_source"]
+    stock_margin_mm = settings["stock_margin_mm"]
+
+    span_m = max(
+        float(geometry_bounds["x"][1]) - float(geometry_bounds["x"][0]),
+        float(geometry_bounds["y"][1]) - float(geometry_bounds["y"][0]),
+        abs(float(geometry_bounds["z"][1]) - float(geometry_bounds["z"][0])),
+        1e-6,
+    )
+    geometry_matches_request = _bounds_close(
+        geometry_bounds,
+        expected_geometry_bounds,
+        tolerance=max(1e-9, span_m * 1e-6),
+    )
+
+    x_values = [point[0] for point in outline_mm]
+    y_values = [point[1] for point in outline_mm]
+    part_bounds_mm = {
+        "x": [_clean(min(x_values)), _clean(max(x_values))],
+        "y": [_clean(min(y_values)), _clean(max(y_values))],
+    }
+    stock_bounds = {
+        "x": [_clean(part_bounds_mm["x"][0] - stock_margin_mm), _clean(part_bounds_mm["x"][1] + stock_margin_mm)],
+        "y": [_clean(part_bounds_mm["y"][0] - stock_margin_mm), _clean(part_bounds_mm["y"][1] + stock_margin_mm)],
+        "z": [_clean(-stock_thickness_mm), 0.0],
+    }
+
+    if template == "flange-3d":
+        profile_radius_mm = (parameters["outer_diameter_m"] / 2.0) * 1000.0 + settings["tool_radius_mm"]
+        tool_path_mm = _circle_path_mm(profile_radius_mm)
+    else:
+        tool_path_mm = _offset_polygon(outline_mm, settings["tool_radius_mm"])
+    total_cut_depth_mm = stock_thickness_mm + THROUGH_ALLOWANCE_MM
+    depths = _depth_passes(total_cut_depth_mm)
+    profile_passes = [
+        {"z_mm": depth, "points_mm": tool_path_mm}
+        for depth in depths
+    ]
+    profile_cut_length = _path_length(tool_path_mm, closed=True) * len(profile_passes)
+
+    tools: list[dict[str, Any]] = []
+    operations: list[dict[str, Any]] = []
+    if template in ("mounting-bracket-3d", "flange-3d"):
+        drill_tool = _drill_tool(hole_diameter_mm)
+        tools.append(drill_tool)
+        holes = [
+            {
+                "x_mm": x,
+                "y_mm": y,
+                "depth_mm": _clean(-total_cut_depth_mm),
+            }
+            for x, y in hole_centres_mm
+        ]
+        drill_id = "drill_mounting_holes" if template == "mounting-bracket-3d" else "drill_bolt_holes"
+        operations.append(
+            {
+                "id": drill_id,
+                "type": "drill",
+                "tool": drill_tool["id"],
+                "holes": holes,
+                "feed_mm_min": drill_tool["feed_mm_min"],
+                "plunge_mm_min": drill_tool["plunge_mm_min"],
+                "cut_length_mm": _clean(len(holes) * total_cut_depth_mm),
+            }
+        )
+
+    end_mill = _end_mill_tool(settings)
+    tools.append(end_mill)
+    if template == "flange-3d":
+        if bore_diameter_mm is None:
+            raise ValueError("flange CAM requires a center bore diameter")
+        bore_rings = _circular_pocket_rings_mm(bore_diameter_mm, settings["tool_radius_mm"])
+        pocket_passes: list[dict[str, Any]] = []
+        pocket_cut_length = 0.0
+        for depth in depths:
+            for ring in bore_rings:
+                pocket_passes.append({"z_mm": depth, "points_mm": ring})
+                pocket_cut_length += _path_length(ring, closed=True)
+        operations.append(
+            {
+                "id": "pocket_center_bore",
+                "type": "pocket",
+                "tool": end_mill["id"],
+                "closed": True,
+                "passes": pocket_passes,
+                "feed_mm_min": end_mill["feed_mm_min"],
+                "plunge_mm_min": end_mill["plunge_mm_min"],
+                "cut_length_mm": _clean(pocket_cut_length),
+            }
+        )
+    operations.append(
+        {
+            "id": "profile_outer",
+            "type": "profile",
+            "tool": end_mill["id"],
+            "closed": True,
+            "offset_mm": settings["tool_radius_mm"],
+            "passes": profile_passes,
+            "feed_mm_min": end_mill["feed_mm_min"],
+            "plunge_mm_min": end_mill["plunge_mm_min"],
+            "cut_length_mm": _clean(profile_cut_length),
+        }
+    )
+
+    estimated_cut_length_mm = _clean(
+        sum(float(operation["cut_length_mm"]) for operation in operations)
+    )
+    plan: dict[str, Any] = {
+        "schema": CAM_PLAN_SCHEMA,
+        "provenance": "DETERMINISTIC_CAM_GENERATED",
+        "generator": {"name": CAM_GENERATOR_NAME, "version": CAM_GENERATOR_VERSION},
+        "template": template,
+        "artifact_stem": stem,
+        "process": CAM_PROCESS,
+        "units": {"input": "m", "gcode": "mm"},
+        "coordinate_system": {
+            "name": "part_xy_datum_stock_top",
+            "description": "G-code is in millimetres. X and Y match the CAD axes. Z=0 is the stock top surface; all cutting depths are negative.",
+            "z_offset_mm": _clean(-stock_thickness_mm) if template != "wedge-2d" else 0.0,
+        },
+        "stock": {
+            "bounds_mm": stock_bounds,
+            "thickness_mm": stock_thickness_mm,
+            "thickness_source": stock_thickness_source,
+            "margin_mm": stock_margin_mm,
+            "part_bounds_mm": part_bounds_mm,
+        },
+        "settings": {
+            "stock_thickness_mm": stock_thickness_mm,
+            "tool_diameter_mm": settings["tool_diameter_mm"],
+            "feed_mm_min": settings["feed_mm_min"],
+            "plunge_mm_min": settings["plunge_mm_min"],
+            "spindle_rpm": settings["spindle_rpm"],
+            "overrides": dict(validated.get("cam") or {}),
+        },
+        "safe_z_mm": SAFE_Z_MM,
+        "tools": tools,
+        "operations": operations,
+        "estimated_cut_length_mm": estimated_cut_length_mm,
+        "checks": {
+            "geometry_matches_request": bool(geometry_matches_request),
+            "all_coordinates_finite": _all_finite(
+                {
+                    "stock": stock_bounds,
+                    "operations": [
+                        operation.get("passes", operation.get("holes", []))
+                        for operation in operations
+                    ],
+                }
+            ),
+        },
+        "limitations": [
+            "Deterministic 2.5-D template CAM only; advanced templates use turning, 3-D surface, indexed 4-axis, or indexed 5-axis plans. No arbitrary B-rep surface strategies, rest machining, collision simulation, or post-processor tuning.",
+            "Generated G-code is a starting plan. Verify tooling, work holding, feeds, speeds, and machine post requirements before machining.",
+            "Wedge-2d has no CAD thickness parameter; stock thickness defaults to 6 mm and can be set with cam.stock_thickness_mm.",
+            "Machine validation checks only declared profile limits; dimensional inspection and machine certification are not claimed.",
+        ],
+    }
+    plan["checks"]["toolpath_within_stock"] = _toolpath_within_stock(plan)
+    return plan
+
+
+def _render_gcode(plan: dict[str, Any]) -> str:
+    tools = {tool["id"]: tool for tool in plan["tools"]}
+    lines: list[str] = [
+        "%",
+        f"(AEROFORGE CAM {CAM_GENERATOR_VERSION})",
+        f"(TEMPLATE: {plan['template']})",
+        f"(PROCESS: {plan['process']})",
+        "(UNITS: mm)",
+        "(PROVENANCE: DETERMINISTIC_CAM_GENERATED)",
+        "(WORK_ORIGIN: part XY datum at stock top, Z=0 top surface)",
+        "G21",
+        "G90",
+        "G94",
+        "G17",
+        "G40",
+        "G49",
+        "G54",
+        f"G0 Z{_format(plan['safe_z_mm'])}",
+    ]
+    current_tool_id: str | None = None
+    for operation in plan["operations"]:
+        tool = tools[operation["tool"]]
+        lines.append(f"(OP: {operation['id']})")
+        if current_tool_id != tool["id"]:
+            lines.append(f"T{tool['number']} M6")
+            current_tool_id = tool["id"]
+        lines.append(f"S{int(tool['spindle_rpm'])} M3")
+        if operation["type"] == "drill":
+            for hole in operation["holes"]:
+                lines.append(f"G0 Z{_format(plan['safe_z_mm'])}")
+                lines.append(f"G0 X{_format(hole['x_mm'])} Y{_format(hole['y_mm'])}")
+                lines.append(f"G1 Z{_format(hole['depth_mm'])} F{_format(operation['plunge_mm_min'])}")
+                lines.append(f"G0 Z{_format(plan['safe_z_mm'])}")
+        elif operation["type"] in ("profile", "pocket"):
+            for path_pass in operation["passes"]:
+                points = path_pass["points_mm"]
+                if not points:
+                    raise ValueError("CAM profile pass has no points")
+                start = points[0]
+                lines.append(f"G0 Z{_format(plan['safe_z_mm'])}")
+                lines.append(f"G0 X{_format(start[0])} Y{_format(start[1])}")
+                lines.append(f"G1 Z{_format(path_pass['z_mm'])} F{_format(operation['plunge_mm_min'])}")
+                for x, y in points[1:]:
+                    lines.append(f"G1 X{_format(x)} Y{_format(y)} F{_format(operation['feed_mm_min'])}")
+                if operation.get("closed"):
+                    lines.append(f"G1 X{_format(start[0])} Y{_format(start[1])} F{_format(operation['feed_mm_min'])}")
+                lines.append(f"G0 Z{_format(plan['safe_z_mm'])}")
+        else:
+            raise ValueError(f"unsupported CAM operation type: {operation['type']!r}")
+        lines.append("M5")
+    lines.extend(
+        [
+            f"G0 Z{_format(plan['safe_z_mm'])}",
+            "M5",
+            "M30",
+            "%",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def generate_cam(
+    request: dict[str, Any],
+    geometry_metadata: dict[str, Any],
+    outdir: Path,
+) -> dict[str, Any]:
+    """Validate inputs, build a toolpath plan, and write G-code plus plan JSON."""
+    validated = validate_cad_request(request)
+    template = validated["template"]
+    if template in GENERAL_CAM_TEMPLATES:
+        _check_geometry_metadata(validated, geometry_metadata)
+        cam_settings = validated.get("cam")
+        if not isinstance(cam_settings, dict):
+            raise ValueError(
+                f"{template} requires cam.process, cam.process_parameters, and cam.machine"
+            )
+        process = cam_settings.get("process")
+        if not isinstance(process, str) or process not in ADVANCED_PROCESSES:
+            raise ValueError(
+                f"{template} requires an advanced cam.process: {', '.join(ADVANCED_PROCESSES)}"
+            )
+        process_parameters = cam_settings.get("process_parameters")
+        if not isinstance(process_parameters, dict):
+            raise ValueError(f"{template} requires cam.process_parameters as a JSON object")
+        machine = cam_settings.get("machine")
+        if not isinstance(machine, dict):
+            raise ValueError(f"{template} requires cam.machine as a JSON object")
+        return generate_advanced_cam(
+            validated,
+            geometry_metadata,
+            Path(outdir),
+            stem=CAM_STEM_BY_TEMPLATE[template],
+            process=process,
+            parameters=process_parameters,
+            machine=machine,
+        )
+    plan = _build_plan(validated, geometry_metadata)
+    gcode_text = _render_gcode(plan)
+    outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    stem = CAM_STEM_BY_TEMPLATE[template]
+    gcode_path = outdir / f"{stem}.gcode"
+    gcode_path.write_text(gcode_text, encoding="utf-8", newline="\n")
+    gcode_bytes = gcode_path.read_bytes()
+    plan["gcode"] = {
+        "path": gcode_path.name,
+        "sha256": hashlib.sha256(gcode_bytes).hexdigest(),
+        "bytes": len(gcode_bytes),
+    }
+    plan["checks"]["gcode_nonempty"] = bool(
+        gcode_bytes
+        and gcode_text.startswith("%\n")
+        and gcode_text.rstrip().endswith("M30\n%")
+    )
+    cam_settings = validated.get("cam") or {}
+    machine = cam_settings.get("machine")
+    if machine is not None:
+        machine_validation = validate_gcode_against_machine(gcode_text, machine)
+        plan["machine"] = machine_validation["machine"]
+        plan["machine_validation"] = machine_validation
+        plan["checks"]["machine_validation"] = bool(machine_validation["passed"])
+    plan["passed"] = all(bool(value) for value in plan["checks"].values())
+    plan_path = outdir / "cam-plan.json"
+    plan_path.write_text(
+        json.dumps(plan, indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    if not plan["passed"]:
+        failed = sorted(key for key, value in plan["checks"].items() if not value)
+        raise ValueError(f"CAM checks failed: {', '.join(failed) or 'unknown check'}")
+    return plan
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--request",
+        type=Path,
+        required=True,
+        help="Path to a JSON typed CAD request (schema aeroforge.cad-request.v1)",
+    )
+    parser.add_argument(
+        "--metadata",
+        type=Path,
+        default=None,
+        help="Path to faces.json geometry metadata (default: <outdir>/faces.json)",
+    )
+    parser.add_argument("--outdir", type=Path, default=Path("build/cam"))
+    args = parser.parse_args()
+    try:
+        request = json.loads(args.request.read_text(encoding="utf-8"))
+        metadata_path = args.metadata if args.metadata is not None else args.outdir / "faces.json"
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        result = generate_cam(request, metadata, args.outdir)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RuntimeError) as exc:
+        raise SystemExit(f"CAM generation failed: {exc}") from exc
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

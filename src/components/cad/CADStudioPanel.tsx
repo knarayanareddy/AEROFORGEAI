@@ -34,6 +34,7 @@ import {
   type CadStudioReply,
   type CadStudioSession,
 } from '../../lib/cadStudioAgent';
+import { CadCamStudioPanel } from './CadCamStudioPanel';
 
 export interface CadStudioHostApi {
   ready: Promise<CadStudioHostApi>;
@@ -69,6 +70,16 @@ interface CommandLogEntry {
 }
 
 const LATEST_SKETCH_KEY = 'aeroforge.cad.latestSketch.v1';
+
+// Publish a sketch update only after hydration has completed and the sketch
+// content actually changes. This keeps a freshly mounted panel from
+// broadcasting its initial/default sketch and overwriting a saved CAM project
+// sketch.
+// Exported for focused unit tests.
+// eslint-disable-next-line react-refresh/only-export-components
+export function shouldPublishSketchChange(previousJson: string | null, nextJson: string): boolean {
+  return previousJson !== null && previousJson !== nextJson;
+}
 
 const TOOL_BUTTONS: Array<{ id: Tool; label: string; title: string; testId: string; icon: React.ReactNode }> = [
   { id: 'select', label: 'Select', title: 'Select and drag entities', testId: 'cad-studio-tool-select', icon: <MousePointer2 size={13} /> },
@@ -509,6 +520,8 @@ export const CADStudioPanel: React.FC = () => {
   const [promptText, setPromptText] = useState('');
   const [commandLog, setCommandLog] = useState<CommandLogEntry[]>([]);
   const [status, setStatus] = useState('Ready. Select a tool, draw on the canvas, or run a prompt.');
+  const [hydrated, setHydrated] = useState(false);
+  const publishedSketchRef = useRef<string | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -688,37 +701,48 @@ export const CADStudioPanel: React.FC = () => {
   }, []);
 
   // Load a saved local sketch once on mount. Corrupt saved data is ignored.
+  // Autosave waits for this attempt so the empty initial document cannot
+  // overwrite a saved sketch, including under React StrictMode double effects.
   useEffect(() => {
     try {
       const saved = window.localStorage.getItem(CAD_SKETCH_STORAGE_KEY);
-      if (!saved) return;
-      const validation = validateSketchDocument(JSON.parse(saved));
-      if (!validation.ok) return;
-      const session = createCadStudioSession(validation.document);
-      sessionRef.current = session;
-      docRef.current = validation.document;
-      setSketchDoc(validation.document);
-      setActiveLayerId(validation.document.layers[0].id);
-      setSelectedIds([]);
-      selectedIdsRef.current = [];
-      setStatus(`Loaded saved sketch (${validation.document.entities.length} entities).`);
-      window.requestAnimationFrame(() => fitDocumentRef.current(validation.document));
+      if (saved) {
+        const validation = validateSketchDocument(JSON.parse(saved));
+        if (validation.ok) {
+          const session = createCadStudioSession(validation.document);
+          sessionRef.current = session;
+          docRef.current = validation.document;
+          setSketchDoc(validation.document);
+          setActiveLayerId(validation.document.layers[0].id);
+          setSelectedIds([]);
+          selectedIdsRef.current = [];
+          setStatus(`Loaded saved sketch (${validation.document.entities.length} entities).`);
+          window.requestAnimationFrame(() => fitDocumentRef.current(validation.document));
+        }
+      }
     } catch {
       // Ignore unavailable storage or corrupt saved data.
+    } finally {
+      setHydrated(true);
     }
   }, []);
 
   // Autosave and publish the latest sketch JSON for other panels.
   useEffect(() => {
+    if (!hydrated) return;
     try {
       const json = JSON.stringify(sketchDoc);
       window.localStorage.setItem(CAD_SKETCH_STORAGE_KEY, json);
       window.localStorage.setItem(LATEST_SKETCH_KEY, json);
-      window.dispatchEvent(new CustomEvent('aeroforge-cad-sketch-change', { detail: json }));
+      const shouldPublish = shouldPublishSketchChange(publishedSketchRef.current, json);
+      publishedSketchRef.current = json;
+      if (shouldPublish) {
+        window.dispatchEvent(new CustomEvent('aeroforge-cad-sketch-change', { detail: json }));
+      }
     } catch {
       // Storage can be full or blocked; drafting still works in memory.
     }
-  }, [sketchDoc]);
+  }, [sketchDoc, hydrated]);
 
   // Host-page automation API for agents, LLMs, and browser tests.
   useEffect(() => {
@@ -1640,6 +1664,7 @@ export const CADStudioPanel: React.FC = () => {
           </div>
         </div>
       </div>
+      <CadCamStudioPanel />
     </div>
   );
 };

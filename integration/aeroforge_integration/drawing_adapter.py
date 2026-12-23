@@ -1,0 +1,1377 @@
+"""Deterministic engineering drawing generation from a 3-D STEP file.
+
+The adapter imports a STEP shape with CadQuery/OpenCASCADE, projects real
+visible and hidden edges into front/top/right orthographic views plus an
+isometric view using OpenCASCADE's hidden-line-removal (HLR) algorithm, lays
+the views out on an A3 or A4 landscape sheet with a title block, and writes
+SVG, DXF R2018, PDF, and a JSON manifest.
+
+It is original AeroForge code. It uses no new dependency beyond the pinned
+CadQuery/OCP and ezdxf packages already present in the integration runtime.
+DWG output is optional and delegated to an operator-installed, licensed
+external converter (ODA File Converter or GNU LibreDWG). No converter is
+bundled. When no converter is configured or available, ``export_dwg`` fails
+closed and drawing generation reports ``dwg.supported=false`` without creating
+a DWG file.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from .cad_contract import validate_drawing_config
+
+DRAWING_SCHEMA = "aeroforge.drawing.v1"
+_SHEET_SPECS: dict[str, dict[str, Any]] = {
+    "A3": {
+        "sheet_size": "A3",
+        "width": 420.0,
+        "height": 297.0,
+        "border": 10.0,
+        "title_x0": 230.0,
+        "title_y0": 10.0,
+        "title_x1": 410.0,
+        "title_y1": 52.0,
+        "title_label_x": 280.0,
+        "fit_width": 142.0,
+        "fit_height": 75.0,
+        "slot_centers": {
+            "front": (111.0, 108.5),
+            "top": (111.0, 227.5),
+            "right": (309.0, 108.5),
+            "isometric": (309.0, 227.5),
+        },
+    },
+    "A4": {
+        "sheet_size": "A4",
+        "width": 297.0,
+        "height": 210.0,
+        "border": 10.0,
+        "title_x0": 142.0,
+        "title_y0": 10.0,
+        "title_x1": 287.0,
+        "title_y1": 46.0,
+        "title_label_x": 184.0,
+        "fit_width": 104.0,
+        "fit_height": 50.0,
+        "slot_centers": {
+            "front": (82.0, 88.0),
+            "top": (82.0, 158.0),
+            "right": (215.0, 88.0),
+            "isometric": (215.0, 158.0),
+        },
+    },
+}
+DRAWING_DATE = "2026-12-23"
+MAX_STEP_BYTES = 25 * 1024 * 1024
+PT_PER_MM = 72.0 / 25.4
+DWG_MEDIA_TYPE = "application/acad"
+DWG_CONVERTER_ENV = "AEROFORGE_DWG_CONVERTER"
+_DWG_HEADER_RE = re.compile(rb"AC10\d{2}")
+_DWG_MAGIC_BY_VERSION = {"R2018": b"AC1032", "R2000": b"AC1015"}
+_DWG_MIN_BYTES = 64
+
+# Orthographic view directions. gp_Ax2 normal is the projection direction; the
+# x direction fixes paper-right, and OpenCASCADE derives paper-up from them.
+_VIEW_DEFS: tuple[tuple[str, str, tuple[float, float, float], tuple[float, float, float]], ...] = (
+    ("front", "FRONT VIEW", (0.0, -1.0, 0.0), (1.0, 0.0, 0.0)),
+    ("top", "TOP VIEW", (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)),
+    ("right", "RIGHT VIEW", (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+    ("isometric", "ISOMETRIC VIEW", (1.0, -1.0, 1.0), (1.0, 1.0, 0.0)),
+)
+
+_SCALE_CANDIDATES = (
+    200.0,
+    100.0,
+    50.0,
+    20.0,
+    10.0,
+    5.0,
+    4.0,
+    2.5,
+    2.0,
+    1.5,
+    1.0,
+    0.8,
+    0.5,
+    0.4,
+    0.25,
+    0.2,
+    0.1,
+    0.05,
+    0.04,
+    0.025,
+    0.02,
+    0.01,
+)
+
+
+class DrawingError(ValueError):
+    """Fail-closed drawing generation error."""
+
+
+@dataclass(frozen=True)
+class _DwgBackend:
+    kind: str
+    label: str
+    version: str
+    executable: str | None = None
+    callback: Callable[[Path, Path], Any] | None = None
+
+
+def _locate_executable(candidate: str) -> str | None:
+    expanded = os.path.expanduser(candidate)
+    path = Path(expanded)
+    if path.is_file():
+        return str(path)
+    return shutil.which(expanded)
+
+
+def _oda_backend(executable: str) -> _DwgBackend:
+    return _DwgBackend(
+        kind="oda",
+        label="ODA File Converter",
+        version="R2018",
+        executable=executable,
+    )
+
+
+def _libredwg_backend(executable: str) -> _DwgBackend:
+    return _DwgBackend(
+        kind="libredwg",
+        label=f"LibreDWG {Path(executable).name}",
+        version="R2000",
+        executable=executable,
+    )
+
+
+def _resolve_dwg_converter(
+    converter: str | os.PathLike[str] | Callable[[Path, Path], Any] | _DwgBackend | None = None,
+) -> _DwgBackend | None:
+    if isinstance(converter, _DwgBackend):
+        return converter
+    configured: Any = (
+        converter if converter is not None else os.getenv(DWG_CONVERTER_ENV, "").strip()
+    )
+    if callable(configured):
+        return _DwgBackend(
+            kind="custom",
+            label="custom callable",
+            version="DWG",
+            callback=configured,
+        )
+    if isinstance(configured, os.PathLike):
+        configured = os.fspath(configured)
+    if not isinstance(configured, str):
+        raise DrawingError("converter must be a callable, executable path, or backend name")
+    text = configured.strip()
+    if not text:
+        return None
+    normalized = text.lower()
+    if normalized in {"none", "off", "0", "false", "disabled"}:
+        return None
+    if normalized == "auto":
+        oda = shutil.which("ODAFileConverter")
+        if oda:
+            return _oda_backend(oda)
+        libre = shutil.which("dxf2dwg") or shutil.which("dwgwrite")
+        if libre:
+            return _libredwg_backend(libre)
+        return None
+    if normalized == "oda":
+        executable = shutil.which("ODAFileConverter")
+        if not executable:
+            raise DrawingError(
+                "ODA File Converter was not found in PATH. Install it from "
+                "https://www.opendesign.com/guestfiles/oda_file_converter or set "
+                "AEROFORGE_DWG_CONVERTER to the executable path."
+            )
+        return _oda_backend(executable)
+    if normalized == "libredwg":
+        executable = shutil.which("dxf2dwg") or shutil.which("dwgwrite")
+        if not executable:
+            raise DrawingError(
+                "LibreDWG dxf2dwg was not found in PATH. Install GNU LibreDWG or "
+                "set AEROFORGE_DWG_CONVERTER to the executable path."
+            )
+        return _libredwg_backend(executable)
+    executable = _locate_executable(text)
+    if not executable:
+        raise DrawingError(f"DWG converter executable was not found: {text}")
+    base = Path(executable).name.lower()
+    if "odafileconverter" in base:
+        return _oda_backend(executable)
+    if base.startswith(("dxf2dwg", "dwgwrite")):
+        return _libredwg_backend(executable)
+    return _DwgBackend(
+        kind="custom",
+        label="external command",
+        version="DWG",
+        executable=executable,
+    )
+
+
+def _validate_dwg_file(path: Path, *, expected_magic: bytes | None = None) -> None:
+    if path.is_symlink():
+        raise DrawingError("DWG output must not be a symlink")
+    if not path.is_file():
+        raise DrawingError("DWG converter produced no DWG output")
+    size = path.stat().st_size
+    if size < _DWG_MIN_BYTES:
+        raise DrawingError("DWG converter produced an invalid DWG file (too small)")
+    try:
+        with path.open("rb") as stream:
+            header = stream.read(6)
+    except OSError as exc:
+        raise DrawingError(f"could not read DWG output: {exc}") from exc
+    if _DWG_HEADER_RE.fullmatch(header) is None:
+        raise DrawingError("DWG converter produced an invalid DWG header")
+    if expected_magic is not None and header != expected_magic:
+        raise DrawingError(
+            f"DWG converter produced header {header.decode('ascii', errors='replace')}, "
+            f"expected {expected_magic.decode('ascii')}"
+        )
+
+
+def _run_dwg_command(command: list[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            command,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise DrawingError(f"DWG converter timed out after {timeout} seconds") from exc
+    except OSError as exc:
+        raise DrawingError(f"could not start DWG converter: {exc}") from exc
+
+
+def _converter_detail(completed: subprocess.CompletedProcess[str]) -> str:
+    parts = [part.strip() for part in (completed.stderr or "", completed.stdout or "") if part and part.strip()]
+    return "\n".join(parts)[-500:]
+
+
+def _convert_with_oda(backend: _DwgBackend, source: Path, output: Path) -> None:
+    executable = backend.executable
+    if not executable:
+        raise DrawingError("ODA File Converter executable is not configured")
+    with tempfile.TemporaryDirectory(prefix="aeroforge-oda-") as tmp:
+        root = Path(tmp)
+        in_dir = root / "in"
+        out_dir = root / "out"
+        in_dir.mkdir()
+        out_dir.mkdir()
+        temp_dxf = in_dir / "drawing.dxf"
+        try:
+            shutil.copyfile(source, temp_dxf)
+        except OSError as exc:
+            raise DrawingError(f"could not stage DXF for DWG conversion: {exc}") from exc
+        command = [executable, str(in_dir), str(out_dir), "ACAD2018", "DWG", "0", "1", "*.dxf"]
+        if sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):
+            xvfb_run = shutil.which("xvfb-run")
+            if xvfb_run:
+                command = [xvfb_run, "-a", *command]
+            elif not os.environ.get("QT_QPA_PLATFORM"):
+                raise DrawingError(
+                    "ODA File Converter needs an X display on Linux; install xvfb-run "
+                    "or set DISPLAY before running DWG export"
+                )
+        completed = _run_dwg_command(command, timeout=120)
+        converted = out_dir / "drawing.dwg"
+        if not converted.is_file():
+            matches = sorted(
+                path for path in out_dir.iterdir() if path.is_file() and path.suffix.lower() == ".dwg"
+            )
+            if len(matches) == 1:
+                converted = matches[0]
+        if not converted.is_file() or converted.stat().st_size <= 0:
+            detail = _converter_detail(completed)
+            message = f"ODA File Converter produced no DWG output (exit status {completed.returncode})"
+            if detail:
+                message = f"{message}: {detail}"
+            raise DrawingError(message)
+        _validate_dwg_file(converted, expected_magic=_DWG_MAGIC_BY_VERSION.get(backend.version))
+        shutil.copyfile(converted, output)
+
+
+def _convert_with_libredwg(backend: _DwgBackend, source: Path, output: Path) -> None:
+    executable = backend.executable
+    if not executable:
+        raise DrawingError("LibreDWG executable is not configured")
+    base = Path(executable).name.lower()
+    with tempfile.TemporaryDirectory(prefix="aeroforge-libredwg-") as tmp:
+        root = Path(tmp)
+        temp_dxf = root / "drawing.dxf"
+        temp_dwg = root / "drawing.dwg"
+        try:
+            shutil.copyfile(source, temp_dxf)
+        except OSError as exc:
+            raise DrawingError(f"could not stage DXF for DWG conversion: {exc}") from exc
+        if base.startswith("dwgwrite"):
+            command = [executable, "--as", "r2000", "-I", "DXF", "-o", str(temp_dwg), str(temp_dxf)]
+        else:
+            command = [executable, "--as", "r2000", "-o", str(temp_dwg), str(temp_dxf)]
+        completed = _run_dwg_command(command, timeout=120)
+        if completed.returncode != 0:
+            detail = _converter_detail(completed)
+            message = f"LibreDWG failed with exit status {completed.returncode}"
+            if detail:
+                message = f"{message}: {detail}"
+            raise DrawingError(message)
+        if not temp_dwg.is_file() or temp_dwg.stat().st_size <= 0:
+            raise DrawingError("LibreDWG produced no DWG output")
+        _validate_dwg_file(temp_dwg, expected_magic=_DWG_MAGIC_BY_VERSION.get(backend.version))
+        shutil.copyfile(temp_dwg, output)
+
+
+def _convert_with_custom(backend: _DwgBackend, source: Path, output: Path) -> None:
+    if backend.callback is not None:
+        try:
+            result = backend.callback(source, output)
+        except DrawingError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - converter errors fail closed
+            raise DrawingError(f"external DWG conversion failed: {exc}") from exc
+        if result is False:
+            raise DrawingError("external DWG converter reported failure")
+        return
+    if not backend.executable:
+        raise DrawingError("DWG converter command is not configured")
+    completed = _run_dwg_command([backend.executable, str(source), str(output)], timeout=60)
+    if completed.returncode != 0:
+        detail = _converter_detail(completed)
+        message = f"external DWG converter failed with exit status {completed.returncode}"
+        if detail:
+            message = f"{message}: {detail}"
+        raise DrawingError(message)
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _file_record(path: Path, *, media_type: str | None = None) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "path": path.name,
+        "bytes": path.stat().st_size,
+        "sha256": _sha256(path),
+    }
+    if media_type is not None:
+        record["media_type"] = media_type
+    return record
+
+
+def _validate_title_block(title: str, drawing_number: str, revision: str, material: str) -> dict[str, str]:
+    try:
+        return validate_drawing_config(
+            {
+                "title": title,
+                "drawing_number": drawing_number,
+                "revision": revision,
+                "material": material,
+            }
+        )
+    except ValueError as exc:
+        raise DrawingError(str(exc)) from exc
+
+
+def _validate_sheet_size(sheet_size: Any) -> str:
+    try:
+        return validate_drawing_config({"sheet_size": sheet_size})["sheet_size"]
+    except ValueError as exc:
+        raise DrawingError(str(exc)) from exc
+
+
+def _sheet_spec(sheet_size: str) -> dict[str, Any]:
+    try:
+        return _SHEET_SPECS[sheet_size]
+    except KeyError as exc:
+        raise DrawingError("sheet_size must be 'A3' or 'A4'") from exc
+
+
+def _normalise(vector: tuple[float, float, float]) -> tuple[float, float, float]:
+    length = math.sqrt(sum(component * component for component in vector))
+    if length <= 1e-15 or not math.isfinite(length):
+        raise DrawingError("projection direction must be finite and non-zero")
+    return (vector[0] / length, vector[1] / length, vector[2] / length)
+
+
+def _load_step_shape(step_path: Path) -> Any:
+    try:
+        path = Path(step_path)
+    except TypeError as exc:
+        raise DrawingError("step_path must be a filesystem path") from exc
+    if not path.is_file():
+        raise DrawingError(f"STEP file does not exist: {path}")
+    size = path.stat().st_size
+    if size <= 0:
+        raise DrawingError("STEP file is empty")
+    if size > MAX_STEP_BYTES:
+        raise DrawingError("STEP file is too large")
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise DrawingError(f"could not read STEP file: {exc}") from exc
+    head = raw[:4096].decode("ascii", errors="ignore")
+    tail = raw[-4096:].decode("ascii", errors="ignore")
+    if "ISO-10303-21;" not in head or "END-ISO-10303-21;" not in tail:
+        raise DrawingError("file is not an ISO-10303-21 STEP file")
+
+    try:
+        import cadquery as cq
+    except ImportError as exc:  # pragma: no cover - depends on runtime packages
+        raise DrawingError("CadQuery is unavailable; STEP import cannot run") from exc
+    try:
+        result = cq.importers.importStep(str(path))
+    except Exception as exc:  # noqa: BLE001 - kernel errors become ValueError
+        raise DrawingError(f"STEP import failed: {exc}") from exc
+    shape = result.val() if hasattr(result, "val") else result
+    if shape is None:
+        raise DrawingError("STEP import produced no shape")
+    try:
+        if hasattr(shape, "isValid") and not shape.isValid():
+            raise DrawingError("STEP import produced an invalid shape")
+        if len(shape.Faces()) == 0 or len(shape.Edges()) == 0:
+            raise DrawingError("STEP file has no projectable faces or edges")
+    except DrawingError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise DrawingError(f"STEP shape inspection failed: {exc}") from exc
+    return shape
+
+
+def _headless_points(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    cleaned: list[tuple[float, float]] = []
+    for point in points:
+        if not (math.isfinite(point[0]) and math.isfinite(point[1])):
+            raise DrawingError("projection produced a non-finite point")
+        if not cleaned or math.hypot(point[0] - cleaned[-1][0], point[1] - cleaned[-1][1]) > 1e-12:
+            cleaned.append(point)
+    return cleaned
+
+
+def _component_polylines(component: Any, deflection: float) -> list[list[tuple[float, float]]]:
+    if component is None:
+        return []
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.GCPnts import GCPnts_QuasiUniformDeflection
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    polylines: list[list[tuple[float, float]]] = []
+    explorer = TopExp_Explorer(component, TopAbs_EDGE)
+    while explorer.More():
+        edge = TopoDS.Edge_s(explorer.Current())
+        try:
+            curve = BRepAdaptor_Curve(edge)
+            discretizer = GCPnts_QuasiUniformDeflection(curve, deflection)
+            if discretizer.IsDone():
+                points: list[tuple[float, float]] = []
+                for index in range(1, discretizer.NbPoints() + 1):
+                    point = discretizer.Value(index)
+                    points.append((float(point.X()), float(point.Y())))
+                points = _headless_points(points)
+                if len(points) >= 2:
+                    polylines.append(points)
+        except Exception as exc:  # noqa: BLE001 - skip a single degenerate edge
+            if "non-finite" in str(exc):
+                raise
+        explorer.Next()
+    return polylines
+
+
+def _polyline_key(points: list[tuple[float, float]]) -> tuple[tuple[float, float], ...]:
+    forward = tuple((round(x, 8), round(y, 8)) for x, y in points)
+    reverse = tuple(reversed(forward))
+    return min(forward, reverse)
+
+
+def _project_view(
+    shape: Any,
+    normal: tuple[float, float, float],
+    x_direction: tuple[float, float, float],
+    deflection: float,
+) -> tuple[list[list[tuple[float, float]]], list[list[tuple[float, float]]]]:
+    from OCP.HLRAlgo import HLRAlgo_Projector
+    from OCP.HLRBRep import HLRBRep_Algo, HLRBRep_HLRToShape
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+
+    axis = gp_Ax2(
+        gp_Pnt(0.0, 0.0, 0.0),
+        gp_Dir(*_normalise(normal)),
+        gp_Dir(*_normalise(x_direction)),
+    )
+    algorithm = HLRBRep_Algo()
+    algorithm.Add(shape.wrapped)
+    algorithm.Projector(HLRAlgo_Projector(axis))
+    algorithm.Update()
+    algorithm.Hide()
+    projected = HLRBRep_HLRToShape(algorithm)
+
+    def compound(method: str) -> Any:
+        getter = getattr(projected, method, None)
+        if getter is None:
+            return None
+        try:
+            return getter()
+        except Exception:  # noqa: BLE001 - empty result sets raise in OCC
+            return None
+
+    visible: list[list[tuple[float, float]]] = []
+    hidden: list[list[tuple[float, float]]] = []
+    seen_visible: set[tuple[tuple[float, float], ...]] = set()
+    seen_hidden: set[tuple[tuple[float, float], ...]] = set()
+    for method in ("VCompound", "OutLineVCompound", "Rg1LineVCompound"):
+        for polyline in _component_polylines(compound(method), deflection):
+            key = _polyline_key(polyline)
+            if key not in seen_visible:
+                seen_visible.add(key)
+                visible.append(polyline)
+    for method in ("HCompound", "OutLineHCompound", "Rg1LineHCompound"):
+        for polyline in _component_polylines(compound(method), deflection):
+            key = _polyline_key(polyline)
+            if key in seen_visible or key in seen_hidden:
+                continue
+            seen_hidden.add(key)
+            hidden.append(polyline)
+    return visible, hidden
+
+
+def _project_views(shape: Any) -> dict[str, dict[str, Any]]:
+    raw: dict[str, dict[str, Any]] = {}
+    for name, label, normal, x_direction in _VIEW_DEFS:
+        # Use a small deflection relative to the source shape span. The result
+        # is deterministic for a given STEP file.
+        box = shape.BoundingBox()
+        span = max(box.xlen, box.ylen, box.zlen, 1e-6)
+        deflection = max(span * 1e-3, 1e-7)
+        visible, hidden = _project_view(shape, normal, x_direction, deflection)
+        if not visible:
+            raise DrawingError(f"no projectable geometry for {label.lower()}")
+        raw[name] = {"label": label, "visible": visible, "hidden": hidden}
+    return raw
+
+
+def _all_bounds(raw_views: dict[str, dict[str, Any]]) -> tuple[float, float, float, float]:
+    xs: list[float] = []
+    ys: list[float] = []
+    for view in raw_views.values():
+        for polyline in [*view["visible"], *view["hidden"]]:
+            for x, y in polyline:
+                xs.append(x)
+                ys.append(y)
+    if not xs:
+        raise DrawingError("STEP file has no projectable geometry")
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _source_unit_factor(raw_views: dict[str, dict[str, Any]]) -> float:
+    """Convert metre-valued AeroForge STEP coordinates to millimetres.
+
+    AeroForge's generated STEP files store metre dimensions numerically while
+    ordinary CAD STEP files are typically millimetres. If the entire projected
+    model span is at most 1.0 source unit, treat it as metres and scale by 1000
+    for the millimetre sheet. Larger models are treated as millimetres.
+    """
+    xmin, ymin, xmax, ymax = _all_bounds(raw_views)
+    span = max(xmax - xmin, ymax - ymin)
+    return 1000.0 if span <= 1.0 + 1e-9 else 1.0
+
+
+def _format_scale(scale: float) -> str:
+    if scale >= 1.0:
+        return f"{scale:g}:1"
+    reciprocal = 1.0 / scale
+    return f"1:{reciprocal:g}"
+
+
+def _choose_scale(raw_views: dict[str, dict[str, Any]], factor: float, spec: dict[str, Any]) -> float:
+    max_width = 0.0
+    max_height = 0.0
+    for view in raw_views.values():
+        xs = [x for line in [*view["visible"], *view["hidden"]] for x, _ in line]
+        ys = [y for line in [*view["visible"], *view["hidden"]] for _, y in line]
+        max_width = max(max_width, (max(xs) - min(xs)) * factor)
+        max_height = max(max_height, (max(ys) - min(ys)) * factor)
+    limit = min(
+        float(spec["fit_width"]) / max(max_width, 1e-9),
+        float(spec["fit_height"]) / max(max_height, 1e-9),
+    )
+    for candidate in _SCALE_CANDIDATES:
+        if candidate <= limit + 1e-12:
+            return candidate
+    return max(limit, 1e-6)
+
+
+def _layout_views(
+    raw_views: dict[str, dict[str, Any]], factor: float, scale: float, spec: dict[str, Any]
+) -> list[dict[str, Any]]:
+    views: list[dict[str, Any]] = []
+    for name, _label, _normal, _x_direction in _VIEW_DEFS:
+        view = raw_views[name]
+        lines = [*view["visible"], *view["hidden"]]
+        all_x = [x * factor for line in lines for x, _ in line]
+        all_y = [y * factor for line in lines for _, y in line]
+        mid_x = (min(all_x) + max(all_x)) / 2.0
+        mid_y = (min(all_y) + max(all_y)) / 2.0
+        center_x, center_y = spec["slot_centers"][name]
+
+        def transform(polyline: list[tuple[float, float]]) -> list[tuple[float, float]]:
+            return [
+                (center_x + (x * factor - mid_x) * scale, center_y + (y * factor - mid_y) * scale)
+                for x, y in polyline
+            ]
+
+        outline = [transform(line) for line in view["visible"]]
+        hidden = [transform(line) for line in view["hidden"]]
+        sheet_x = [x for line in [*outline, *hidden] for x, _ in line]
+        sheet_y = [y for line in [*outline, *hidden] for _, y in line]
+        bounds = {
+            "x": [round(min(sheet_x), 4), round(max(sheet_x), 4)],
+            "y": [round(min(sheet_y), 4), round(max(sheet_y), 4)],
+        }
+        model_bounds = {
+            "x": [round(min(all_x), 4), round(max(all_x), 4)],
+            "y": [round(min(all_y), 4), round(max(all_y), 4)],
+        }
+        views.append(
+            {
+                "name": name,
+                "label": view["label"],
+                "bounds_mm": bounds,
+                "model_bounds_mm": model_bounds,
+                "outline": outline,
+                "hidden": hidden,
+                "primitives": {"outline": len(outline), "hidden": len(hidden)},
+            }
+        )
+    return views
+
+
+def _title_block_rows(title_block: dict[str, str]) -> list[tuple[str, str]]:
+    return [
+        ("TITLE", title_block["title"]),
+        ("DRAWING NO", title_block["drawing_number"]),
+        ("REVISION", title_block["revision"]),
+        ("SCALE", title_block["scale"]),
+        ("UNITS", title_block["units"]),
+        ("MATERIAL", title_block["material"]),
+        ("SHEET", title_block["sheet"]),
+        ("SHEET SIZE", title_block["sheet_size"]),
+        ("PROJECTION", title_block["projection"]),
+    ]
+
+
+def _fit_text_height(text: str, max_width_mm: float, base_height: float = 2.25) -> float:
+    if not text:
+        return base_height
+    # DXF fallback font metrics are roughly one text height per character, so
+    # use that conservative width for all three renderers to prevent overflow.
+    available = max_width_mm / max(len(text), 1)
+    return max(1.2, min(base_height, available))
+
+
+def _build_sheet(
+    raw_views: dict[str, dict[str, Any]],
+    title_block: dict[str, str],
+    sheet_size: str = "A3",
+) -> dict[str, Any]:
+    spec = _sheet_spec(sheet_size)
+    factor = _source_unit_factor(raw_views)
+    scale = _choose_scale(raw_views, factor, spec)
+    title_block = {
+        **title_block,
+        "scale": _format_scale(scale),
+        "units": "mm",
+        "sheet": "1 OF 1",
+        "sheet_size": spec["sheet_size"],
+        "projection": "THIRD ANGLE",
+    }
+    views = _layout_views(raw_views, factor, scale, spec)
+    border = float(spec["border"])
+    width = float(spec["width"])
+    height = float(spec["height"])
+    title_x0 = float(spec["title_x0"])
+    title_y0 = float(spec["title_y0"])
+    title_x1 = float(spec["title_x1"])
+    title_y1 = float(spec["title_y1"])
+    title_label_x = float(spec["title_label_x"])
+
+    sheet_lines: list[dict[str, Any]] = [
+        {
+            "layer": "BORDER",
+            "closed": True,
+            "points": [
+                (border, border),
+                (width - border, border),
+                (width - border, height - border),
+                (border, height - border),
+            ],
+        },
+        {
+            "layer": "BORDER",
+            "closed": True,
+            "points": [
+                (title_x0, title_y0),
+                (title_x1, title_y0),
+                (title_x1, title_y1),
+                (title_x0, title_y1),
+            ],
+        },
+        {
+            "layer": "BORDER",
+            "closed": False,
+            "points": [(title_label_x, title_y0), (title_label_x, title_y1)],
+        },
+    ]
+    rows = _title_block_rows(title_block)
+    row_height = (title_y1 - title_y0) / len(rows)
+    for index in range(1, len(rows)):
+        y = title_y1 - index * row_height
+        sheet_lines.append(
+            {
+                "layer": "BORDER",
+                "closed": False,
+                "points": [(title_x0, y), (title_x1, y)],
+            }
+        )
+
+    texts: list[dict[str, Any]] = []
+    value_width = max(title_x1 - title_label_x - 4.0, 1.0)
+    for index, (label, value) in enumerate(rows):
+        top = title_y1 - index * row_height
+        baseline = top - row_height + 1.3
+        texts.append(
+            {
+                "text": label,
+                "x": title_x0 + 2.0,
+                "y": baseline,
+                "height": 1.8 if sheet_size == "A4" else 2.0,
+                "layer": "TITLE",
+                "anchor": "start",
+            }
+        )
+        texts.append(
+            {
+                "text": value,
+                "x": title_label_x + 2.0,
+                "y": baseline,
+                "height": round(_fit_text_height(value, value_width), 3),
+                "layer": "TITLE",
+                "anchor": "start",
+            }
+        )
+
+    for view in views:
+        b = view["bounds_mm"]
+        texts.append(
+            {
+                "text": view["label"],
+                "x": round((b["x"][0] + b["x"][1]) / 2.0, 4),
+                "y": round(b["y"][0] - 8.0, 4),
+                "height": 3.0,
+                "layer": "TITLE",
+                "anchor": "middle",
+            }
+        )
+
+    bounds_by_name = {view["name"]: view["bounds_mm"] for view in views}
+    model_by_name = {view["name"]: view["model_bounds_mm"] for view in views}
+    front = bounds_by_name["front"]
+    top = bounds_by_name["top"]
+    front_model = model_by_name["front"]
+    top_model = model_by_name["top"]
+    dimensions: list[dict[str, Any]] = [
+        {
+            "view": "front",
+            "label": "FRONT WIDTH",
+            "orientation": "horizontal",
+            "p1": [front["x"][0], front["y"][0]],
+            "p2": [front["x"][1], front["y"][0]],
+            "base": [round((front["x"][0] + front["x"][1]) / 2.0, 4), round(front["y"][0] - 15.0, 4)],
+            "angle": 0,
+            "measurement_mm": round(front_model["x"][1] - front_model["x"][0], 4),
+        },
+        {
+            "view": "front",
+            "label": "FRONT HEIGHT",
+            "orientation": "vertical",
+            "p1": [front["x"][0], front["y"][0]],
+            "p2": [front["x"][0], front["y"][1]],
+            "base": [round(front["x"][0] - 8.0, 4), round((front["y"][0] + front["y"][1]) / 2.0, 4)],
+            "angle": 90,
+            "measurement_mm": round(front_model["y"][1] - front_model["y"][0], 4),
+        },
+        {
+            "view": "top",
+            "label": "TOP WIDTH",
+            "orientation": "horizontal",
+            "p1": [top["x"][0], top["y"][1]],
+            "p2": [top["x"][1], top["y"][1]],
+            "base": [round((top["x"][0] + top["x"][1]) / 2.0, 4), round(top["y"][1] + 8.0, 4)],
+            "angle": 0,
+            "measurement_mm": round(top_model["x"][1] - top_model["x"][0], 4),
+        },
+        {
+            "view": "top",
+            "label": "TOP HEIGHT",
+            "orientation": "vertical",
+            "p1": [top["x"][1], top["y"][0]],
+            "p2": [top["x"][1], top["y"][1]],
+            "base": [round(top["x"][1] + 8.0, 4), round((top["y"][0] + top["y"][1]) / 2.0, 4)],
+            "angle": 90,
+            "measurement_mm": round(top_model["y"][1] - top_model["y"][0], 4),
+        },
+    ]
+    return {
+        "title_block": title_block,
+        "sheet_size": spec["sheet_size"],
+        "sheet_width_mm": width,
+        "sheet_height_mm": height,
+        "views": views,
+        "sheet_lines": sheet_lines,
+        "texts": texts,
+        "dimensions": dimensions,
+        "unit_factor": factor,
+        "scale": scale,
+    }
+
+
+def _dimension_primitives(dim: dict[str, Any]) -> tuple[list[tuple[tuple[float, float], tuple[float, float]]], dict[str, Any]]:
+    p1, p2, base = dim["p1"], dim["p2"], dim["base"]
+    lines: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    if dim["orientation"] == "horizontal":
+        x1, x2 = p1[0], p2[0]
+        y_dim = base[1]
+        sign = -1.0 if y_dim < p1[1] else 1.0
+        lines.append(((x1, p1[1]), (x1, y_dim + sign * 1.5)))
+        lines.append(((x2, p2[1]), (x2, y_dim + sign * 1.5)))
+        lines.append(((x1, y_dim), (x2, y_dim)))
+        for x_pos in (x1, x2):
+            direction = 1.0 if x_pos == x1 else -1.0
+            lines.append(((x_pos, y_dim), (x_pos + direction * 2.2, y_dim + 0.8)))
+            lines.append(((x_pos, y_dim), (x_pos + direction * 2.2, y_dim - 0.8)))
+        text = {
+            "text": f"{dim['measurement_mm']:.2f}",
+            "x": round((x1 + x2) / 2.0, 4),
+            "y": round(y_dim + 1.2, 4),
+            "height": 2.4,
+            "layer": "DIM",
+            "anchor": "middle",
+        }
+    else:
+        y1, y2 = p1[1], p2[1]
+        x_dim = base[0]
+        sign = -1.0 if x_dim < p1[0] else 1.0
+        lines.append(((p1[0], y1), (x_dim + sign * 1.5, y1)))
+        lines.append(((p2[0], y2), (x_dim + sign * 1.5, y2)))
+        lines.append(((x_dim, y1), (x_dim, y2)))
+        for y_pos in (y1, y2):
+            direction = 1.0 if y_pos == y1 else -1.0
+            lines.append(((x_dim, y_pos), (x_dim + 0.8, y_pos + direction * 2.2)))
+            lines.append(((x_dim, y_pos), (x_dim - 0.8, y_pos + direction * 2.2)))
+        text = {
+            "text": f"{dim['measurement_mm']:.2f}",
+            "x": round(x_dim - 1.2, 4),
+            "y": round((y1 + y2) / 2.0, 4),
+            "height": 2.4,
+            "layer": "DIM",
+            "anchor": "end",
+        }
+    return lines, text
+
+
+def _svg_escape(text: str) -> str:
+    return (
+        text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def _render_svg(sheet: dict[str, Any]) -> str:
+    w = float(sheet["sheet_width_mm"])
+    h = float(sheet["sheet_height_mm"])
+    styles = {
+        "OUTLINE": 'stroke="#000000" stroke-width="0.35" fill="none" stroke-linejoin="round" stroke-linecap="round"',
+        "HIDDEN": 'stroke="#555555" stroke-width="0.20" fill="none" stroke-dasharray="2.5 1.8" stroke-linejoin="round" stroke-linecap="round"',
+        "BORDER": 'stroke="#000000" stroke-width="0.45" fill="none" stroke-linejoin="round"',
+        "TITLE": 'stroke="#000000" stroke-width="0.25" fill="none" stroke-linejoin="round"',
+        "DIM": 'stroke="#1a4d8f" stroke-width="0.20" fill="none" stroke-linejoin="round"',
+    }
+    parts: list[str] = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{w:g}mm" height="{h:g}mm" viewBox="0 0 {w:g} {h:g}">',
+        f'<rect x="0" y="0" width="{w:g}" height="{h:g}" fill="#ffffff"/>',
+    ]
+
+    def polyline(points: list[tuple[float, float]], layer: str, closed: bool) -> None:
+        if len(points) < 2:
+            return
+        coords = [f"{x:.4f} {h - y:.4f}" for x, y in points]
+        path = "M " + " L ".join(coords) + (" Z" if closed else "")
+        parts.append(f'<path d="{path}" {styles.get(layer, styles["OUTLINE"])} />')
+
+    for line in sheet["sheet_lines"]:
+        polyline(line["points"], line["layer"], bool(line["closed"]))
+    for view in sheet["views"]:
+        for line in view["outline"]:
+            polyline(line, "OUTLINE", False)
+        for line in view["hidden"]:
+            polyline(line, "HIDDEN", False)
+
+    all_texts = list(sheet["texts"])
+    for dim in sheet["dimensions"]:
+        dim_lines, dim_text = _dimension_primitives(dim)
+        for p1, p2 in dim_lines:
+            polyline([p1, p2], "DIM", False)
+        all_texts.append(dim_text)
+
+    for text in all_texts:
+        anchor = text.get("anchor", "start")
+        parts.append(
+            f'<text x="{text["x"]:.4f}" y="{h - text["y"]:.4f}" '
+            f'font-family="Helvetica, Arial, sans-serif" font-size="{text["height"]:g}" '
+            f'text-anchor="{anchor}" fill="#000000" stroke="none">{_svg_escape(text["text"])}</text>'
+        )
+    parts.append("</svg>")
+    return "\n".join(parts) + "\n"
+
+
+def _pdf_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def _render_pdf(sheet: dict[str, Any]) -> bytes:
+    width_pt = float(sheet["sheet_width_mm"]) * PT_PER_MM
+    height_pt = float(sheet["sheet_height_mm"]) * PT_PER_MM
+    commands: list[str] = [f"q 1 1 1 rg 0 0 {width_pt:.3f} {height_pt:.3f} re f Q"]
+    colors = {
+        "OUTLINE": (0.0, 0.0, 0.0, 0.35),
+        "HIDDEN": (0.33, 0.33, 0.33, 0.20),
+        "BORDER": (0.0, 0.0, 0.0, 0.45),
+        "TITLE": (0.0, 0.0, 0.0, 0.25),
+        "DIM": (0.10, 0.30, 0.56, 0.20),
+    }
+
+    def polyline(points: list[tuple[float, float]], layer: str, closed: bool) -> None:
+        if len(points) < 2:
+            return
+        red, green, blue, line_width = colors.get(layer, colors["OUTLINE"])
+        commands.append("q")
+        commands.append(f"{red:.3f} {green:.3f} {blue:.3f} RG {line_width * PT_PER_MM:.3f} w 1 J 1 j")
+        if layer == "HIDDEN":
+            commands.append(f"[{2.5 * PT_PER_MM:.3f} {1.8 * PT_PER_MM:.3f}] 0 d")
+        x0, y0 = points[0]
+        commands.append(f"{x0 * PT_PER_MM:.3f} {y0 * PT_PER_MM:.3f} m")
+        for x, y in points[1:]:
+            commands.append(f"{x * PT_PER_MM:.3f} {y * PT_PER_MM:.3f} l")
+        if closed:
+            commands.append("h")
+        commands.append("S Q")
+
+    for line in sheet["sheet_lines"]:
+        polyline(line["points"], line["layer"], bool(line["closed"]))
+    for view in sheet["views"]:
+        for line in view["outline"]:
+            polyline(line, "OUTLINE", False)
+        for line in view["hidden"]:
+            polyline(line, "HIDDEN", False)
+
+    all_texts = list(sheet["texts"])
+    for dim in sheet["dimensions"]:
+        dim_lines, dim_text = _dimension_primitives(dim)
+        for p1, p2 in dim_lines:
+            polyline([p1, p2], "DIM", False)
+        all_texts.append(dim_text)
+
+    for text in all_texts:
+        height = float(text["height"])
+        x = float(text["x"])
+        y = float(text["y"])
+        anchor = text.get("anchor", "start")
+        if anchor == "middle":
+            x -= 0.52 * height * len(text["text"])
+        elif anchor == "end":
+            x -= 0.55 * height * len(text["text"])
+        font_size_pt = height * PT_PER_MM
+        commands.append(
+            f"BT /F1 {font_size_pt:.3f} Tf 1 0 0 1 {x * PT_PER_MM:.3f} {y * PT_PER_MM:.3f} Tm "
+            f"({_pdf_escape(text['text'])}) Tj ET"
+        )
+    content = "\n".join(commands).encode("ascii")
+    objects: list[bytes] = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        (
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width_pt:.3f} {height_pt:.3f}] "
+            "/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+        ).encode("ascii"),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length " + str(len(content)).encode("ascii") + b" >>\nstream\n" + content + b"\nendstream",
+    ]
+    output = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets: list[int] = []
+    for index, obj in enumerate(objects, start=1):
+        offsets.append(len(output))
+        output.extend(f"{index} 0 obj\n".encode("ascii"))
+        output.extend(obj)
+        output.extend(b"\nendobj\n")
+    xref_offset = len(output)
+    output.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    output.extend(b"0000000000 65535 f \n")
+    for offset in offsets:
+        output.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+    output.extend(
+        (
+            f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref_offset}\n%%EOF\n"
+        ).encode("ascii")
+    )
+    return bytes(output)
+
+
+def _render_dxf(sheet: dict[str, Any], path: Path) -> None:
+    import ezdxf
+    from ezdxf.enums import TextEntityAlignment
+
+    previous_fixed_meta = getattr(ezdxf.options, "write_fixed_meta_data_for_testing", False)
+    ezdxf.options.write_fixed_meta_data_for_testing = True
+    try:
+        doc = ezdxf.new("R2018", setup=True)
+        doc.units = ezdxf.units.MM
+        doc.header["$INSUNITS"] = 4
+        doc.header["$MEASUREMENT"] = 1
+        if "DASHED" not in doc.linetypes:
+            doc.linetypes.add("DASHED", pattern=[0.6, 0.3, -0.2], description="Dashed __ __ __")
+        layer_definitions = (
+            ("OUTLINE", 7, "Continuous"),
+            ("HIDDEN", 8, "DASHED"),
+            ("DIM", 3, "Continuous"),
+            ("TITLE", 2, "Continuous"),
+            ("BORDER", 7, "Continuous"),
+        )
+        for name, color, linetype in layer_definitions:
+            if name in doc.layers:
+                layer = doc.layers.get(name)
+                layer.dxf.color = color
+                layer.dxf.linetype = linetype
+            else:
+                doc.layers.add(name, color=color, linetype=linetype)
+        if "AERO" not in doc.dimstyles:
+            doc.dimstyles.new(
+                "AERO",
+                dxfattribs={
+                    "dimtxt": 2.5,
+                    "dimasz": 2.5,
+                    "dimexo": 1.0,
+                    "dimexe": 1.5,
+                    "dimgap": 0.8,
+                    "dimtad": 1,
+                    "dimdec": 2,
+                    "dimlfac": 1.0 / float(sheet["scale"]),
+                    "dimclrd": 3,
+                    "dimclre": 3,
+                    "dimclrt": 3,
+                },
+            )
+        msp = doc.modelspace()
+        for line in sheet["sheet_lines"]:
+            msp.add_lwpolyline(
+                line["points"],
+                close=bool(line["closed"]),
+                dxfattribs={"layer": line["layer"]},
+            )
+        for view in sheet["views"]:
+            for points in view["outline"]:
+                msp.add_lwpolyline(points, close=False, dxfattribs={"layer": "OUTLINE"})
+            for points in view["hidden"]:
+                msp.add_lwpolyline(
+                    points,
+                    close=False,
+                    dxfattribs={"layer": "HIDDEN", "linetype": "DASHED"},
+                )
+        for text in sheet["texts"]:
+            entity = msp.add_text(
+                text["text"],
+                height=float(text["height"]),
+                dxfattribs={"layer": text["layer"], "style": "Standard"},
+            )
+            alignment = (
+                TextEntityAlignment.MIDDLE_CENTER
+                if text.get("anchor") == "middle"
+                else TextEntityAlignment.LEFT
+            )
+            entity.set_placement((float(text["x"]), float(text["y"])), align=alignment)
+        for dim in sheet["dimensions"]:
+            dimension = msp.add_linear_dim(
+                base=tuple(dim["base"]),
+                p1=tuple(dim["p1"]),
+                p2=tuple(dim["p2"]),
+                angle=float(dim["angle"]),
+                dimstyle="AERO",
+                dxfattribs={"layer": "DIM"},
+            )
+            dimension.render()
+        doc.saveas(str(path))
+    finally:
+        ezdxf.options.write_fixed_meta_data_for_testing = previous_fixed_meta
+
+
+def _validate_rendered_outputs(svg_path: Path, dxf_path: Path, pdf_path: Path, expected_dims: int) -> None:
+    for path in (svg_path, dxf_path, pdf_path):
+        if path.is_symlink() or not path.is_file() or path.stat().st_size <= 0:
+            raise DrawingError(f"drawing output is missing or empty: {path.name}")
+    try:
+        svg_root = ET.parse(svg_path).getroot()
+    except (OSError, ET.ParseError) as exc:
+        raise DrawingError(f"drawing SVG is malformed: {exc}") from exc
+    if not str(svg_root.tag).endswith("svg"):
+        raise DrawingError("drawing SVG has an invalid root element")
+    pdf = pdf_path.read_bytes()
+    if not pdf.startswith(b"%PDF-") or not pdf.rstrip().endswith(b"%%EOF"):
+        raise DrawingError("drawing PDF has an invalid header or footer")
+    try:
+        import ezdxf
+
+        doc = ezdxf.readfile(str(dxf_path))
+    except Exception as exc:  # noqa: BLE001 - any parser failure fails closed
+        raise DrawingError(f"drawing DXF is malformed: {exc}") from exc
+    if int(doc.header.get("$INSUNITS", 0)) != 4:
+        raise DrawingError("drawing DXF must declare millimetre units")
+    layer_names = {layer.dxf.name for layer in doc.layers}
+    required_layers = {"OUTLINE", "HIDDEN", "DIM", "TITLE", "BORDER"}
+    if not required_layers <= layer_names:
+        raise DrawingError("drawing DXF is missing required layers")
+    dimensions = list(doc.modelspace().query("DIMENSION"))
+    if len(dimensions) != expected_dims:
+        raise DrawingError(
+            f"drawing DXF has {len(dimensions)} native dimensions; expected {expected_dims}"
+        )
+
+
+def _remove_drawing_outputs(out_path: Path) -> None:
+    for name in (
+        "drawing.svg",
+        "drawing.dxf",
+        "drawing.pdf",
+        "drawing.json",
+        "drawing.dwg",
+    ):
+        stale = out_path / name
+        if stale.is_symlink() or stale.is_file():
+            stale.unlink()
+
+
+def generate_drawings(
+    step_path: Path,
+    outdir: Path,
+    *,
+    title: str = "AEROFORGE PART",
+    drawing_number: str = "AF-001",
+    revision: str = "A",
+    material: str = "NOT SPECIFIED",
+    sheet_size: str = "A3",
+    dwg_converter: str | os.PathLike[str] | Callable[[Path, Path], Any] | None = None,
+) -> dict[str, Any]:
+    """Generate an A3 or A4 engineering drawing sheet from a STEP file.
+
+    Returns the payload written to ``drawing.json``. All failures raise
+    ``ValueError`` (specifically ``DrawingError``) before or during output so
+    callers can fail closed. DWG is generated only when a licensed converter is
+    configured through ``dwg_converter`` or ``AEROFORGE_DWG_CONVERTER``.
+    """
+    fields = _validate_title_block(title, drawing_number, revision, material)
+    normalized_sheet_size = _validate_sheet_size(sheet_size)
+    try:
+        source_path = Path(step_path)
+        out_path = Path(outdir)
+    except TypeError as exc:
+        raise DrawingError("step_path and outdir must be filesystem paths") from exc
+    _remove_drawing_outputs(out_path)
+    shape = _load_step_shape(source_path)
+    raw_views = _project_views(shape)
+    try:
+        out_path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise DrawingError(f"could not create drawing output directory: {exc}") from exc
+    dwg_backend = _resolve_dwg_converter(dwg_converter)
+
+    title_block = {
+        **fields,
+        "scale": "1:1",
+        "units": "mm",
+        "sheet": "1 OF 1",
+        "sheet_size": normalized_sheet_size,
+        "projection": "THIRD ANGLE",
+        "date": DRAWING_DATE,
+    }
+    sheet = _build_sheet(raw_views, title_block, normalized_sheet_size)
+    # _build_sheet updates the canonical title block strings (scale/units/etc.).
+    final_title_block = sheet["title_block"]
+
+    svg_path = out_path / "drawing.svg"
+    dxf_path = out_path / "drawing.dxf"
+    pdf_path = out_path / "drawing.pdf"
+    json_path = out_path / "drawing.json"
+    try:
+        svg_path.write_text(_render_svg(sheet), encoding="utf-8")
+        _render_dxf(sheet, dxf_path)
+        pdf_path.write_bytes(_render_pdf(sheet))
+        _validate_rendered_outputs(svg_path, dxf_path, pdf_path, len(sheet["dimensions"]))
+    except Exception:
+        _remove_drawing_outputs(out_path)
+        raise
+
+    exports: dict[str, Any] = {
+        "svg": _file_record(svg_path, media_type="image/svg+xml"),
+        "dxf": _file_record(dxf_path, media_type="image/vnd.dxf"),
+        "pdf": _file_record(pdf_path, media_type="application/pdf"),
+    }
+    if dwg_backend is None:
+        dwg_capability: dict[str, Any] = {
+            "supported": False,
+            "reason": (
+                "No licensed DWG converter is configured. Install ODA File Converter "
+                "(commercial use requires an ODA license) or GNU LibreDWG, then set "
+                "AEROFORGE_DWG_CONVERTER=oda, libredwg, auto, or an executable path. "
+                "Use the editable DXF R2018 output when no converter is available."
+            ),
+        }
+    else:
+        exports["dwg"] = export_dwg(dxf_path, out_path, converter=dwg_backend)
+        dwg_capability = {
+            "supported": True,
+            "converter": dwg_backend.kind,
+            "dwg_version": dwg_backend.version,
+        }
+    views_record = [
+        {
+            "name": view["name"],
+            "label": view["label"],
+            "bounds_mm": view["bounds_mm"],
+            "model_bounds_mm": view["model_bounds_mm"],
+            "primitives": view["primitives"],
+        }
+        for view in sheet["views"]
+    ]
+    payload: dict[str, Any] = {
+        "schema": DRAWING_SCHEMA,
+        "passed": True,
+        "sheet_size": normalized_sheet_size,
+        "sheet_width_mm": sheet["sheet_width_mm"],
+        "sheet_height_mm": sheet["sheet_height_mm"],
+        "title_block": final_title_block,
+        "views": views_record,
+        "dimensions": [
+            {
+                "view": dim["view"],
+                "label": dim["label"],
+                "orientation": dim["orientation"],
+                "measurement_mm": dim["measurement_mm"],
+            }
+            for dim in sheet["dimensions"]
+        ],
+        "exports": exports,
+        "capabilities": {
+            "orthographic_views": True,
+            "hidden_lines": True,
+            "native_dxf_dimensions": True,
+            "pdf": True,
+            "dwg": dwg_capability,
+        },
+        "source": {
+            "step": source_path.name,
+            "bytes": source_path.stat().st_size,
+            "sha256": _sha256(source_path),
+        },
+    }
+    json_path.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+    return payload
+
+
+def export_dwg(
+    dxf_path: Path,
+    outdir: Path,
+    converter: str | os.PathLike[str] | Callable[[Path, Path], Any] | None = None,
+) -> dict[str, Any]:
+    """Convert a DXF file to DWG through a licensed external converter.
+
+    No DWG writer is bundled. Supported values for ``converter`` or
+    ``AEROFORGE_DWG_CONVERTER``:
+
+    - ``oda`` or an ODA File Converter executable path: ODA keyword CLI
+      (``ACAD2018`` DWG output). The operator must hold the correct ODA licence
+      for their use; commercial use requires an ODA agreement.
+    - ``libredwg`` or a ``dxf2dwg``/``dwgwrite`` executable path: GNU LibreDWG
+      (GPLv3+) external command, R2000 DWG output.
+    - ``auto``: use ODA if installed, otherwise LibreDWG.
+    - any other executable path: legacy ``converter dxf_path out_path`` contract.
+    - a callable receiving ``(dxf_path, out_path)``.
+
+    If no converter is configured or available, this fails closed with
+    ``ValueError``. A configured converter that fails or emits an invalid DWG
+    also fails closed and leaves no output file.
+    """
+    try:
+        source = Path(dxf_path)
+        output_dir = Path(outdir)
+    except TypeError as exc:
+        raise DrawingError("dxf_path and outdir must be filesystem paths") from exc
+    if not source.is_file() or source.stat().st_size <= 0:
+        raise DrawingError("DXF input is missing or empty")
+    backend = _resolve_dwg_converter(converter)
+    if backend is None:
+        raise DrawingError(
+            "DWG export requires an external converter; no licensed DWG converter is configured. "
+            "Install ODA File Converter or GNU LibreDWG and set AEROFORGE_DWG_CONVERTER=oda, "
+            "libredwg, auto, or an executable path."
+        )
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise DrawingError(f"could not create drawing output directory: {exc}") from exc
+    output = output_dir / f"{source.stem}.dwg"
+    if output.is_symlink() or output.exists():
+        if output.is_dir() and not output.is_symlink():
+            raise DrawingError(f"DWG output path is a directory: {output}")
+        output.unlink()
+    try:
+        if backend.kind == "oda":
+            _convert_with_oda(backend, source, output)
+        elif backend.kind == "libredwg":
+            _convert_with_libredwg(backend, source, output)
+        else:
+            _convert_with_custom(backend, source, output)
+        _validate_dwg_file(output, expected_magic=_DWG_MAGIC_BY_VERSION.get(backend.version))
+    except DrawingError:
+        if output.is_symlink() or output.is_file():
+            output.unlink()
+        raise
+    except Exception as exc:  # noqa: BLE001 - converter errors fail closed
+        if output.is_symlink() or output.is_file():
+            output.unlink()
+        raise DrawingError(f"external DWG conversion failed: {exc}") from exc
+    record = _file_record(output, media_type=DWG_MEDIA_TYPE)
+    record["converter"] = backend.kind
+    record["dwg_version"] = backend.version
+    return record

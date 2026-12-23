@@ -27,7 +27,7 @@ import {
 type SketchExportFormat = 'dxf' | 'svg' | 'json';
 
 const SKETCH_EXPORTS: Array<{ id: SketchExportFormat; label: string; ext: string; mediaType: string; description: string }> = [
-  { id: 'dxf', label: 'DXF sketch', ext: 'dxf', mediaType: 'application/dxf', description: 'ASCII DXF (AC1015, mm) with LINE, LWPOLYLINE, CIRCLE, ARC, TEXT and DIMENSION entities.' },
+  { id: 'dxf', label: 'DXF sketch', ext: 'dxf', mediaType: 'application/dxf', description: 'ASCII DXF (AC1015, mm) with LINE, LWPOLYLINE, CIRCLE, ARC, TEXT and native DIMENSION entities (with dimension block geometry).' },
   { id: 'svg', label: 'SVG sketch', ext: 'svg', mediaType: 'image/svg+xml', description: 'Vector drawing of the visible sketch layers with mm units.' },
   { id: 'json', label: 'Sketch JSON', ext: 'json', mediaType: 'application/json', description: 'Versioned aeroforge.cad-sketch.v1 document for round-trip import.' },
 ];

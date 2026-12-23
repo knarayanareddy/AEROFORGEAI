@@ -30,6 +30,19 @@ def bracket_request(**overrides):
     return {"template": "mounting-bracket-3d", "parameters": parameters}
 
 
+def flange_request(**overrides):
+    parameters = {
+        "outer_diameter_m": 0.12,
+        "thickness_m": 0.008,
+        "bore_diameter_m": 0.04,
+        "bolt_circle_diameter_m": 0.09,
+        "bolt_hole_diameter_m": 0.008,
+        "bolt_hole_count": 6,
+    }
+    parameters.update(overrides)
+    return {"template": "flange-3d", "parameters": parameters}
+
+
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -145,6 +158,88 @@ class CadAdapterTests(unittest.TestCase):
         qa = json.loads((outdir / "geometry-qa.json").read_text(encoding="utf-8"))
         self.assertTrue(qa["passed"])
         self.assertEqual(qa["actual"]["face_count"], 10)
+
+    def test_flange_builds_real_solid_with_bore_bolt_holes_stl_and_qa(self):
+        outdir = self.tmp / "flange"
+        metadata = build_cad(flange_request(), outdir)
+
+        self.assertEqual(metadata["schema"], "aeroforge.geometry.v2")
+        self.assertEqual(metadata["template"], "flange-3d")
+        self.assertEqual(metadata["dimension"], 3)
+        self.assertEqual(
+            metadata["expected_bounds_m"],
+            {"x": [-0.06, 0.06], "y": [-0.06, 0.06], "z": [0.0, 0.008]},
+        )
+        self.assertEqual(
+            set(metadata["tags"]),
+            {"base_bottom", "base_top", "outer_wall", "center_bore", "mounting_holes"},
+        )
+        self.assertEqual(
+            {name: len(items) for name, items in metadata["tags"].items()},
+            {
+                "base_bottom": 1,
+                "base_top": 1,
+                "outer_wall": 1,
+                "center_bore": 1,
+                "mounting_holes": 6,
+            },
+        )
+        self.assertEqual(
+            sum(len(items) for items in metadata["tags"].values()),
+            10,
+        )
+        self.assertGreater(metadata["expected_volume_m3"], 0.0)
+
+        for name in ("flange.step", "flange.stl", "geometry-qa.json", "faces.json"):
+            path = outdir / name
+            self.assertTrue(path.is_file(), name)
+            self.assertGreater(path.stat().st_size, 0, name)
+        self.assertEqual(set(metadata["exports"]), {"step", "stl"})
+        self.assertEqual(metadata["exports"]["stl"]["sha256"], sha256(outdir / "flange.stl"))
+        qa = json.loads((outdir / "geometry-qa.json").read_text(encoding="utf-8"))
+        self.assertTrue(qa["passed"])
+        self.assertTrue(all(qa["checks"].values()))
+        self.assertEqual(qa["tag_match"]["missing"], [])
+        self.assertEqual(qa["tag_match"]["unexpected"], [])
+        self.assertEqual(qa["actual"]["solid_count"], 1)
+
+    def test_assembly_sidecar_reports_overall_bounds_and_solid_count(self):
+        request = {
+            "template": "assembly-3d",
+            "parameters": {
+                "name": "adapter-pair",
+                "components": [
+                    {
+                        "name": "left",
+                        "features": [
+                            {"type": "box", "length_m": 0.04, "width_m": 0.03, "height_m": 0.01}
+                        ],
+                        "translation_m": [-0.04, 0.0, 0.0],
+                    },
+                    {
+                        "name": "right",
+                        "features": [
+                            {"type": "box", "length_m": 0.04, "width_m": 0.03, "height_m": 0.01}
+                        ],
+                        "translation_m": [0.04, 0.0, 0.0],
+                    },
+                ],
+            },
+        }
+        outdir = self.tmp / "assembly-sidecar"
+        metadata = build_cad(request, outdir)
+        faces = json.loads((outdir / "faces.json").read_text(encoding="utf-8"))
+        assembly = faces["assembly"]
+        self.assertEqual(assembly["name"], "adapter-pair")
+        self.assertEqual(assembly["component_count"], 2)
+        self.assertEqual(assembly["solid_count"], 2)
+        self.assertEqual(assembly["bounds_m"], metadata["expected_bounds_m"])
+        self.assertEqual(assembly["bounds_m"]["x"], [-0.06, 0.06])
+        self.assertEqual([item["name"] for item in assembly["components"]], ["left", "right"])
+        self.assertEqual(faces["solid_count"], 2)
+        qa = json.loads((outdir / "geometry-qa.json").read_text(encoding="utf-8"))
+        self.assertTrue(qa["passed"])
+        self.assertEqual(qa["actual"]["solid_count"], 2)
 
     def test_qa_detects_wrong_step_geometry_and_unexpected_tags(self):
         shape, expected = build_cad_shape(

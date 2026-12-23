@@ -22,11 +22,28 @@ ENGINE_VERSION = "1"
 _STEM_BY_TEMPLATE = {
     "wedge-2d": "wedge",
     "mounting-bracket-3d": "part",
+    "flange-3d": "flange",
+    "general-3d": "model",
+    "step-import-3d": "imported",
+    "assembly-3d": "assembly",
 }
 MESH_TARGET_SIZE_M = {
     "wedge-2d": 0.04,
     "mounting-bracket-3d": 0.02,
+    "flange-3d": 0.02,
+    "general-3d": 0.01,
+    "step-import-3d": 0.01,
+    "assembly-3d": 0.01,
 }
+DRAWING_FILES = (
+    ("drawing.svg", "image/svg+xml"),
+    ("drawing.dxf", "image/vnd.dxf"),
+    ("drawing.pdf", "application/pdf"),
+    ("drawing.json", "application/json"),
+)
+DRAWING_OPTIONAL_FILES = (
+    ("drawing.dwg", "application/acad"),
+)
 MESH_MIN_ANGLE_DEG = 5.0
 
 
@@ -43,12 +60,18 @@ def _publication_files(
         files.append((stl_name, "model/stl"))
     if (workdir / dxf_name).is_file():
         files.append((dxf_name, "image/vnd.dxf"))
+    if template != "wedge-2d":
+        files.extend(DRAWING_FILES)
+        if (workdir / "drawing.dwg").is_file():
+            files.extend(DRAWING_OPTIONAL_FILES)
     files.extend(
         [
             ("faces.json", "application/json"),
             ("geometry-qa.json", "application/json"),
             (f"{stem}.msh", "application/vnd.gmsh"),
             ("mesh-gate.json", "application/json"),
+            (f"{stem}.gcode", "text/x-gcode"),
+            ("cam-plan.json", "application/json"),
         ]
     )
     if template == "wedge-2d":
@@ -65,9 +88,13 @@ def _remove_stale_outputs(workdir: Path, stem: str) -> None:
         f"{stem}.dxf",
         f"{stem}.msh",
         f"{stem}.su2",
+        f"{stem}.gcode",
         "faces.json",
         "geometry-qa.json",
         "mesh-gate.json",
+        "cam-plan.json",
+        *(name for name, _media_type in DRAWING_FILES),
+        *(name for name, _media_type in DRAWING_OPTIONAL_FILES),
     ):
         stale = workdir / name
         if stale.exists() or stale.is_symlink():
@@ -80,6 +107,8 @@ def _write_manifest(
     template: str,
     parameters: dict[str, Any],
     mesh: dict[str, Any],
+    cam: dict[str, Any],
+    drawing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     stem = _STEM_BY_TEMPLATE[template]
     descriptors: list[dict[str, Any]] = []
@@ -116,8 +145,11 @@ def _write_manifest(
         "template": template,
         "parameters": parameters,
         "mesh": mesh,
+        "cam": cam,
         "published_artifacts": descriptors,
     }
+    if drawing is not None:
+        manifest["drawing"] = drawing
     manifest_path = root / "manifest.json"
     if manifest_path.is_symlink():
         raise ValueError("manifest.json must not be a symlink")
@@ -140,27 +172,75 @@ def run_cad_engine(context: JobContext) -> ExecutionOutcome:
         workdir = workdir.resolve(strict=True)
         if not workdir.is_dir():
             raise ValueError("CAD job work directory is not a directory")
-        # Never leave a stale publishable manifest behind if this attempt fails
+        # Never leave stale publishable artifacts behind if this attempt fails
         # validation or execution.
-        stale_manifest = workdir / "manifest.json"
-        if stale_manifest.exists() or stale_manifest.is_symlink():
-            stale_manifest.unlink()
+        for known_stem in sorted(set(_STEM_BY_TEMPLATE.values())):
+            _remove_stale_outputs(workdir, known_stem)
         # Imported lazily so importing cad_runner does not require the CAD
         # dependencies (CadQuery/OpenCASCADE/Gmsh) during unrelated unit tests.
         from .cad_adapter import build_cad
         from .cad_contract import validate_cad_request
+        from .cam_adapter import generate_cam
+        from .drawing_adapter import generate_drawings
         from .gmsh_adapter import mesh_step
 
         request = validate_cad_request(context.request)
         template = request["template"]
         stem = _STEM_BY_TEMPLATE[template]
-        _remove_stale_outputs(workdir, stem)
         metadata = build_cad(request, workdir)
         if not isinstance(metadata, dict):
             raise RuntimeError("CAD adapter returned invalid metadata")
         qa = metadata.get("qa")
         if not isinstance(qa, dict) or qa.get("passed") is not True:
             raise RuntimeError("CAD geometry QA did not pass")
+        drawing_summary: dict[str, Any] | None = None
+        if int(metadata.get("dimension", 0)) == 3:
+            drawing_options = request.get("drawing")
+            drawing_config = drawing_options if isinstance(drawing_options, dict) else {}
+            title = drawing_config.get("title", f"AEROFORGE {template.upper()}")
+            drawing_number = drawing_config.get("drawing_number", f"AF-{template.upper()}")
+            revision = drawing_config.get("revision", "A")
+            material = drawing_config.get("material", "NOT SPECIFIED")
+            sheet_size = drawing_config.get("sheet_size", "A3")
+            drawing = generate_drawings(
+                workdir / f"{stem}.step",
+                workdir,
+                title=title,
+                drawing_number=drawing_number,
+                revision=revision,
+                material=material,
+                sheet_size=sheet_size,
+            )
+            if not isinstance(drawing, dict) or drawing.get("passed") is not True:
+                raise RuntimeError("drawing gate did not pass")
+            title_block = drawing.get("title_block")
+            if not isinstance(title_block, dict) or drawing.get("sheet_size") != sheet_size:
+                raise RuntimeError("drawing gate returned invalid sheet metadata")
+            if (
+                title_block.get("title") != title
+                or title_block.get("drawing_number") != drawing_number
+                or title_block.get("revision") != revision
+                or title_block.get("material") != material
+                or title_block.get("sheet_size") != sheet_size
+            ):
+                raise RuntimeError("drawing gate did not preserve the requested title block")
+            capabilities = drawing.get("capabilities")
+            dwg = capabilities.get("dwg") if isinstance(capabilities, dict) else None
+            dwg_supported = bool(dwg.get("supported")) if isinstance(dwg, dict) else False
+            if dwg_supported and not (workdir / "drawing.dwg").is_file():
+                raise RuntimeError("drawing gate reported DWG support but drawing.dwg is missing")
+            drawing_formats = ["pdf", "dxf", "svg", "json"]
+            drawing_summary: dict[str, Any] = {
+                "passed": True,
+                "sheet": "drawing.pdf",
+                "sheet_size": sheet_size,
+                "title_block": title_block,
+                "formats": drawing_formats,
+                "dwg_supported": dwg_supported,
+            }
+            if dwg_supported:
+                drawing_formats.append("dwg")
+                drawing_summary["dwg"] = "drawing.dwg"
         target_size_m = MESH_TARGET_SIZE_M[template]
         mesh_gate = mesh_step(
             workdir / f"{stem}.step",
@@ -171,6 +251,9 @@ def run_cad_engine(context: JobContext) -> ExecutionOutcome:
         )
         if not isinstance(mesh_gate, dict) or mesh_gate.get("passed") is not True:
             raise RuntimeError("Gmsh mesh gate did not pass")
+        cam_plan = generate_cam(request, metadata, workdir)
+        if not isinstance(cam_plan, dict) or cam_plan.get("passed") is not True:
+            raise RuntimeError("CAM gate did not pass")
         _write_manifest(
             workdir,
             template=template,
@@ -182,6 +265,15 @@ def run_cad_engine(context: JobContext) -> ExecutionOutcome:
                 "dimension": mesh_gate.get("dimension"),
                 "passed": True,
             },
+            cam={
+                "plan": "cam-plan.json",
+                "gcode": f"{stem}.gcode",
+                "passed": True,
+                "operations": len(cam_plan.get("operations", [])),
+                "tool_count": len(cam_plan.get("tools", [])),
+                "estimated_cut_length_mm": cam_plan.get("estimated_cut_length_mm"),
+            },
+            drawing=drawing_summary,
         )
     except Exception as exc:  # noqa: BLE001 - fail the job closed on any build/QA/mesh error
         return ExecutionOutcome(

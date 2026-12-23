@@ -290,12 +290,24 @@ describe('CAD sketch SVG and DXF export/import', () => {
     expect(dxf).toContain('0\nCIRCLE');
     expect(dxf).toContain('0\nARC');
     expect(dxf).toContain('0\nTEXT');
+    expect(dxf).toContain('0\nDIMENSION');
+    expect(dxf).toContain('2\n*D1');
+    expect(dxf).toContain('0\nBLOCK');
+    expect(dxf).toContain('TABLE\n2\nDIMSTYLE');
     expect(dxf.endsWith('0\nEOF\n')).toBe(true);
 
     const imported = importSketchDxf(dxf);
     expect(imported.entities.map((entity) => entity.type)).toEqual([
-      'line', 'polyline', 'circle', 'arc', 'polyline', 'text', 'line', 'text',
+      'line', 'polyline', 'circle', 'arc', 'polyline', 'text', 'dimension',
     ]);
+    const dimension = imported.entities.find((entity) => entity.type === 'dimension');
+    expect(dimension).toMatchObject({
+      type: 'dimension',
+      start: { x: 0, y: 0 },
+      end: { x: 10, y: 0 },
+      offset: 5,
+      label: '10 mm',
+    });
     expect(imported.layers.map((layer) => layer.name)).toEqual(['0', 'detail']);
     const first = imported.entities[0];
     const circle = imported.entities.find((entity) => entity.type === 'circle');
@@ -310,10 +322,201 @@ describe('CAD sketch SVG and DXF export/import', () => {
     expect(importSketchDxf(dxf)).toEqual(imported);
   });
 
-  it('rejects DXF content that is not a drawing', () => {
+  it('round-trips native DXF dimension geometry without a custom label and keeps model-space entities separate from blocks', () => {
+    let state = createSketchState();
+    state = expectOk(state, { op: 'add_rectangle', request_id: 'r1', origin: { x: 0, y: 0 }, width: 40, height: 20 }).state;
+    state = expectOk(state, {
+      op: 'add_dimension',
+      request_id: 'r2',
+      start: { x: 0, y: 0 },
+      end: { x: 40, y: 0 },
+      offset: -7.5,
+    }).state;
+    const dxf = exportSketchDxf(state.document);
+    expect(dxf).toContain('0\nDIMENSION');
+    expect(dxf).toContain('1\n40 mm');
+    const imported = importSketchDxf(dxf);
+    expect(imported.entities.map((entity) => entity.type)).toEqual(['polyline', 'dimension']);
+    const dimension = imported.entities.find((entity) => entity.type === 'dimension');
+    expect(dimension).toEqual({
+      id: 'ent-2',
+      type: 'dimension',
+      layer: 'layer-0',
+      start: { x: 0, y: 0 },
+      end: { x: 40, y: 0 },
+      offset: -7.5,
+    });
+  });
+
+  it('exports a structurally valid R2000 DXF with handles, tables, blocks, and dimension subclasses', () => {
+    const doc = addSampleDrawing(createSketchState()).document;
+    const dxf = exportSketchDxf(doc);
+    const lines = dxf.trimEnd().split('\n');
+    expect(lines.length % 2).toBe(0);
+    const pairs: Array<{ code: number; value: string }> = [];
+    for (let index = 0; index < lines.length; index += 2) {
+      const code = Number.parseInt(lines[index].trim(), 10);
+      expect(Number.isInteger(code)).toBe(true);
+      pairs.push({ code, value: lines[index + 1] });
+    }
+    const sections: string[] = [];
+    for (let index = 0; index < pairs.length - 1; index += 1) {
+      if (pairs[index].code === 0 && pairs[index].value === 'SECTION' && pairs[index + 1].code === 2) {
+        sections.push(pairs[index + 1].value);
+      }
+    }
+    expect(sections).toEqual(['HEADER', 'CLASSES', 'TABLES', 'BLOCKS', 'ENTITIES', 'OBJECTS']);
+    expect(dxf).toContain('9\n$HANDSEED\n5\n');
+    expect(dxf).toContain('9\n$MEASUREMENT\n70\n1');
+    expect(dxf).toContain('9\n$INSUNITS\n70\n4');
+
+    const handles: string[] = [];
+    for (let index = 0; index < pairs.length; index += 1) {
+      const pair = pairs[index];
+      const isSeed = pair.code === 5 && index > 0 && pairs[index - 1].code === 9 && pairs[index - 1].value === '$HANDSEED';
+      if (!isSeed && (pair.code === 5 || pair.code === 105)) handles.push(pair.value);
+    }
+    expect(handles.every((handle) => /^[0-9A-F]+$/.test(handle))).toBe(true);
+    expect(new Set(handles).size).toBe(handles.length);
+    const seedPair = pairs[pairs.findIndex((pair) => pair.code === 9 && pair.value === '$HANDSEED') + 1];
+    const seed = Number.parseInt(seedPair.value, 16);
+    const maxHandle = Math.max(...handles.map((handle) => Number.parseInt(handle, 16)));
+    expect(seed).toBeGreaterThan(maxHandle);
+
+    const tableNames: string[] = [];
+    for (let index = 0; index < pairs.length - 1; index += 1) {
+      if (pairs[index].code === 0 && pairs[index].value === 'TABLE' && pairs[index + 1].code === 2) {
+        tableNames.push(pairs[index + 1].value);
+      }
+    }
+    expect(tableNames).toEqual([
+      'VPORT', 'LTYPE', 'LAYER', 'STYLE', 'VIEW', 'UCS', 'APPID', 'DIMSTYLE', 'BLOCK_RECORD',
+    ]);
+    expect(dxf).toContain('0\nDIMSTYLE\n105\n');
+    expect(dxf).toContain('100\nAcDbDimStyleTableRecord\n2\nStandard');
+    expect(dxf).toContain('2\n*Model_Space');
+    expect(dxf).toContain('2\n*Paper_Space');
+    expect(dxf).toContain('2\n*D1');
+    expect(dxf).toContain('100\nAcDbPolyline');
+    expect(dxf).toContain('100\nAcDbLine');
+    expect(dxf).toContain('100\nAcDbCircle');
+    expect(dxf).toContain('100\nAcDbArc');
+    expect(dxf).toContain('100\nAcDbText');
+    expect(dxf).toContain('100\nAcDbBlockBegin');
+    expect(dxf).toContain('100\nAcDbBlockEnd');
+    expect(dxf).toContain('100\nAcDbBlockTableRecord');
+    expect(dxf).toContain('100\nAcDbDimension');
+    expect(dxf).toContain('100\nAcDbAlignedDimension');
+    expect(dxf).toContain('100\nAcDbRotatedDimension');
+    expect(dxf).toContain('70\n33\n71\n5\n1\n10 mm\n100\nAcDbAlignedDimension');
+    expect(dxf).toContain('3\nACAD_GROUP');
+  });
+
+  it('round-trips custom and default dimensions, hidden layers, and slanted offsets', () => {
+    let state = createSketchState();
+    state = expectOk(state, { op: 'add_layer', request_id: 'layers', name: 'detail', color: '#ffaa00' }).state;
+    state = expectOk(state, { op: 'add_layer', request_id: 'hidden', name: 'hidden', color: '#ff00ff' }).state;
+    state = expectOk(state, {
+      op: 'update_layer', request_id: 'hide', id: state.document.layers.find((layer) => layer.name === 'hidden')?.id, visible: false,
+    }).state;
+    state = expectOk(state, { op: 'add_layer', request_id: 'notes', name: 'notes', color: '#00ff00' }).state;
+    const detailLayer = state.document.layers.find((layer) => layer.name === 'detail')?.id;
+    const hiddenLayer = state.document.layers.find((layer) => layer.name === 'hidden')?.id;
+    const notesLayer = state.document.layers.find((layer) => layer.name === 'notes')?.id;
+    state = expectOk(state, { op: 'add_line', request_id: 'hidden-line', layer: hiddenLayer, p1: { x: 0, y: 0 }, p2: { x: 20, y: 0 } }).state;
+    state = expectOk(state, {
+      op: 'add_dimension', request_id: 'd1', layer: notesLayer,
+      start: { x: 0, y: 0 }, end: { x: 30, y: 40 }, offset: 12, label: 'CUSTOM 50',
+    }).state;
+    state = expectOk(state, {
+      op: 'add_dimension', request_id: 'd2', layer: detailLayer,
+      start: { x: 10, y: 0 }, end: { x: 10, y: 25 }, offset: -4,
+    }).state;
+    const dxf = exportSketchDxf(state.document);
+    expect(dxf).toContain('2\n*D1');
+    expect(dxf).toContain('2\n*D2');
+    expect(dxf).toContain('1\nCUSTOM 50');
+    expect(dxf).toContain('62\n-6');
+    expect(dxf).toContain('\n50\n53.130102\n');
+
+    const imported = importSketchDxf(dxf);
+    const hidden = imported.layers.find((layer) => layer.name === 'hidden');
+    expect(hidden).toMatchObject({ visible: false, color: '#ff00ff' });
+    expect(imported.entities.some((entity) => entity.type === 'line')).toBe(false);
+    const dimensions = imported.entities.filter(
+      (entity): entity is Extract<typeof entity, { type: 'dimension' }> => entity.type === 'dimension',
+    );
+    expect(dimensions).toHaveLength(2);
+    const custom = dimensions.find((dimension) => dimension.label === 'CUSTOM 50');
+    expect(custom).toMatchObject({
+      start: { x: 0, y: 0 }, end: { x: 30, y: 40 }, offset: 12, label: 'CUSTOM 50',
+    });
+    const plain = dimensions.find((dimension) => dimension.label === undefined);
+    expect(plain).toMatchObject({
+      start: { x: 10, y: 0 }, end: { x: 10, y: 25 }, offset: -4,
+    });
+    expect(importSketchDxf(dxf)).toEqual(imported);
+  });
+
+  it('imports old-style polylines and handles degenerate or malformed dimensions', () => {
+    const dxf = [
+      '0', 'SECTION', '2', 'ENTITIES',
+      '0', 'POLYLINE', '8', '0', '70', '1',
+      '0', 'VERTEX', '8', '0', '10', '0', '20', '0',
+      '0', 'VERTEX', '8', '0', '10', '10', '20', '0',
+      '0', 'VERTEX', '8', '0', '10', '10', '20', '5',
+      '0', 'SEQEND',
+      '0', 'DIMENSION', '8', '0', '70', '33',
+      '13', '0', '23', '0', '14', '10', '24', '0', '10', '0', '20', '3', '1', '<>',
+      '0', 'DIMENSION', '8', '0', '70', '0',
+      '13', '5', '23', '5', '14', '5', '24', '5', '10', '5', '20', '8', '1', 'bad',
+      '0', 'DIMENSION', '8', '0', '70', '0',
+      '13', '0', '23', '0', '14', '10', '24', '0', '11', '5', '21', '4', '1', 'FALLBACK',
+      '0', 'DIMENSION', '8', '0', '70', '3', '13', '0', '23', '0', '14', '10', '24', '0',
+      '0', 'ENDSEC', '0', 'EOF', '',
+    ].join('\n');
+    const imported = importSketchDxf(dxf);
+    const polyline = imported.entities.find((entity) => entity.type === 'polyline');
+    expect(polyline).toMatchObject({
+      closed: true,
+      points: [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 5 }],
+    });
+    const dimensions = imported.entities.filter(
+      (entity): entity is Extract<typeof entity, { type: 'dimension' }> => entity.type === 'dimension',
+    );
+    expect(dimensions).toHaveLength(2);
+    expect(dimensions[0]).toMatchObject({
+      start: { x: 0, y: 0 }, end: { x: 10, y: 0 }, offset: 3,
+    });
+    expect(dimensions[0].label).toBeUndefined();
+    expect(dimensions[1]).toMatchObject({
+      start: { x: 0, y: 0 }, end: { x: 10, y: 0 }, offset: 4, label: 'FALLBACK',
+    });
+  });
+
+  it('matches imported DXF layers case-insensitively without duplicate layers', () => {
+    const dxf = [
+      '0', 'SECTION', '2', 'TABLES',
+      '0', 'TABLE', '2', 'LAYER',
+      '0', 'LAYER', '2', 'Details', '62', '1', '70', '0',
+      '0', 'LAYER', '2', 'details', '62', '3', '70', '0',
+      '0', 'ENDTAB', '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'ENTITIES',
+      '0', 'LINE', '8', 'DETAILS', '10', '0', '20', '0', '11', '10', '21', '0',
+      '0', 'ENDSEC', '0', 'EOF', '',
+    ].join('\n');
+    const imported = importSketchDxf(dxf);
+    expect(imported.layers.map((layer) => layer.name)).toEqual(['0', 'details']);
+    expect(imported.entities[0].layer).toBe(imported.layers[1].id);
+  });
+
+  it('rejects DXF content that is not a drawing or has malformed group codes', () => {
     expect(() => importSketchDxf('')).toThrow();
     expect(() => importSketchDxf('hello')).toThrow();
     expect(() => importSketchDxf('0\nSECTION\n2\nHEADER\n0\nENDSEC\n0\nEOF\n')).toThrow(/ENTITIES/);
+    expect(() => importSketchDxf('0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\nextra\n')).toThrow(/no value/);
+    expect(() => importSketchDxf('1x\nSECTION\n2\nENTITIES\n0\nENDSEC\n')).toThrow(/Invalid DXF group code/);
+    expect(() => importSketchDxf('0\nSECTION\n0\nENDSEC\n')).toThrow(/missing its group code 2/);
   });
 
   it('keeps a valid full sample document after JSON export', () => {

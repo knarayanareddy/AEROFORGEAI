@@ -1,7 +1,7 @@
 """Deterministic natural-language parser for typed CAD requests.
 
 This module never calls an LLM, never executes generated code, and never
-invokes a shell. It recognises a small, documented grammar for the two
+invokes a shell. It recognises a small, documented grammar for the three
 supported CAD templates and fails closed on unsupported, ambiguous, or unsafe
 prompts. ``cad_contract.validate_cad_request`` performs the final schema and
 range validation after parsing.
@@ -69,12 +69,18 @@ _BARE_WEDGE_ANGLE = re.compile(
 )
 _WEDGE_WORD = re.compile(r"\bwedge\b", re.IGNORECASE)
 _BRACKET_WORD = re.compile(r"\b(?:mounting\s+)?bracket\b", re.IGNORECASE)
+_FLANGE_WORD = re.compile(r"\bflange\b", re.IGNORECASE)
 _WEDGE_BRACKET_PARAMETER = re.compile(
     r"\b(?:bracket|hole|holes|inset|thickness|thick|width|wide|length|long|"
     r"corner\s+radius|fillet)\b",
     re.IGNORECASE,
 )
 _BRACKET_WEDGE_PARAMETER = re.compile(r"\b(?:wedge|ramp|theta)\b", re.IGNORECASE)
+_FLANGE_NON_FLANGE_PARAMETER = re.compile(
+    r"\b(?:wedge|ramp|theta|bracket|length|width|long|wide|inset|"
+    r"corner\s+radius|fillet)\b",
+    re.IGNORECASE,
+)
 
 _POSITIONAL_DIMENSIONS = re.compile(
     rf"(?<![a-zA-Z0-9])(?P<v1>{_NUM})\s*(?P<u1>[a-zA-Z]+)\s*[x×]\s*"
@@ -128,6 +134,48 @@ _BRACKET_DEFAULTS = {
     "hole_inset_m": (0.012, "default 12 mm hole inset for a mounting bracket prompt with no inset"),
     "corner_radius_m": (0.004, "default 4 mm corner radius for a mounting bracket prompt with no corner radius"),
 }
+
+
+def _flange_field_patterns(field: str) -> tuple[str, ...]:
+    labels = {
+        "outer_diameter_m": r"(?:outer\s+diameter|outside\s+diameter|flange\s+diameter|outer\s+dia|od)",
+        "thickness_m": r"(?:thickness|thick|t)",
+        "bore_diameter_m": r"(?:center\s+bore(?:\s+diameter)?|centre\s+bore(?:\s+diameter)?|bore(?:\s+diameter)?|bore\s+dia)",
+        "bolt_circle_diameter_m": r"(?:bolt\s+circle(?:\s+diameter)?|bolt\s+circle\s+dia|pcd|bcd)",
+        "bolt_hole_diameter_m": r"(?:bolt\s+hole\s+diameter|bolt\s+holes?\s+diameter|bolt\s+hole\s+dia|bolt\s+holes?|hole\s+diameter)",
+    }
+    suffixes = {
+        "outer_diameter_m": r"(?:outer\s+diameter|flange\s+diameter|diameter)",
+        "thickness_m": r"(?:thick|thickness)",
+        "bore_diameter_m": r"(?:center\s+bore|centre\s+bore|bore)",
+        "bolt_circle_diameter_m": r"(?:bolt\s+circle(?:\s+diameter)?|pcd)",
+        "bolt_hole_diameter_m": r"(?:bolt\s+hole(?:\s+diameter)?|bolt\s+holes?)",
+    }
+    return (
+        rf"\b{labels[field]}\s*(?:=|:|is|of)?\s*{_NUM_GROUP}\s*{_UNIT_GROUP}\b",
+        rf"{_NUM_GROUP}\s*{_UNIT_GROUP}\s+{suffixes[field]}\b",
+    )
+
+
+_FLANGE_FIELDS = (
+    "outer_diameter_m",
+    "thickness_m",
+    "bore_diameter_m",
+    "bolt_circle_diameter_m",
+    "bolt_hole_diameter_m",
+)
+_FLANGE_PATTERNS = {
+    field: _flange_field_patterns(field) for field in _FLANGE_FIELDS
+}
+_FLANGE_COUNT_PATTERNS = (
+    rf"\b(?:bolt\s+hole\s+count|number\s+of\s+bolt\s+holes?|hole\s+count|bolt\s+holes?)\s*(?:=|:|is|of)?\s*(?P<value>\d+(?:\.\d+)?)(?![\d.])(?!\s*(?:mm|cm|m|millimet(?:er|re)s?|inch(?:es)?|in)\b)",
+    r"(?<![\d.])(?P<value>\d+(?:\.\d+)?)\s*(?:x\s+)?(?:bolt\s+holes?|holes?\s+(?:on|around)\s+(?:the\s+)?bolt\s+circle)\b",
+)
+_FLANGE_PROPORTIONAL_DEFAULTS = (
+    ("bore_diameter_m", 0.4, "bore diameter"),
+    ("bolt_circle_diameter_m", 0.75, "bolt circle diameter"),
+    ("bolt_hole_diameter_m", 0.08, "bolt hole diameter"),
+)
 
 
 def _number(raw: str) -> float:
@@ -299,16 +347,105 @@ def _parse_bracket(prompt: str) -> dict[str, Any]:
     }
 
 
+def _collect_flange_count(prompt: str) -> tuple[int | None, str]:
+    found: list[tuple[int, str]] = []
+    raw_found: list[tuple[float, str]] = []
+    for pattern in _FLANGE_COUNT_PATTERNS:
+        for match in re.finditer(pattern, prompt, re.IGNORECASE):
+            raw_found.append((float(match.group("value")), match.group(0).strip()))
+        if raw_found:
+            break
+    if not raw_found:
+        return None, ""
+    for value, _ in raw_found:
+        if not value.is_integer():
+            raise ValueError("bolt_hole_count must be a whole number")
+    distinct = {int(value) for value, _ in raw_found}
+    if len(distinct) > 1:
+        values = ", ".join(str(value) for value, _ in raw_found)
+        raise ValueError(f"conflicting values for bolt_hole_count: {values}")
+    evidence = max((text for _, text in raw_found), key=len)
+    return int(raw_found[0][0]), evidence
+
+
+def _parse_flange(prompt: str) -> dict[str, Any]:
+    if _FLANGE_NON_FLANGE_PARAMETER.search(prompt):
+        raise ValueError("flange prompt contains non-flange fields; use the matching CAD template")
+    values: dict[str, float | None] = {}
+    evidence: dict[str, str] = {}
+    for field in _FLANGE_FIELDS:
+        value, matched = _collect_field(
+            _FLANGE_PATTERNS[field], prompt, field_label=field
+        )
+        values[field] = value
+        evidence[field] = matched
+    for field in ("outer_diameter_m", "thickness_m"):
+        if values[field] is None:
+            raise ValueError(
+                f"missing required flange dimension: {field.removesuffix('_m')}"
+            )
+
+    outer_diameter = float(values["outer_diameter_m"])
+    defaults: dict[str, str] = {}
+    for field, fraction, label in _FLANGE_PROPORTIONAL_DEFAULTS:
+        if values[field] is None:
+            computed = round(outer_diameter * fraction, 12)
+            values[field] = computed
+            evidence[field] = ""
+            defaults[field] = (
+                f"default {computed * 1000:g} mm {label} = {int(fraction * 100)}% of outer diameter "
+                f"for a flange prompt with no {label}"
+            )
+
+    count, count_evidence = _collect_flange_count(prompt)
+    if count is None:
+        count = 6
+        count_evidence = ""
+        defaults["bolt_hole_count"] = "default 6 bolt holes for a flange prompt with no bolt hole count"
+    evidence["bolt_hole_count"] = count_evidence
+
+    parameters: dict[str, Any] = {
+        "outer_diameter_m": float(outer_diameter),
+        "thickness_m": float(values["thickness_m"]),
+        "bore_diameter_m": float(values["bore_diameter_m"]),
+        "bolt_circle_diameter_m": float(values["bolt_circle_diameter_m"]),
+        "bolt_hole_diameter_m": float(values["bolt_hole_diameter_m"]),
+        "bolt_hole_count": int(count),
+    }
+    request = {
+        "schema": "aeroforge.cad-request.v1",
+        "template": "flange-3d",
+        "units": "m",
+        "parameters": parameters,
+    }
+    return {
+        "schema": SCHEMA,
+        "prompt": prompt,
+        "request": request,
+        "evidence": {key: evidence[key] for key in (*_FLANGE_FIELDS, "bolt_hole_count")},
+        "defaults": defaults,
+        "rejected": [],
+    }
+
+
 def parse_cad_prompt(prompt: str) -> dict[str, Any]:
     """Parse a natural-language prompt into a validated typed CAD request."""
     original = _validate_prompt(prompt)
     has_wedge = bool(_WEDGE_WORD.search(original))
     has_bracket = bool(_BRACKET_WORD.search(original))
+    has_flange = bool(_FLANGE_WORD.search(original))
     if has_wedge and has_bracket:
         raise ValueError("prompt names both a wedge and a bracket; choose one CAD template")
-    if not has_wedge and not has_bracket:
-        raise ValueError("unsupported CAD prompt; name a wedge or a mounting bracket")
-    result = _parse_wedge(original) if has_wedge else _parse_bracket(original)
+    if sum((has_wedge, has_bracket, has_flange)) > 1:
+        raise ValueError("prompt names more than one CAD template; choose one CAD template")
+    if not (has_wedge or has_bracket or has_flange):
+        raise ValueError("unsupported CAD prompt; name a wedge, a mounting bracket, or a flange")
+    if has_wedge:
+        result = _parse_wedge(original)
+    elif has_bracket:
+        result = _parse_bracket(original)
+    else:
+        result = _parse_flange(original)
 
     # Final authoritative validation is the shared CAD contract, not this parser.
     from .cad_contract import validate_cad_request

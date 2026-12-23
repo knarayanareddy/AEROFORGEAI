@@ -319,14 +319,14 @@ def _mesh_dimension_3(
     target_size_m: float,
 ) -> dict[str, object]:
     volumes = gmsh.model.getEntities(3)
-    if len(volumes) != 1:
-        raise ValueError(
-            f"expected exactly one solid volume for 3-D CAD mesh; got {len(volumes)} volumes"
-        )
+    if len(volumes) < 1:
+        raise ValueError("expected at least one solid volume for 3-D CAD mesh")
     groups = _match_entities(gmsh, tags, gmsh_dim=2, entity_type="face")
     _add_physical_groups(gmsh, 2, groups, start_id=1)
     volume_physical_id = len(groups) + 1
-    gmsh.model.addPhysicalGroup(3, [int(volumes[0][1])], volume_physical_id)
+    gmsh.model.addPhysicalGroup(
+        3, [int(tag) for _dim, tag in volumes], volume_physical_id
+    )
     gmsh.model.setPhysicalName(3, volume_physical_id, "solid")
     gmsh.option.setNumber("Mesh.Algorithm3D", 1)
     gmsh.model.mesh.generate(3)
