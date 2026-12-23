@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import CADJobPanel, { readStepFileForUpload } from './CADJobPanel';
+import CADJobPanel, { createStepUploadGate, readStepFileForUpload } from './CADJobPanel';
 
 const projectId = '11111111-1111-4111-8111-111111111111';
 
@@ -62,6 +62,7 @@ describe('CADJobPanel job service wiring', () => {
     expect(html).toContain('configured licensed converter');
     expect(html).toContain('Advanced CAM adds turning');
     expect(html).toContain('indexed 5-axis drilling');
+    expect(html).toContain('contour 5-axis machining');
   });
 
   it('renders optional drawing sheet metadata inputs for every template', () => {
@@ -73,8 +74,12 @@ describe('CADJobPanel job service wiring', () => {
     expect(html).toContain('data-testid="cad-drawing-revision"');
     expect(html).toContain('data-testid="cad-drawing-material"');
     expect(html).toContain('data-testid="cad-drawing-sheet-size"');
+    expect(html).toContain('value="A0"');
+    expect(html).toContain('value="A1"');
+    expect(html).toContain('value="A2"');
     expect(html).toContain('value="A3"');
     expect(html).toContain('value="A4"');
+    expect(html).toContain('A0 landscape');
     expect(html).toContain('Drawing sheet metadata (optional)');
   });
 
@@ -90,11 +95,17 @@ describe('CADJobPanel job service wiring', () => {
     expect(html).toContain('surface_3d');
     expect(html).toContain('indexed_5_axis');
     expect(html).toContain('Indexed 5-axis drilling (A + C)');
+    expect(html).toContain('contour_5_axis');
+    expect(html).toContain('Contour 5-axis (A + C)');
     expect(html).not.toContain('data-testid="cad-cam-stock-thickness"');
     expect(html).toContain('Feature-tree parameters');
     expect(html).toContain('mirror');
     expect(html).toContain('linear_pattern');
     expect(html).toContain('circular_pattern');
+    expect(html).toContain('torus');
+    expect(html).toContain('hole');
+    expect(html).toContain('direction (x or y)');
+    expect(html).toContain('ball_end_mill');
   });
 
   it('renders STEP upload and base64 fields for step-import-3d', () => {
@@ -114,6 +125,7 @@ describe('CADJobPanel job service wiring', () => {
     const html = renderToStaticMarkup(<CADJobPanel initialTemplate="assembly-3d" />);
     expect(html).toContain('data-testid="cad-advanced-parameters"');
     expect(html).toContain('Assembly parameters');
+    expect(html).toContain('coincident or distance mates');
     expect(html).toContain('data-testid="cad-advanced-machine"');
     expect(html).not.toContain('data-testid="cad-step-file"');
   });
@@ -128,4 +140,16 @@ describe('CADJobPanel job service wiring', () => {
     expect(invalid.ok).toBe(false);
     if (!invalid.ok) expect(invalid.error).toMatch(/ISO-10303-21/);
   });
+
+  it('invalidates stale STEP reads when a newer upload, template change, or unmount occurs', () => {
+    const gate = createStepUploadGate();
+    const first = gate.begin();
+    expect(gate.isCurrent(first)).toBe(true);
+    const second = gate.begin();
+    expect(gate.isCurrent(first)).toBe(false);
+    expect(gate.isCurrent(second)).toBe(true);
+    gate.cancel();
+    expect(gate.isCurrent(second)).toBe(false);
+  });
+
 });

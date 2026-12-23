@@ -614,6 +614,7 @@ def _build_plan(
 
 def _render_gcode(plan: dict[str, Any]) -> str:
     tools = {tool["id"]: tool for tool in plan["tools"]}
+    single_tool = len(tools) == 1
     lines: list[str] = [
         "%",
         f"(AEROFORGE CAM {CAM_GENERATOR_VERSION})",
@@ -636,7 +637,13 @@ def _render_gcode(plan: dict[str, Any]) -> str:
         tool = tools[operation["tool"]]
         lines.append(f"(OP: {operation['id']})")
         if current_tool_id != tool["id"]:
-            lines.append(f"T{tool['number']} M6")
+            if single_tool:
+                # A single-tool plan must run on a machine without automatic
+                # tool change; name the tool in a comment instead of emitting
+                # T/M6 commands that require ATC.
+                lines.append(f"(TOOL: T{tool['number']})")
+            else:
+                lines.append(f"T{tool['number']} M6")
             current_tool_id = tool["id"]
         lines.append(f"S{int(tool['spindle_rpm'])} M3")
         if operation["type"] == "drill":
@@ -673,12 +680,27 @@ def _render_gcode(plan: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _remove_stale_outputs(outdir: Path, stem: str) -> None:
+    """Remove a previous fixed-template CAM result before a new attempt."""
+    for path in (outdir / f"{stem}.gcode", outdir / "cam-plan.json"):
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        elif path.exists():
+            raise ValueError(f"stale CAM output path is not a file: {path.name}")
+
+
 def generate_cam(
     request: dict[str, Any],
     geometry_metadata: dict[str, Any],
     outdir: Path,
 ) -> dict[str, Any]:
     """Validate inputs, build a toolpath plan, and write G-code plus plan JSON."""
+    out_path = Path(outdir)
+    template_hint = request.get("template") if isinstance(request, dict) else None
+    if isinstance(template_hint, str):
+        stem_hint = CAM_STEM_BY_TEMPLATE.get(template_hint)
+        if stem_hint is not None:
+            _remove_stale_outputs(out_path, stem_hint)
     validated = validate_cad_request(request)
     template = validated["template"]
     if template in GENERAL_CAM_TEMPLATES:
@@ -702,7 +724,7 @@ def generate_cam(
         return generate_advanced_cam(
             validated,
             geometry_metadata,
-            Path(outdir),
+            out_path,
             stem=CAM_STEM_BY_TEMPLATE[template],
             process=process,
             parameters=process_parameters,
@@ -710,7 +732,7 @@ def generate_cam(
         )
     plan = _build_plan(validated, geometry_metadata)
     gcode_text = _render_gcode(plan)
-    outdir = Path(outdir)
+    outdir = out_path
     outdir.mkdir(parents=True, exist_ok=True)
     stem = CAM_STEM_BY_TEMPLATE[template]
     gcode_path = outdir / f"{stem}.gcode"

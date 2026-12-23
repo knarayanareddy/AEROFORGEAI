@@ -254,10 +254,13 @@ def run_cad_engine(context: JobContext) -> ExecutionOutcome:
         cam_plan = generate_cam(request, metadata, workdir)
         if not isinstance(cam_plan, dict) or cam_plan.get("passed") is not True:
             raise RuntimeError("CAM gate did not pass")
+        manifest_parameters = metadata.get("parameters")
+        if not isinstance(manifest_parameters, dict):
+            raise RuntimeError("CAD adapter metadata parameters are missing")
         _write_manifest(
             workdir,
             template=template,
-            parameters=request["parameters"],
+            parameters=manifest_parameters,
             mesh={
                 "gate": "mesh-gate.json",
                 "target_size_m": target_size_m,

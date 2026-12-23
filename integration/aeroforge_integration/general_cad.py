@@ -6,9 +6,11 @@ are in metres. Requests are validated before the CAD kernel is called and any
 kernel failure fails closed with a clear error.
 
 Feature language (features are executed in order):
-- Base primitives: box, cylinder, sphere, cone, extrude, revolve, sweep, loft.
-  A later base feature is joined to the current solid with a union.
+- Base primitives: box, cylinder, sphere, cone, torus, extrude, revolve, sweep,
+  loft. A later base feature is joined to the current solid with a union.
 - Optional ``translate_m`` / ``rotate_deg`` on base features.
+- ``hole`` cuts a blind or through cylindrical hole from the current solid at
+  ``position_m`` along a signed X, Y, or Z axis.
 - ``fillet`` and ``chamfer`` modifiers applied to all edges of the current solid.
 - ``shell`` hollows the current solid inward with optional ``open_face``.
 - ``mirror`` reflects the current solid across an origin plane (xy, xz, yz),
@@ -17,6 +19,10 @@ Feature language (features are executed in order):
 - ``circular_pattern`` unions rotated copies around an origin axis.
 - ``boolean`` with operation union|cut|intersect and an inline base ``tool``.
 - ``translate`` and ``rotate`` transforms applied to the current solid.
+
+Assemblies support optional deterministic ``mates`` (coincident or distance)
+that adjust component translations after their initial placement. Mates are
+resolved in dependency order and must not form a cycle.
 """
 from __future__ import annotations
 
@@ -32,6 +38,7 @@ from typing import Any
 GENERAL_TEMPLATES = ("general-3d", "step-import-3d", "assembly-3d")
 MAX_FEATURES = 24
 MAX_COMPONENTS = 12
+MAX_MATES = 24
 MAX_POLYGON_POINTS = 64
 MAX_STEP_BYTES = 2_000_000
 MIN_DIMENSION_M = 0.0001
@@ -42,7 +49,7 @@ MAX_LOFT_SECTIONS = 8
 MAX_SWEEP_PATH_POINTS = 24
 MAX_PATTERN_COUNT = 24
 
-_PRIMITIVE_TYPES = ("box", "cylinder", "sphere", "cone", "extrude")
+_PRIMITIVE_TYPES = ("box", "cylinder", "sphere", "cone", "torus", "extrude")
 _SWEEP_TRANSITIONS = ("right", "transformed")
 _SHELL_FACE_SELECTORS = {
     "top": ">Z",
@@ -55,6 +62,7 @@ _SHELL_FACE_SELECTORS = {
 }
 _BASE_TYPES = _PRIMITIVE_TYPES + ("revolve", "sweep", "loft")
 _ALL_FEATURE_TYPES = _BASE_TYPES + (
+    "hole",
     "fillet",
     "chamfer",
     "shell",
@@ -67,6 +75,9 @@ _ALL_FEATURE_TYPES = _BASE_TYPES + (
 )
 _MIRROR_PLANES = ("xy", "xz", "yz")
 _PATTERN_AXES = ("x", "y", "z")
+_HOLE_AXES = ("x", "y", "z")
+_HOLE_DIRECTIONS = ("positive", "negative")
+_MATE_TYPES = ("coincident", "distance")
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _-]{0,31}$")
 
 
@@ -377,6 +388,24 @@ def _normalize_primitive(feature: Any, context: str) -> dict[str, Any]:
             "top_radius_m": top_radius,
             "height_m": _dimension(raw["height_m"], f"{context}.height_m"),
         }
+    elif feature_type == "torus":
+        _check_keys(
+            raw,
+            required={"type", "major_radius_m", "minor_radius_m"},
+            optional={"translate_m", "rotate_deg"},
+            context=context,
+        )
+        major_radius = _dimension(raw["major_radius_m"], f"{context}.major_radius_m")
+        minor_radius = _dimension(raw["minor_radius_m"], f"{context}.minor_radius_m")
+        if major_radius <= minor_radius:
+            raise ValueError(
+                f"{context}: major_radius_m must be greater than minor_radius_m"
+            )
+        normalized = {
+            "type": "torus",
+            "major_radius_m": major_radius,
+            "minor_radius_m": minor_radius,
+        }
     else:
         return _normalize_extrude(raw, context)
     return _with_optional_transform(raw, normalized, context)
@@ -605,6 +634,52 @@ def _normalize_base_feature(raw: Any, context: str) -> dict[str, Any]:
     )
 
 
+def _normalize_hole(raw: dict[str, Any], context: str) -> dict[str, Any]:
+    _check_keys(
+        raw,
+        required={"type", "diameter_m", "position_m"},
+        optional={"axis", "direction", "depth_m", "through"},
+        context=context,
+    )
+    diameter = _dimension(raw["diameter_m"], f"{context}.diameter_m")
+    position = _vector3(
+        raw["position_m"],
+        f"{context}.position_m",
+        low=-MAX_TRANSLATE_M,
+        high=MAX_TRANSLATE_M,
+    )
+    axis = raw.get("axis", "z")
+    if not isinstance(axis, str) or axis not in _HOLE_AXES:
+        raise ValueError(f"{context}.axis must be one of {', '.join(_HOLE_AXES)}")
+    direction = raw.get("direction", "negative")
+    if not isinstance(direction, str) or direction not in _HOLE_DIRECTIONS:
+        raise ValueError(
+            f"{context}.direction must be one of {', '.join(_HOLE_DIRECTIONS)}"
+        )
+    through = raw.get("through", False)
+    if not isinstance(through, bool):
+        raise ValueError(f"{context}.through must be true or false")
+    if through:
+        if "depth_m" in raw:
+            raise ValueError(f"{context}.depth_m must be omitted when through is true")
+        depth: float | None = None
+    else:
+        if "depth_m" not in raw:
+            raise ValueError(f"{context}.depth_m is required when through is false")
+        depth = _dimension(raw["depth_m"], f"{context}.depth_m")
+    normalized: dict[str, Any] = {
+        "type": "hole",
+        "diameter_m": diameter,
+        "position_m": position,
+        "axis": axis,
+        "direction": direction,
+        "through": through,
+    }
+    if depth is not None:
+        normalized["depth_m"] = depth
+    return normalized
+
+
 def _normalize_feature(feature: Any, index: int) -> dict[str, Any]:
     context = f"features[{index}]"
     raw = _require_object(feature, context)
@@ -613,6 +688,8 @@ def _normalize_feature(feature: Any, index: int) -> dict[str, Any]:
         raise ValueError(f"{context}: unknown feature type {feature_type!r}")
     if feature_type in _BASE_TYPES:
         return _normalize_base_feature(raw, context)
+    if feature_type == "hole":
+        return _normalize_hole(raw, context)
     if feature_type == "shell":
         return _normalize_shell(raw, context)
     if feature_type == "fillet":
@@ -807,6 +884,214 @@ def decode_step_bytes(parameters: dict[str, Any]) -> bytes:
     return data
 
 
+def _normalize_mates(
+    raw_mates: Any, component_names: list[str], context: str
+) -> list[dict[str, Any]]:
+    if not isinstance(raw_mates, (list, tuple)) or not 1 <= len(raw_mates) <= MAX_MATES:
+        raise ValueError(f"{context} must contain 1 to {MAX_MATES} mates")
+    known_names = set(component_names)
+    normalized: list[dict[str, Any]] = []
+    for index, item in enumerate(raw_mates):
+        label = f"{context}[{index}]"
+        raw = _require_object(item, label)
+        _check_keys(
+            raw,
+            required={"type", "component", "target"},
+            optional={
+                "component_point_m",
+                "target_point_m",
+                "axis",
+                "offset_m",
+            },
+            context=label,
+        )
+        mate_type = raw["type"]
+        if not isinstance(mate_type, str) or mate_type not in _MATE_TYPES:
+            raise ValueError(f"{label}.type must be one of {', '.join(_MATE_TYPES)}")
+        component = raw["component"]
+        target = raw["target"]
+        if not isinstance(component, str) or component not in known_names:
+            raise ValueError(f"{label}.component must name an existing component")
+        if not isinstance(target, str) or target not in known_names:
+            raise ValueError(f"{label}.target must name an existing component")
+        if component == target:
+            raise ValueError(f"{label}: component and target must differ")
+        component_point = _vector3(
+            raw["component_point_m"] if "component_point_m" in raw else [0.0, 0.0, 0.0],
+            f"{label}.component_point_m",
+            low=-MAX_TRANSLATE_M,
+            high=MAX_TRANSLATE_M,
+        )
+        target_point = _vector3(
+            raw["target_point_m"] if "target_point_m" in raw else [0.0, 0.0, 0.0],
+            f"{label}.target_point_m",
+            low=-MAX_TRANSLATE_M,
+            high=MAX_TRANSLATE_M,
+        )
+        mate: dict[str, Any] = {
+            "type": mate_type,
+            "component": component,
+            "target": target,
+            "component_point_m": component_point,
+            "target_point_m": target_point,
+        }
+        if mate_type == "coincident":
+            if "axis" in raw or "offset_m" in raw:
+                raise ValueError(
+                    f"{label}: coincident mates must not set axis or offset_m"
+                )
+        else:
+            if "axis" not in raw or "offset_m" not in raw:
+                raise ValueError(f"{label}: distance mates require axis and offset_m")
+            axis = _vector3(
+                raw["axis"],
+                f"{label}.axis",
+                low=-MAX_TRANSLATE_M,
+                high=MAX_TRANSLATE_M,
+            )
+            length = math.sqrt(sum(value * value for value in axis))
+            if length <= 1e-12:
+                raise ValueError(f"{label}.axis must be a non-zero vector")
+            mate["axis"] = [value / length for value in axis]
+            mate["offset_m"] = _number(
+                raw["offset_m"],
+                f"{label}.offset_m",
+                low=-MAX_TRANSLATE_M,
+                high=MAX_TRANSLATE_M,
+            )
+        normalized.append(mate)
+    by_component: dict[str, list[str]] = {name: [] for name in component_names}
+    for mate in normalized:
+        by_component[mate["component"]].append(mate["target"])
+    state = {name: 0 for name in component_names}
+
+    def visit(name: str) -> None:
+        current = state[name]
+        if current == 1:
+            raise ValueError(f"{context} must not contain a dependency cycle")
+        if current == 2:
+            return
+        state[name] = 1
+        for target_name in by_component[name]:
+            visit(target_name)
+        state[name] = 2
+
+    for name in component_names:
+        visit(name)
+    return normalized
+
+
+def _matmul(left: list[list[float]], right: list[list[float]]) -> list[list[float]]:
+    return [
+        [
+            sum(left[row][k] * right[k][column] for k in range(3))
+            for column in range(3)
+        ]
+        for row in range(3)
+    ]
+
+
+def _matvec(matrix: list[list[float]], vector: list[float]) -> list[float]:
+    return [
+        sum(matrix[row][column] * vector[column] for column in range(3))
+        for row in range(3)
+    ]
+
+
+def _rotation_matrix(rotation_deg: list[float]) -> list[list[float]]:
+    rx, ry, rz = (math.radians(float(value)) for value in rotation_deg)
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    rot_x = [[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]]
+    rot_y = [[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]]
+    rot_z = [[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]]
+    return _matmul(rot_z, _matmul(rot_y, rot_x))
+
+
+def _resolve_assembly_mates(
+    components: list[dict[str, Any]], mates: list[dict[str, Any]]
+) -> tuple[dict[str, dict[str, list[float]]], list[dict[str, Any]]]:
+    placements: dict[str, dict[str, list[float]]] = {
+        component["name"]: {
+            "translation_m": [
+                float(value) for value in component.get("translation_m", [0.0, 0.0, 0.0])
+            ],
+            "rotation_deg": [
+                float(value) for value in component.get("rotation_deg", [0.0, 0.0, 0.0])
+            ],
+        }
+        for component in components
+    }
+    mates_by_component: dict[str, list[dict[str, Any]]] = {
+        name: [] for name in placements
+    }
+    for mate in mates:
+        mates_by_component[mate["component"]].append(mate)
+    state = {name: 0 for name in placements}
+    resolved: list[dict[str, Any]] = []
+
+    def resolve(name: str) -> None:
+        if state[name] == 1:
+            raise ValueError("assembly mates must not contain a dependency cycle")
+        if state[name] == 2:
+            return
+        state[name] = 1
+        placement = placements[name]
+        for mate in mates_by_component[name]:
+            resolve(mate["target"])
+            target_placement = placements[mate["target"]]
+            rotation = _rotation_matrix(placement["rotation_deg"])
+            target_rotation = _rotation_matrix(target_placement["rotation_deg"])
+            component_point_world = [
+                placement["translation_m"][axis]
+                + _matvec(rotation, mate["component_point_m"])[axis]
+                for axis in range(3)
+            ]
+            target_point_world = [
+                target_placement["translation_m"][axis]
+                + _matvec(target_rotation, mate["target_point_m"])[axis]
+                for axis in range(3)
+            ]
+            if mate["type"] == "distance":
+                offset = _matvec(target_rotation, mate["axis"])
+                desired = [
+                    target_point_world[axis] + offset[axis] * mate["offset_m"]
+                    for axis in range(3)
+                ]
+            else:
+                desired = target_point_world
+            placement["translation_m"] = [
+                placement["translation_m"][axis]
+                + desired[axis]
+                - component_point_world[axis]
+                for axis in range(3)
+            ]
+            record: dict[str, Any] = {
+                "type": mate["type"],
+                "component": mate["component"],
+                "target": mate["target"],
+                "component_point_m": [
+                    _clean(value) for value in mate["component_point_m"]
+                ],
+                "target_point_m": [
+                    _clean(value) for value in mate["target_point_m"]
+                ],
+                "resolved_translation_m": [
+                    _clean(value) for value in placement["translation_m"]
+                ],
+            }
+            if mate["type"] == "distance":
+                record["axis"] = [_clean(value) for value in mate["axis"]]
+                record["offset_m"] = _clean(mate["offset_m"])
+            resolved.append(record)
+        state[name] = 2
+
+    for name in placements:
+        resolve(name)
+    return placements, resolved
+
+
 def normalize_general_parameters(template: str, params: dict[str, Any]) -> dict[str, Any]:
     """Validate and normalise parameters for the general 3D templates."""
     if template == "general-3d":
@@ -822,14 +1107,20 @@ def normalize_general_parameters(template: str, params: dict[str, Any]) -> dict[
             context="step-import-3d parameters",
         )
         name = _safe_name(params.get("name", "imported"), "parameters.name")
-        encoded, _data = _decode_step_base64(params["step_base64"])
+        encoded, data = _decode_step_base64(params["step_base64"])
+        try:
+            from .step_units import parse_step_length_unit_factor
+
+            parse_step_length_unit_factor(data)
+        except ValueError as exc:
+            raise ValueError(f"step_base64 has an invalid STEP length unit: {exc}") from exc
         return {"step_base64": encoded, "name": name}
 
     if template == "assembly-3d":
         _check_keys(
             params,
             required={"components"},
-            optional={"name"},
+            optional={"name", "mates"},
             context="assembly-3d parameters",
         )
         assembly_name = _safe_name(params.get("name", "assembly"), "parameters.name")
@@ -873,7 +1164,17 @@ def normalize_general_parameters(template: str, params: dict[str, Any]) -> dict[
                     high=MAX_ANGLE_DEG,
                 )
             normalized_components.append(component)
-        return {"name": assembly_name, "components": normalized_components}
+        normalized: dict[str, Any] = {
+            "name": assembly_name,
+            "components": normalized_components,
+        }
+        if "mates" in params:
+            normalized["mates"] = _normalize_mates(
+                params["mates"],
+                [component["name"] for component in normalized_components],
+                "mates",
+            )
+        return normalized
 
     raise ValueError(f"unknown general CAD template: {template!r}")
 
@@ -948,6 +1249,14 @@ def _build_primitive(cq: Any, feature: dict[str, Any], context: str) -> Any:
                 feature["top_radius_m"],
                 height,
                 pnt=cq.Vector(0, 0, -height / 2.0),
+                dir=cq.Vector(0, 0, 1),
+            )
+            workplane = cq.Workplane("XY").newObject([solid])
+        elif feature_type == "torus":
+            solid = cq.Solid.makeTorus(
+                feature["major_radius_m"],
+                feature["minor_radius_m"],
+                pnt=cq.Vector(0, 0, 0),
                 dir=cq.Vector(0, 0, 1),
             )
             workplane = cq.Workplane("XY").newObject([solid])
@@ -1064,6 +1373,43 @@ def _build_feature_tree(cq: Any, features: list[dict[str, Any]], context: str) -
                         )
                 else:
                     workplane = workplane.intersect(tool)
+            elif feature_type == "hole":
+                shape = workplane.val()
+                bounds = shape.BoundingBox()
+                axis_index = _HOLE_AXES.index(feature["axis"])
+                sign = 1.0 if feature["direction"] == "positive" else -1.0
+                if feature["through"]:
+                    diagonal = math.sqrt(
+                        (bounds.xmax - bounds.xmin) ** 2
+                        + (bounds.ymax - bounds.ymin) ** 2
+                        + (bounds.zmax - bounds.zmin) ** 2
+                    )
+                    axis_min = (bounds.xmin, bounds.ymin, bounds.zmin)[axis_index]
+                    axis_max = (bounds.xmax, bounds.ymax, bounds.zmax)[axis_index]
+                    start_coord = feature["position_m"][axis_index]
+                    if sign > 0:
+                        needed = max(0.0, axis_max + 1.0 - start_coord)
+                    else:
+                        needed = max(0.0, start_coord - (axis_min - 1.0))
+                    length = _clean(max(diagonal + 2.0, needed))
+                else:
+                    length = feature["depth_m"]
+                tool_axis = [0.0, 0.0, 0.0]
+                tool_axis[axis_index] = sign
+                hole_solid = cq.Solid.makeCylinder(
+                    feature["diameter_m"] / 2.0,
+                    length,
+                    pnt=cq.Vector(*feature["position_m"]),
+                    dir=cq.Vector(*tool_axis),
+                )
+                tool = cq.Workplane("XY").newObject([hole_solid])
+                before_volume = float(workplane.val().Volume())
+                workplane = workplane.cut(tool)
+                after_volume = float(workplane.val().Volume())
+                if before_volume - after_volume <= max(1e-15, before_volume * 1e-12):
+                    raise ValueError(
+                        f"{label}: hole does not intersect the current solid"
+                    )
             elif feature_type == "fillet":
                 workplane = workplane.edges().fillet(feature["radius_m"])
             elif feature_type == "chamfer":
@@ -1173,11 +1519,16 @@ def build_general_shape(
 
     if template == "step-import-3d":
         data = decode_step_bytes(parameters)
+        from .step_units import step_import_unit
+
         try:
             with tempfile.TemporaryDirectory(prefix="aeroforge-step-import-") as tmp:
                 step_path = Path(tmp) / "model.step"
                 step_path.write_bytes(data)
-                imported = cq.importers.importStep(str(step_path))
+                # Read with metre cascade units so the imported numeric shape is
+                # always in AeroForge metres, including millimetre/inch STEP files.
+                with step_import_unit("M"):
+                    imported = cq.importers.importStep(str(step_path))
                 shape = imported.val() if hasattr(imported, "val") else imported
         except Exception as exc:  # noqa: BLE001 - import failures fail closed
             raise ValueError(f"STEP import failed: {type(exc).__name__}: {exc}") from exc
@@ -1192,18 +1543,22 @@ def build_general_shape(
         )
 
     if template == "assembly-3d":
+        placements, resolved_mates = _resolve_assembly_mates(
+            parameters["components"], parameters.get("mates", [])
+        )
         component_shapes: list[Any] = []
         component_metadata: list[dict[str, Any]] = []
         for index, component in enumerate(parameters["components"]):
             name = component["name"]
+            placement = placements[name]
             workplane = _build_feature_tree(
                 cq, component["features"], f"component {name!r} features"
             )
             workplane = _apply_transform(
                 cq,
                 workplane,
-                component.get("translation_m"),
-                component.get("rotation_deg"),
+                placement["translation_m"],
+                placement["rotation_deg"],
             )
             shape = workplane.val()
             _assert_shape(shape, f"component {name!r}")
@@ -1212,12 +1567,10 @@ def build_general_shape(
                 {
                     "name": name,
                     "translation_m": [
-                        _clean(value)
-                        for value in component.get("translation_m", [0.0, 0.0, 0.0])
+                        _clean(value) for value in placement["translation_m"]
                     ],
                     "rotation_deg": [
-                        _clean(value)
-                        for value in component.get("rotation_deg", [0.0, 0.0, 0.0])
+                        _clean(value) for value in placement["rotation_deg"]
                     ],
                     "solid_count": len(shape.Solids()),
                     "bounds_m": {
@@ -1236,7 +1589,7 @@ def build_general_shape(
             raise ValueError(f"assembly combination failed: {exc}") from exc
         _assert_shape(assembled, "assembly-3d")
         overall = assembled.BoundingBox()
-        assembly_metadata = {
+        assembly_metadata: dict[str, Any] = {
             "name": parameters.get("name", "assembly"),
             "component_count": len(parameters["components"]),
             "solid_count": len(assembled.Solids()),
@@ -1247,6 +1600,8 @@ def build_general_shape(
             },
             "components": component_metadata,
         }
+        if "mates" in parameters:
+            assembly_metadata["mates"] = resolved_mates
         return assembled, _expected_metadata(
             assembled,
             stem="assembly",

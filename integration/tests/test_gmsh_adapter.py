@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from aeroforge_integration.cad_adapter import _export_step
 from aeroforge_integration.gmsh_adapter import GEOMETRY_SCHEMA, mesh_step
 from aeroforge_integration.mesh import convert_msh22_to_su2
 
@@ -84,6 +85,7 @@ def _write_metadata(step_path: Path, template: str, dimension: int, tags: dict[s
             "sha256": _sha256(step_path),
             "bytes": step_path.stat().st_size,
         },
+        "qa": {"path": "geometry-qa.json", "passed": True},
         "tags": tags,
     }
     path = step_path.parent / "faces.json"
@@ -106,7 +108,7 @@ def _make_wedge(root: Path) -> Path:
     ]
     face = cq.Face.makeFromWires(cq.Workplane("XY").polyline(outline).close().val())
     step_path = root / "wedge.step"
-    cq.exporters.export(face, str(step_path), exportType="STEP")
+    _export_step(cq, face, step_path)
     groups: dict[str, list] = {"inlet": [], "outlet": [], "farfield": [], "wall": []}
     for edge in face.Edges():
         box = edge.BoundingBox()
@@ -148,7 +150,7 @@ def _make_bracket(root: Path) -> Path:
     holes = cq.Workplane("XY").pushPoints(centers).circle(hole_radius).extrude(thickness)
     solid = plate.cut(holes).val()
     step_path = root / "part.step"
-    cq.exporters.export(solid, str(step_path), exportType="STEP")
+    _export_step(cq, solid, step_path)
     groups: dict[str, list] = {"base_bottom": [], "base_top": [], "outer_wall": [], "mounting_holes": []}
     for face in solid.Faces():
         box = face.BoundingBox()
@@ -255,6 +257,30 @@ class GmshAdapterTests(unittest.TestCase):
 
         metadata_path.unlink()
         with self.assertRaisesRegex(ValueError, "sidecar is missing"):
+            mesh_step(step_path, outdir)
+
+    def test_rejects_missing_or_failed_qa_gate(self):
+        step_path = _make_wedge(self.tmp)
+        outdir = self.tmp / "mesh"
+        metadata_path = step_path.parent / "faces.json"
+        original = json.loads(metadata_path.read_text(encoding="utf-8"))
+
+        failed = json.loads(json.dumps(original))
+        failed["qa"] = {"path": "geometry-qa.json", "passed": False}
+        metadata_path.write_text(json.dumps(failed), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "passed CAD QA gate"):
+            mesh_step(step_path, outdir)
+
+        missing = json.loads(json.dumps(original))
+        missing.pop("qa")
+        metadata_path.write_text(json.dumps(missing), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "passed CAD QA gate"):
+            mesh_step(step_path, outdir)
+
+        bad_template = json.loads(json.dumps(original))
+        bad_template.pop("template")
+        metadata_path.write_text(json.dumps(bad_template), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "template is missing or invalid"):
             mesh_step(step_path, outdir)
 
     def test_rejects_unmatched_or_incomplete_tags(self):

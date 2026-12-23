@@ -40,7 +40,16 @@ CAD_REQUEST_SCHEMA: dict[str, Any] = {
         "schema": {"type": "string", "const": CAD_REQUEST_SCHEMA_ID},
         "template": {"type": "string", "enum": list(CAD_TEMPLATES)},
         "units": {"type": "string", "const": "m"},
-        "parameters": {"type": "object"},
+        "parameters": {
+            "type": "object",
+            "description": (
+                "Template-specific parameters in metres. general-3d features include "
+                "box, cylinder, sphere, cone, torus, extrude, revolve, sweep, loft, "
+                "hole, fillet, chamfer, shell, mirror, patterns, boolean, and transforms. "
+                "assembly-3d components may include optional deterministic mates "
+                "(coincident or distance) alongside components and optional name."
+            ),
+        },
         "cam": {
             "type": "object",
             "additionalProperties": False,
@@ -62,7 +71,7 @@ CAD_REQUEST_SCHEMA: dict[str, Any] = {
                 "drawing_number": {"type": "string", "minLength": 1, "maxLength": 32},
                 "revision": {"type": "string", "minLength": 1, "maxLength": 8},
                 "material": {"type": "string", "minLength": 1, "maxLength": 40},
-                "sheet_size": {"type": "string", "enum": ["A3", "A4"]},
+                "sheet_size": {"type": "string", "enum": ["A0", "A1", "A2", "A3", "A4"]},
             },
         },
     },
@@ -76,7 +85,7 @@ _DRAWING_TEXT_RULES = {
     "revision": (8, r"[A-Za-z0-9]+"),
     "material": (40, None),
 }
-_SHEET_SIZES = ("A3", "A4")
+_SHEET_SIZES = ("A0", "A1", "A2", "A3", "A4")
 _CAM_KEYS = {
     "stock_thickness_mm",
     "tool_diameter_mm",
@@ -120,7 +129,7 @@ _EXPECTED_PARAMETERS = {
 }
 _OPTIONAL_PARAMETERS = {
     "step-import-3d": {"name"},
-    "assembly-3d": {"name"},
+    "assembly-3d": {"name", "mates"},
 }
 
 
@@ -199,7 +208,9 @@ def validate_drawing_config(raw: Any) -> dict[str, str]:
         if not isinstance(sheet_size, str):
             raise ValueError("drawing.sheet_size must be a string")
         if sheet_size not in _SHEET_SIZES:
-            raise ValueError("drawing.sheet_size must be 'A3' or 'A4'")
+            raise ValueError(
+                "drawing.sheet_size must be A0, A1, A2, A3, or A4"
+            )
         normalized["sheet_size"] = sheet_size
     return normalized
 
@@ -231,6 +242,10 @@ def validate_cad_request(request: Any) -> dict[str, Any]:
         raise ValueError(f"unknown CAD template: {template!r}")
     if template == "wedge-2d" and normalized_drawing is not None:
         raise ValueError("drawing config is not available for wedge-2d")
+    if template in _GENERAL_TEMPLATES and "cam" not in request:
+        raise ValueError(
+            f"{template} requires explicit cam.process, cam.process_parameters, and cam.machine"
+        )
     params = request["parameters"]
     if not isinstance(params, dict):
         raise ValueError("parameters must be a JSON object")

@@ -300,7 +300,7 @@ class GeneralCamDispatchTests(unittest.TestCase):
             ]
         }
         outdir = self.tmp / "missing-cam"
-        with self.assertRaisesRegex(ValueError, "requires cam.process"):
+        with self.assertRaisesRegex(ValueError, "requires explicit cam.process"):
             generate_cam(
                 {
                     "template": "general-3d",

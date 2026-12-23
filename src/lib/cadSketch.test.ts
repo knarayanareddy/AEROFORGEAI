@@ -510,6 +510,159 @@ describe('CAD sketch SVG and DXF export/import', () => {
     expect(imported.entities[0].layer).toBe(imported.layers[1].id);
   });
 
+  it('converts all DXF geometry to millimetres using $INSUNITS and rejects unsupported units', () => {
+    const dxf = [
+      '0', 'SECTION', '2', 'HEADER',
+      '9', '$INSUNITS', '70', '1',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'ENTITIES',
+      '0', 'LINE', '8', '0', '10', '0', '20', '0', '11', '1', '21', '0',
+      '0', 'CIRCLE', '8', '0', '10', '2', '20', '3', '40', '0.5',
+      '0', 'ARC', '8', '0', '10', '2', '20', '3', '40', '1', '50', '0', '51', '90',
+      '0', 'TEXT', '8', '0', '10', '1', '20', '2', '40', '0.25', '1', 'INCH TEXT',
+      '0', 'LWPOLYLINE', '8', '0', '90', '2', '70', '0', '10', '0', '20', '0', '10', '1', '20', '0',
+      '0', 'DIMENSION', '8', '0', '70', '0', '13', '0', '23', '0', '14', '1', '24', '0', '10', '0', '20', '0.2',
+      '0', 'ENDSEC', '0', 'EOF', '',
+    ].join('\n');
+    const imported = importSketchDxf(dxf);
+    expect(imported.entities.map((entity) => entity.type)).toEqual([
+      'line', 'circle', 'arc', 'text', 'polyline', 'dimension',
+    ]);
+    const line = imported.entities[0];
+    expect(line.type === 'line' && line.p2.x).toBeCloseTo(25.4, 9);
+    const circle = imported.entities[1];
+    expect(circle.type === 'circle' && circle.center.x).toBeCloseTo(50.8, 9);
+    expect(circle.type === 'circle' && circle.center.y).toBeCloseTo(76.2, 9);
+    expect(circle.type === 'circle' && circle.radius).toBeCloseTo(12.7, 9);
+    const arc = imported.entities[2];
+    expect(arc.type === 'arc' && arc.radius).toBeCloseTo(25.4, 9);
+    const text = imported.entities[3];
+    expect(text.type === 'text' && text.position.x).toBeCloseTo(25.4, 9);
+    expect(text.type === 'text' && text.height).toBeCloseTo(6.35, 9);
+    const polyline = imported.entities[4];
+    expect(polyline.type === 'polyline' && polyline.points[1].x).toBeCloseTo(25.4, 9);
+    const dimension = imported.entities[5];
+    expect(dimension.type === 'dimension' && dimension.end.x).toBeCloseTo(25.4, 9);
+    expect(dimension.type === 'dimension' && dimension.offset).toBeCloseTo(5.08, 6);
+
+    for (const [units, scale] of [[2, 304.8], [4, 1], [5, 10], [6, 1000]] as const) {
+      const scaledDxf = [
+        '0', 'SECTION', '2', 'HEADER', '9', '$INSUNITS', '70', String(units), '0', 'ENDSEC',
+        '0', 'SECTION', '2', 'ENTITIES',
+        '0', 'LINE', '8', '0', '10', '0', '20', '0', '11', '1', '21', '0',
+        '0', 'ENDSEC', '0', 'EOF', '',
+      ].join('\n');
+      const scaled = importSketchDxf(scaledDxf);
+      const scaledLine = scaled.entities[0];
+      expect(scaledLine.type === 'line' && scaledLine.p2.x).toBeCloseTo(scale, 9);
+    }
+    const unitless = importSketchDxf([
+      '0', 'SECTION', '2', 'HEADER', '9', '$INSUNITS', '70', '0', '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'ENTITIES',
+      '0', 'LINE', '8', '0', '10', '0', '20', '0', '11', '2', '21', '0',
+      '0', 'ENDSEC', '0', 'EOF', '',
+    ].join('\n'));
+    const unitlessLine = unitless.entities[0];
+    expect(unitlessLine.type === 'line' && unitlessLine.p2.x).toBeCloseTo(2, 9);
+
+    const unsupported = [
+      '0', 'SECTION', '2', 'HEADER', '9', '$INSUNITS', '70', '3', '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'ENTITIES', '0', 'ENDSEC', '0', 'EOF', '',
+    ].join('\n');
+    expect(() => importSketchDxf(unsupported)).toThrow(/Unsupported DXF \$INSUNITS value 3/);
+    const malformed = [
+      '0', 'SECTION', '2', 'HEADER', '9', '$INSUNITS', '70', 'nope', '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'ENTITIES', '0', 'ENDSEC', '0', 'EOF', '',
+    ].join('\n');
+    expect(() => importSketchDxf(malformed)).toThrow(/whole number/);
+  });
+
+  it('imports LWPOLYLINE bulges as arcs with correct centre, radius, and sweep direction', () => {
+    const openDxf = [
+      '0', 'SECTION', '2', 'ENTITIES',
+      '0', 'LWPOLYLINE', '8', 'Details', '62', '1', '90', '3', '70', '0',
+      '10', '0', '20', '0', '42', '1',
+      '10', '10', '20', '0',
+      '10', '10', '20', '10',
+      '0', 'ENDSEC', '0', 'EOF', '',
+    ].join('\n');
+    const open = importSketchDxf(openDxf);
+    expect(open.entities.map((entity) => entity.type)).toEqual(['arc', 'line']);
+    const arc = open.entities[0];
+    expect(arc).toMatchObject({
+      type: 'arc',
+      color: '#ff0000',
+      startAngleDeg: 180,
+      endAngleDeg: 0,
+    });
+    if (arc.type === 'arc') {
+      expect(arc.center.x).toBeCloseTo(5, 9);
+      expect(arc.center.y).toBeCloseTo(0, 9);
+      expect(arc.radius).toBeCloseTo(5, 9);
+    }
+    const line = open.entities[1];
+    expect(line).toMatchObject({ type: 'line', p1: { x: 10, y: 0 }, p2: { x: 10, y: 10 } });
+
+    const closedDxf = [
+      '0', 'SECTION', '2', 'ENTITIES',
+      '0', 'LWPOLYLINE', '8', 'Details', '90', '4', '70', '1',
+      '10', '0', '20', '0', '42', '-0.414213562373095',
+      '10', '10', '20', '0',
+      '10', '10', '20', '10',
+      '10', '0', '20', '10',
+      '0', 'ENDSEC', '0', 'EOF', '',
+    ].join('\n');
+    const closed = importSketchDxf(closedDxf);
+    expect(closed.entities.map((entity) => entity.type)).toEqual(['arc', 'line', 'line', 'line']);
+    const clockwiseArc = closed.entities[0];
+    if (clockwiseArc.type !== 'arc') throw new Error('expected arc');
+    expect(clockwiseArc.center.x).toBeCloseTo(5, 9);
+    expect(clockwiseArc.center.y).toBeCloseTo(-5, 9);
+    expect(clockwiseArc.radius).toBeCloseTo(Math.hypot(5, 5), 9);
+    expect(clockwiseArc.startAngleDeg).toBeCloseTo(45, 6);
+    expect(clockwiseArc.endAngleDeg).toBeCloseTo(135, 6);
+    expect(closed.entities[3]).toMatchObject({
+      type: 'line', p1: { x: 0, y: 10 }, p2: { x: 0, y: 0 },
+    });
+
+    const malformedBulge = [
+      '0', 'SECTION', '2', 'ENTITIES',
+      '0', 'LWPOLYLINE', '8', '0', '90', '2', '70', '0',
+      '10', '0', '20', '0', '42', 'nan',
+      '10', '10', '20', '0',
+      '0', 'ENDSEC', '0', 'EOF', '',
+    ].join('\n');
+    expect(() => importSketchDxf(malformedBulge)).toThrow(/bulge value must be finite/);
+  });
+
+  it('imports old-style POLYLINE vertex bulges as arcs and rejects bad bulge values', () => {
+    const dxf = [
+      '0', 'SECTION', '2', 'ENTITIES',
+      '0', 'POLYLINE', '8', 'Details', '62', '1', '70', '0',
+      '0', 'VERTEX', '8', 'Details', '10', '0', '20', '0', '42', '1',
+      '0', 'VERTEX', '8', 'Details', '10', '10', '20', '0',
+      '0', 'VERTEX', '8', 'Details', '10', '10', '20', '10',
+      '0', 'SEQEND',
+      '0', 'ENDSEC', '0', 'EOF', '',
+    ].join('\n');
+    const imported = importSketchDxf(dxf);
+    expect(imported.entities.map((entity) => entity.type)).toEqual(['arc', 'line']);
+    const arc = imported.entities[0];
+    expect(arc).toMatchObject({
+      type: 'arc',
+      color: '#ff0000',
+      startAngleDeg: 180,
+      endAngleDeg: 0,
+    });
+    if (arc.type === 'arc') {
+      expect(arc.center.x).toBeCloseTo(5, 9);
+      expect(arc.center.y).toBeCloseTo(0, 9);
+      expect(arc.radius).toBeCloseTo(5, 9);
+    }
+    const bad = dxf.replace('42\n1', '42\nnan');
+    expect(() => importSketchDxf(bad)).toThrow(/bulge value must be finite/);
+  });
+
   it('rejects DXF content that is not a drawing or has malformed group codes', () => {
     expect(() => importSketchDxf('')).toThrow();
     expect(() => importSketchDxf('hello')).toThrow();

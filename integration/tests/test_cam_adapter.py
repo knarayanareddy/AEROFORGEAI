@@ -118,7 +118,8 @@ class CamAdapterTests(unittest.TestCase):
         self.assertIn("(TEMPLATE: wedge-2d)", gcode)
         self.assertIn("G21", gcode)
         self.assertIn("G90", gcode)
-        self.assertIn("T1 M6", gcode)
+        self.assertIn("(TOOL: T1)", gcode)
+        self.assertNotIn("M6", gcode)
         self.assertIn("S12000 M3", gcode)
         self.assertIn("G1 Z-6.500 F100.000", gcode)
         self.assertTrue(gcode.rstrip().endswith("M30\n%"))
@@ -369,6 +370,98 @@ class CamAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "theta_deg"):
             generate_cam({"template": "wedge-2d", "parameters": {"theta_deg": 0}}, wedge_metadata(), outdir)
         self.assertFalse((outdir / "wedge.gcode").exists())
+
+    def test_single_tool_wedge_passes_machine_without_tool_change(self):
+        machine = {
+            "name": "bench-router-no-atc",
+            "axes": 3,
+            "max_travel_mm": {"x": 4000.0, "y": 4000.0, "z": 100.0},
+            "max_feed_mm_min": 5000.0,
+            "max_spindle_rpm": 20000.0,
+            "supports_tool_change": False,
+        }
+        request = {**WEDGE_REQUEST, "cam": {"machine": machine}}
+        outdir = self.tmp / "wedge-no-atc"
+        plan = generate_cam(request, wedge_metadata(), outdir)
+
+        self.assertTrue(plan["passed"])
+        self.assertTrue(plan["checks"]["machine_validation"])
+        self.assertTrue(plan["machine_validation"]["passed"])
+        gcode = (outdir / "wedge.gcode").read_text(encoding="utf-8")
+        self.assertIn("(TOOL: T1)", gcode)
+        self.assertNotIn("M6", gcode)
+        self.assertNotRegex(gcode, r"(?m)^T\d+\b")
+
+    def test_multi_tool_plan_requires_atc_machine(self):
+        no_atc_machine = {
+            "name": "bench-router-no-atc",
+            "axes": 3,
+            "max_travel_mm": {"x": 200.0, "y": 200.0, "z": 100.0},
+            "max_feed_mm_min": 5000.0,
+            "max_spindle_rpm": 20000.0,
+            "supports_tool_change": False,
+        }
+        atc_machine = {**no_atc_machine, "name": "bench-mill-atc", "supports_tool_change": True}
+        for request, metadata, stem in (
+            (BRACKET_REQUEST, bracket_metadata(), "part"),
+            (FLANGE_REQUEST, flange_metadata(), "flange"),
+        ):
+            with self.subTest(template=request["template"]):
+                no_atc_out = self.tmp / f"{stem}-no-atc"
+                with self.assertRaisesRegex(ValueError, "CAM checks failed: machine_validation"):
+                    generate_cam(
+                        {**request, "cam": {"machine": no_atc_machine}},
+                        metadata,
+                        no_atc_out,
+                    )
+                plan_path = no_atc_out / "cam-plan.json"
+                self.assertTrue(plan_path.is_file())
+                failed_plan = json.loads(plan_path.read_text(encoding="utf-8"))
+                self.assertFalse(failed_plan["passed"])
+                self.assertFalse(failed_plan["checks"]["machine_validation"])
+                self.assertFalse(failed_plan["machine_validation"]["passed"])
+                self.assertEqual(failed_plan["gcode"]["path"], f"{stem}.gcode")
+
+                atc_out = self.tmp / f"{stem}-atc"
+                passed = generate_cam(
+                    {**request, "cam": {"machine": atc_machine}},
+                    metadata,
+                    atc_out,
+                )
+                self.assertTrue(passed["passed"])
+                self.assertTrue(passed["checks"]["machine_validation"])
+                gcode = (atc_out / f"{stem}.gcode").read_text(encoding="utf-8")
+                self.assertIn("T2 M6", gcode)
+                self.assertIn("T1 M6", gcode)
+
+    def test_failed_rebuild_removes_stale_outputs(self):
+        outdir = self.tmp / "reused-bracket"
+        generate_cam(BRACKET_REQUEST, bracket_metadata(), outdir)
+        self.assertTrue((outdir / "part.gcode").is_file())
+        self.assertTrue((outdir / "cam-plan.json").is_file())
+
+        # Metadata mismatch fails validation before any new output is written.
+        with self.assertRaisesRegex(ValueError, "template does not match"):
+            generate_cam(
+                BRACKET_REQUEST,
+                {**bracket_metadata(), "template": "wedge-2d"},
+                outdir,
+            )
+        self.assertFalse((outdir / "part.gcode").exists())
+        self.assertFalse((outdir / "cam-plan.json").exists())
+
+        wedge_out = self.tmp / "reused-wedge"
+        generate_cam(WEDGE_REQUEST, wedge_metadata(), wedge_out)
+        self.assertTrue((wedge_out / "wedge.gcode").is_file())
+        self.assertTrue((wedge_out / "cam-plan.json").is_file())
+        with self.assertRaisesRegex(ValueError, "theta_deg"):
+            generate_cam(
+                {"template": "wedge-2d", "parameters": {"theta_deg": 0}},
+                wedge_metadata(),
+                wedge_out,
+            )
+        self.assertFalse((wedge_out / "wedge.gcode").exists())
+        self.assertFalse((wedge_out / "cam-plan.json").exists())
 
 
 if __name__ == "__main__":

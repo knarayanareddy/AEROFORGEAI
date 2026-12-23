@@ -12,6 +12,7 @@ import unittest
 import uuid
 
 from aeroforge_integration.artifact_contract import load_publication_artifacts
+from aeroforge_integration.cad_adapter import _export_step
 from aeroforge_integration.cad_runner import ENGINE_ID, ENGINE_VERSION, run_cad_engine
 from aeroforge_integration.worker import ExecutionOutcome, JobContext
 
@@ -161,11 +162,7 @@ class AdvancedJobTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             workdir = Path(tmp)
             source_path = workdir / "source-box.step"
-            cq.exporters.export(
-                cq.Workplane("XY").box(0.08, 0.04, 0.02),
-                str(source_path),
-                exportType="STEP",
-            )
+            _export_step(cq, cq.Workplane("XY").box(0.08, 0.04, 0.02).val(), source_path)
             encoded = base64.b64encode(source_path.read_bytes()).decode("ascii")
             request = self._surface_request(
                 "step-import-3d",
@@ -183,6 +180,16 @@ class AdvancedJobTests(unittest.TestCase):
             )
             payload = json.dumps(faces)
             self.assertNotIn(encoded, payload)
+            manifest, _artifacts = load_publication_artifacts(
+                workdir,
+                expect_engine=ENGINE_ID,
+                expect_engine_version=ENGINE_VERSION,
+            )
+            manifest_payload = json.dumps(manifest)
+            self.assertNotIn(encoded, manifest_payload)
+            self.assertTrue(
+                manifest["parameters"]["step_base64"].startswith("<redacted:")
+            )
 
     def test_pattern_a4_drawing_and_indexed_5_axis_cam_run_end_to_end(self):
         drawing = {
@@ -331,6 +338,243 @@ class AdvancedJobTests(unittest.TestCase):
             self.assertIn(b"G1 Z-4.000 F100.000", gcode_bytes)
             self.assertTrue(gcode_bytes.startswith(b"%\n(AEROFORGE CAM"))
             self.assertTrue(gcode_bytes.rstrip().endswith(b"M30\n%"))
+
+    def test_mated_assembly_a2_drawing_and_contour_5_axis_run_end_to_end(self):
+        import ezdxf
+
+        drawing_config = {
+            "title": "MATED TORUS ASSEMBLY",
+            "drawing_number": "AF-E2E-2026-05",
+            "revision": "D",
+            "material": "STEEL 4140",
+            "sheet_size": "A2",
+        }
+        request = {
+            "schema": "aeroforge.cad-request.v1",
+            "template": "assembly-3d",
+            "units": "m",
+            "parameters": {
+                "name": "mated-torus-assembly",
+                "components": [
+                    {
+                        "name": "plate",
+                        "features": [
+                            {
+                                "type": "box",
+                                "length_m": 0.08,
+                                "width_m": 0.06,
+                                "height_m": 0.01,
+                            },
+                            {
+                                "type": "hole",
+                                "diameter_m": 0.008,
+                                "position_m": [0.0, 0.0, 0.005],
+                                "through": True,
+                            },
+                        ],
+                    },
+                    {
+                        "name": "boss",
+                        "features": [
+                            {
+                                "type": "torus",
+                                "major_radius_m": 0.012,
+                                "minor_radius_m": 0.003,
+                            }
+                        ],
+                        "translation_m": [0.05, 0.0, 0.0],
+                    },
+                ],
+                "mates": [
+                    {
+                        "type": "coincident",
+                        "component": "boss",
+                        "target": "plate",
+                        "component_point_m": [0.0, 0.0, -0.003],
+                        "target_point_m": [0.0, 0.0, 0.005],
+                    }
+                ],
+            },
+            "cam": {
+                "process": "contour_5_axis",
+                "process_parameters": {
+                    "path": [
+                        {
+                            "x_mm": -20.0,
+                            "y_mm": -10.0,
+                            "z_mm": 0.0,
+                            "a_deg": -20.0,
+                            "c_deg": 0.0,
+                        },
+                        {
+                            "x_mm": 0.0,
+                            "y_mm": 0.0,
+                            "z_mm": 2.5,
+                            "a_deg": 0.0,
+                            "c_deg": 45.0,
+                        },
+                        {
+                            "x_mm": 20.0,
+                            "y_mm": 10.0,
+                            "z_mm": 5.0,
+                            "a_deg": 20.0,
+                            "c_deg": 90.0,
+                        },
+                    ],
+                    "tool_diameter_mm": 3.0,
+                    "spindle_rpm": 8000.0,
+                    "feed_mm_min": 600.0,
+                },
+                "machine": {
+                    "name": "e2e-5axis-contour",
+                    "axes": 5,
+                    "max_travel_mm": {"x": 200.0, "y": 200.0, "z": 200.0},
+                    "max_feed_mm_min": 2000.0,
+                    "max_spindle_rpm": 12000.0,
+                    "supports_tool_change": False,
+                    "max_a_deg": 90.0,
+                    "max_c_deg": 360.0,
+                },
+            },
+            "drawing": drawing_config,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            outcome = run_cad_engine(make_context(workdir, request))
+            self.assertEqual(outcome.status, "succeeded", outcome.error_detail)
+            manifest, artifacts = load_publication_artifacts(
+                workdir,
+                expect_engine=ENGINE_ID,
+                expect_engine_version=ENGINE_VERSION,
+            )
+            names = {artifact.name for artifact in artifacts}
+            self.assertEqual(
+                names,
+                {
+                    "manifest.json",
+                    "assembly.step",
+                    "assembly.stl",
+                    "assembly.msh",
+                    "assembly.gcode",
+                    "drawing.svg",
+                    "drawing.dxf",
+                    "drawing.pdf",
+                    "drawing.json",
+                    "faces.json",
+                    "geometry-qa.json",
+                    "mesh-gate.json",
+                    "cam-plan.json",
+                },
+            )
+            self.assertEqual(manifest["template"], "assembly-3d")
+            self.assertTrue(manifest["mesh"]["passed"])
+            self.assertEqual(manifest["mesh"]["dimension"], 3)
+            self.assertTrue(manifest["cam"]["passed"])
+            self.assertEqual(manifest["cam"]["gcode"], "assembly.gcode")
+
+            faces = json.loads((workdir / "faces.json").read_text(encoding="utf-8"))
+            self.assertEqual(faces["template"], "assembly-3d")
+            self.assertEqual(faces["provenance"], "CADQUERY_ASSEMBLY_GENERATED")
+            self.assertEqual(faces["solid_count"], 2)
+            self.assertEqual(faces["component_count"], 2)
+            self.assertEqual(
+                faces["assembly"]["name"], "mated-torus-assembly"
+            )
+            components = {
+                item["name"]: item for item in faces["assembly"]["components"]
+            }
+            self.assertEqual(components["plate"]["translation_m"], [0.0, 0.0, 0.0])
+            for actual, expected in zip(
+                components["boss"]["translation_m"], [0.0, 0.0, 0.008]
+            ):
+                self.assertAlmostEqual(actual, expected, delta=1e-9)
+            for actual, expected in zip(
+                components["boss"]["bounds_m"]["z"], [0.005, 0.011]
+            ):
+                self.assertAlmostEqual(actual, expected, delta=1e-6)
+            mate = faces["assembly"]["mates"][0]
+            self.assertEqual(mate["type"], "coincident")
+            self.assertEqual(mate["component"], "boss")
+            self.assertEqual(mate["target"], "plate")
+            for actual, expected in zip(
+                mate["resolved_translation_m"], [0.0, 0.0, 0.008]
+            ):
+                self.assertAlmostEqual(actual, expected, delta=1e-9)
+
+            qa = json.loads((workdir / "geometry-qa.json").read_text(encoding="utf-8"))
+            self.assertTrue(qa["passed"], qa.get("checks"))
+            self.assertTrue(all(qa["checks"].values()))
+
+            self.assertTrue(manifest["drawing"]["passed"])
+            self.assertEqual(manifest["drawing"]["sheet"], "drawing.pdf")
+            self.assertEqual(manifest["drawing"]["sheet_size"], "A2")
+            self.assertFalse(manifest["drawing"]["dwg_supported"])
+            for key, value in drawing_config.items():
+                self.assertEqual(manifest["drawing"]["title_block"][key], value)
+
+            drawing_json = json.loads(
+                (workdir / "drawing.json").read_text(encoding="utf-8")
+            )
+            self.assertTrue(drawing_json["passed"])
+            self.assertEqual(drawing_json["sheet_size"], "A2")
+            self.assertEqual(drawing_json["sheet_width_mm"], 594.0)
+            self.assertEqual(drawing_json["sheet_height_mm"], 420.0)
+            self.assertEqual(drawing_json["paper_space_layout"], "Sheet")
+            self.assertTrue(drawing_json["capabilities"]["native_dxf_dimensions"])
+            self.assertFalse(drawing_json["capabilities"]["dwg"]["supported"])
+            for key, value in drawing_config.items():
+                self.assertEqual(drawing_json["title_block"][key], value)
+            measurements = {
+                (dim["view"], dim["label"]): dim["measurement_mm"]
+                for dim in drawing_json["dimensions"]
+            }
+            self.assertAlmostEqual(
+                measurements[("front", "FRONT WIDTH")], 80.0, places=3
+            )
+            pdf_bytes = (workdir / "drawing.pdf").read_bytes()
+            self.assertTrue(pdf_bytes.startswith(b"%PDF"))
+            self.assertTrue(pdf_bytes.rstrip().endswith(b"%%EOF"))
+
+            dxf_doc = ezdxf.readfile(workdir / "drawing.dxf")
+            self.assertIn("Sheet", dxf_doc.layouts)
+            dxf_dimensions = list(dxf_doc.modelspace().query("DIMENSION"))
+            self.assertEqual(len(dxf_dimensions), 6)
+            paper_layout = dxf_doc.layouts.get("Sheet")
+            layout_attrs = paper_layout.dxf_layout.dxf
+            self.assertEqual(float(layout_attrs.get("paper_width")), 594.0)
+            self.assertEqual(float(layout_attrs.get("paper_height")), 420.0)
+
+            cam_plan = json.loads(
+                (workdir / "cam-plan.json").read_text(encoding="utf-8")
+            )
+            self.assertTrue(cam_plan["passed"], cam_plan["checks"])
+            self.assertEqual(cam_plan["process_id"], "contour_5_axis")
+            self.assertEqual(cam_plan["process"], "cnc_milling_5_axis_contour")
+            self.assertTrue(cam_plan["checks"]["geometry_matches_request"])
+            self.assertTrue(cam_plan["checks"]["toolpath_in_bounds"])
+            self.assertTrue(cam_plan["checks"]["five_axis_machine_available"])
+            self.assertTrue(cam_plan["checks"]["angles_within_rotary_limits"])
+            self.assertTrue(cam_plan["checks"]["machine_validation"])
+            self.assertTrue(cam_plan["machine_validation"]["passed"])
+            gcode_bytes = (workdir / "assembly.gcode").read_bytes()
+            self.assertEqual(
+                cam_plan["gcode"]["sha256"],
+                hashlib.sha256(gcode_bytes).hexdigest(),
+            )
+            self.assertIn(
+                b"G0 X-20.000 Y-10.000 A-20.000 C0.000", gcode_bytes
+            )
+            self.assertIn(
+                b"G1 X20.000 Y10.000 Z5.000 A20.000 C90.000 F600.000",
+                gcode_bytes,
+            )
+            self.assertTrue(gcode_bytes.startswith(b"%\n(AEROFORGE CAM"))
+            self.assertTrue(gcode_bytes.rstrip().endswith(b"M30\n%"))
+
+            manifest_parameters = json.dumps(manifest["parameters"])
+            self.assertNotIn("step_base64", manifest_parameters)
+            self.assertNotIn("base64", manifest_parameters)
+            self.assertNotIn(base64.b64encode(b"ISO").decode(), manifest_parameters)
 
     def test_assembly_runs_end_to_end(self):
         component_params = {

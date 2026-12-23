@@ -3,7 +3,7 @@
 **Date:** 2026-12-23
 **Status:** Wired and locally verified with fake converter CLIs; no real ODA or
 LibreDWG binary is installed in this workspace, so real DWG round-trip remains
-a deployment check.
+a deployment check. No converter is bundled.
 
 ## Decision
 
@@ -86,13 +86,18 @@ top-level `drawing` object in the CAD request:
 
 All fields are optional. When omitted, the runner uses `AEROFORGE <TEMPLATE>`,
 `AF-<TEMPLATE>`, revision `A`, material `NOT SPECIFIED`, and sheet size `A3`.
-`sheet_size` accepts `A3` or `A4` in landscape orientation. The title block and
-SVG/PDF/DXF sheet layout use the same dimensions and contain the title, drawing
-number, revision, material, sheet size, scale, sheet count, projection, and
-units. Validation rejects unknown fields, non-string values, blank or padded
-text, control characters, out-of-range lengths, and unsupported sheet sizes.
-The resolved title block and sheet size are recorded in `drawing.json` and in
-`manifest.drawing`.
+`sheet_size` accepts `A0`, `A1`, `A2`, `A3`, or `A4` in landscape orientation.
+The title block and SVG/PDF/DXF sheet layout use the same dimensions and contain
+the title, drawing number, revision, material, sheet size, scale, sheet count,
+projection, and units. The drawing adapter parses the STEP length-unit
+declaration fail-closed and imports geometry to millimetres; it does not guess
+units from model size. DXF includes a paper-space layout named `Sheet` with the
+sheet page setup and a full-sheet viewport, plus six native linear dimensions
+on the front/top/right views. PDF includes deterministic title/revision/material
+Info metadata. Validation rejects unknown fields, non-string values, blank or
+padded text, control characters, out-of-range lengths, and unsupported sheet
+sizes. The resolved title block and sheet size are recorded in `drawing.json`
+and in `manifest.drawing`.
 
 ## Wiring and fail-closed behaviour
 
@@ -106,8 +111,9 @@ The resolved title block and sheet size are recorded in `drawing.json` and in
 - If a converter is explicitly configured (`oda`, `libredwg`, or a path) but
   is missing, or if conversion fails or emits an invalid DWG, the operation
   fails closed. `export_dwg()` raises `DrawingError`, removes any partial or
-  stale `drawing.dwg`, and drawing generation does not write `drawing.json`.
-  The runner then fails the job and publishes no manifest.
+  stale `drawing.dwg`, and drawing generation fails closed in the same cleanup
+  block: `drawing.svg`, `drawing.dxf`, `drawing.pdf`, `drawing.dwg`, and
+  `drawing.json` are all removed and no manifest is published.
 - The runner removes stale `drawing.dwg` before each build, publishes it only
   when present, and records `dwg_supported: true`, `formats` including
   `dwg`, and `dwg: "drawing.dwg"` in the manifest drawing summary.
@@ -140,3 +146,13 @@ legacy custom command compatibility, optional runner publication, stale DWG
 cleanup, and fail-closed errors with no converter or a broken converter. No real
 ODA or LibreDWG binary was available, so a real DWG round-trip is still a
 worker deployment check.
+
+### Hardening update 2026-12-23
+
+The full Python suite passed **309 tests OK (29 skipped)**. Drawing tests cover
+A0–A2 sheets in addition to A3/A4, the paper-space `Sheet` layout, six native
+linear dimensions, deterministic PDF metadata, STEP unit parsing fail-closed at
+unit boundaries, millimetre and metre STEP import-to-drawing scaling, stale
+output removal before field validation, and removal of every drawing output
+when rendering or a configured DWG conversion fails. Real ODA/LibreDWG
+conversion remains unverified because no converter binary is installed.

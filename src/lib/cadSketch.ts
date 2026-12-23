@@ -1542,13 +1542,114 @@ interface ImportedDxfLayer {
   visible: boolean;
 }
 
-function collectDxfEntities(dxf: string): { layerInfo: Map<string, ImportedDxfLayer>; rawEntities: DxfPair[][]; hasEntities: boolean } {
+function dxfUnitScale(insUnits: number | null): number {
+  if (insUnits === null || insUnits === 0 || insUnits === 4) return 1;
+  switch (insUnits) {
+    case 1:
+      return 25.4;
+    case 2:
+      return 304.8;
+    case 5:
+      return 10;
+    case 6:
+      return 1000;
+    default:
+      throw new Error(
+        `Unsupported DXF $INSUNITS value ${insUnits}. Supported units are unitless, inches, feet, millimetres, centimetres, and metres.`,
+      );
+  }
+}
+
+function parseDxfBulgeValue(value: string): number {
+  if (!value.trim()) throw new Error('Invalid DXF: polyline bulge value is empty.');
+  const bulge = Number(value.trim());
+  if (!Number.isFinite(bulge)) throw new Error('Invalid DXF: polyline bulge value must be finite.');
+  return bulge;
+}
+
+function bulgedPolylineEntities(
+  doc: CadSketchDocument,
+  layer: string,
+  color: string | undefined,
+  vertices: Array<{ x: number; y: number; bulge: number }>,
+  closed: boolean,
+  unitScale: number,
+  kind: 'LWPOLYLINE' | 'POLYLINE',
+): SketchEntity[] | null {
+  if (!vertices.some((vertex) => Math.abs(vertex.bulge) > 1e-12)) return null;
+  const scaledVertices = vertices.map((vertex) => ({
+    x: vertex.x * unitScale,
+    y: vertex.y * unitScale,
+    bulge: vertex.bulge,
+  }));
+  const segmentPairs: Array<[
+    { x: number; y: number; bulge: number },
+    { x: number; y: number; bulge: number },
+  ]> = [];
+  for (let vertexIndex = 0; vertexIndex + 1 < scaledVertices.length; vertexIndex += 1) {
+    segmentPairs.push([scaledVertices[vertexIndex], scaledVertices[vertexIndex + 1]]);
+  }
+  if (closed) segmentPairs.push([scaledVertices[scaledVertices.length - 1], scaledVertices[0]]);
+  const generated: SketchEntity[] = [];
+  for (const [from, to] of segmentPairs) {
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const chord = Math.hypot(dx, dy);
+    if (Math.abs(from.bulge) <= 1e-12) {
+      if (chord <= 1e-12) continue;
+      generated.push({
+        id: nextEntityId(doc),
+        type: 'line',
+        layer,
+        ...(color ? { color } : {}),
+        p1: { x: from.x, y: from.y },
+        p2: { x: to.x, y: to.y },
+      });
+      continue;
+    }
+    if (chord <= 1e-12) {
+      throw new Error(`Invalid DXF: ${kind} bulged segment has zero length.`);
+    }
+    const bulge = from.bulge;
+    const radius = (chord * (1 + bulge * bulge)) / (4 * Math.abs(bulge));
+    const midX = (from.x + to.x) / 2;
+    const midY = (from.y + to.y) / 2;
+    const leftX = -dy / chord;
+    const leftY = dx / chord;
+    const offset = (chord * (1 - bulge * bulge)) / (4 * bulge);
+    const center = { x: midX + leftX * offset, y: midY + leftY * offset };
+    if (
+      !Number.isFinite(radius) ||
+      !Number.isFinite(center.x) ||
+      !Number.isFinite(center.y)
+    ) {
+      throw new Error(`Invalid DXF: ${kind} bulge produces non-finite arc geometry.`);
+    }
+    const fromAngle = normalizeAngleDeg((Math.atan2(from.y - center.y, from.x - center.x) * 180) / Math.PI);
+    const toAngle = normalizeAngleDeg((Math.atan2(to.y - center.y, to.x - center.x) * 180) / Math.PI);
+    generated.push({
+      id: nextEntityId(doc),
+      type: 'arc',
+      layer,
+      ...(color ? { color } : {}),
+      center,
+      radius,
+      startAngleDeg: bulge > 0 ? fromAngle : toAngle,
+      endAngleDeg: bulge > 0 ? toAngle : fromAngle,
+    });
+  }
+  return generated;
+}
+
+function collectDxfEntities(dxf: string): { layerInfo: Map<string, ImportedDxfLayer>; rawEntities: DxfPair[][]; hasEntities: boolean; unitScale: number } {
   const pairs = parseDxfPairs(dxf);
   const layerInfo = new Map<string, ImportedDxfLayer>();
   const rawEntities: DxfPair[][] = [];
   let section = '';
   let inLayerTable = false;
   let hasEntities = false;
+  let insUnits: number | null = null;
+  let headerVariable: string | null = null;
   let index = 0;
   while (index < pairs.length) {
     const pair = pairs[index];
@@ -1557,12 +1658,30 @@ function collectDxfEntities(dxf: string): { layerInfo: Map<string, ImportedDxfLa
       if (!next || next.code !== 2) throw new Error('Invalid DXF: SECTION is missing its group code 2 name.');
       section = next.value.trim().toUpperCase();
       if (section === 'ENTITIES') hasEntities = true;
+      headerVariable = null;
       index += 2;
       continue;
     }
     if (pair.code === 0 && pair.value.trim() === 'ENDSEC') {
       section = '';
       inLayerTable = false;
+      headerVariable = null;
+      index += 1;
+      continue;
+    }
+    if (section === 'HEADER') {
+      if (pair.code === 9) {
+        headerVariable = pair.value.trim().toUpperCase();
+      } else if (headerVariable === '$INSUNITS' && pair.code === 70) {
+        const rawUnits = pair.value.trim();
+        if (!rawUnits) throw new Error('Invalid DXF: $INSUNITS value is empty.');
+        const parsedUnits = Number(rawUnits);
+        if (!Number.isFinite(parsedUnits) || !Number.isInteger(parsedUnits)) {
+          throw new Error(`Invalid DXF: $INSUNITS value ${rawUnits} must be a whole number.`);
+        }
+        insUnits = parsedUnits;
+        headerVariable = null;
+      }
       index += 1;
       continue;
     }
@@ -1608,12 +1727,12 @@ function collectDxfEntities(dxf: string): { layerInfo: Map<string, ImportedDxfLa
     }
     index += 1;
   }
-  return { layerInfo, rawEntities, hasEntities };
+  return { layerInfo, rawEntities, hasEntities, unitScale: dxfUnitScale(insUnits) };
 }
 
 export function importSketchDxf(dxf: string): CadSketchDocument {
   if (typeof dxf !== 'string' || !dxf.trim()) throw new Error('DXF content is empty.');
-  const { layerInfo, rawEntities, hasEntities } = collectDxfEntities(dxf);
+  const { layerInfo, rawEntities, hasEntities, unitScale } = collectDxfEntities(dxf);
   if (!hasEntities) throw new Error('DXF file has no ENTITIES section.');
 
   const doc = createSketchDocument('Imported DXF');
@@ -1662,7 +1781,7 @@ export function importSketchDxf(dxf: string): CadSketchDocument {
     const color = data.some((pair) => pair.code === 62) ? aciToHex(numberValue(data, 62, 7)) : undefined;
     let entity: SketchEntity | null = null;
     if (type === 'POLYLINE') {
-      const points: Point[] = [];
+      const vertices: Array<{ x: number; y: number; bulge: number }> = [];
       let cursor = recordIndex + 1;
       while (cursor < rawEntities.length) {
         const nextType = rawEntities[cursor][0].value.trim().toUpperCase();
@@ -1670,7 +1789,11 @@ export function importSketchDxf(dxf: string): CadSketchDocument {
           const vertexData = rawEntities[cursor].slice(1);
           const x = numberValue(vertexData, 10, Number.NaN);
           const y = numberValue(vertexData, 20, Number.NaN);
-          if (Number.isFinite(x) && Number.isFinite(y)) points.push({ x, y });
+          if (Number.isFinite(x) && Number.isFinite(y)) {
+            const bulgePair = vertexData.find((pair) => pair.code === 42);
+            const bulge = bulgePair ? parseDxfBulgeValue(bulgePair.value) : 0;
+            vertices.push({ x, y, bulge });
+          }
           cursor += 1;
           continue;
         }
@@ -1678,15 +1801,28 @@ export function importSketchDxf(dxf: string): CadSketchDocument {
         break;
       }
       recordIndex = cursor - 1;
-      if (points.length >= 2) {
+      if (vertices.length >= 2) {
         const flags = data.filter((pair) => pair.code === 70).map((pair) => Number(pair.value.trim()));
         const closed = flags.some((flag) => Number.isFinite(flag) && (Math.abs(flag) & 1) === 1);
+        const bulged = bulgedPolylineEntities(
+          doc,
+          layer,
+          color,
+          vertices,
+          closed,
+          unitScale,
+          'POLYLINE',
+        );
+        if (bulged) {
+          doc.entities.push(...bulged);
+          continue;
+        }
         entity = {
           id: nextEntityId(doc),
           type: 'polyline',
           layer,
           ...(color ? { color } : {}),
-          points,
+          points: vertices.map((vertex) => ({ x: vertex.x * unitScale, y: vertex.y * unitScale })),
           closed,
         };
       }
@@ -1700,8 +1836,8 @@ export function importSketchDxf(dxf: string): CadSketchDocument {
         type: 'line',
         layer,
         ...(color ? { color } : {}),
-        p1: { x: numberValue(data, 10, 0), y: numberValue(data, 20, 0) },
-        p2: { x: numberValue(data, 11, 0), y: numberValue(data, 21, 0) },
+        p1: { x: numberValue(data, 10, 0) * unitScale, y: numberValue(data, 20, 0) * unitScale },
+        p2: { x: numberValue(data, 11, 0) * unitScale, y: numberValue(data, 21, 0) * unitScale },
       };
     } else if (type === 'CIRCLE') {
       entity = {
@@ -1709,8 +1845,8 @@ export function importSketchDxf(dxf: string): CadSketchDocument {
         type: 'circle',
         layer,
         ...(color ? { color } : {}),
-        center: { x: numberValue(data, 10, 0), y: numberValue(data, 20, 0) },
-        radius: numberValue(data, 40, 1),
+        center: { x: numberValue(data, 10, 0) * unitScale, y: numberValue(data, 20, 0) * unitScale },
+        radius: numberValue(data, 40, 1) * unitScale,
       };
     } else if (type === 'ARC') {
       entity = {
@@ -1718,30 +1854,61 @@ export function importSketchDxf(dxf: string): CadSketchDocument {
         type: 'arc',
         layer,
         ...(color ? { color } : {}),
-        center: { x: numberValue(data, 10, 0), y: numberValue(data, 20, 0) },
-        radius: numberValue(data, 40, 1),
+        center: { x: numberValue(data, 10, 0) * unitScale, y: numberValue(data, 20, 0) * unitScale },
+        radius: numberValue(data, 40, 1) * unitScale,
         startAngleDeg: numberValue(data, 50, 0),
         endAngleDeg: numberValue(data, 51, 90),
       };
     } else if (type === 'LWPOLYLINE') {
-      const xs = data.filter((pair) => pair.code === 10).map((pair) => Number(pair.value.trim()));
-      const ys = data.filter((pair) => pair.code === 20).map((pair) => Number(pair.value.trim()));
-      const count = Math.min(xs.length, ys.length);
-      const points: Point[] = [];
-      for (let index = 0; index < count; index += 1) {
-        if (Number.isFinite(xs[index]) && Number.isFinite(ys[index])) {
-          points.push({ x: xs[index], y: ys[index] });
+      const vertices: Array<{ x: number; y: number; bulge: number }> = [];
+      let current: { x: number | null; y: number | null; bulge: number } | null = null;
+      const finishVertex = (): void => {
+        if (!current) return;
+        if (current.x === null || current.y === null) {
+          throw new Error('Invalid DXF: LWPOLYLINE vertex is missing an x or y coordinate.');
+        }
+        vertices.push({ x: current.x, y: current.y, bulge: current.bulge });
+        current = null;
+      };
+      for (const pair of data) {
+        if (pair.code === 10) {
+          finishVertex();
+          const x = numberValue([pair], 10);
+          current = { x, y: null, bulge: 0 };
+        } else if (pair.code === 20) {
+          if (!current) throw new Error('Invalid DXF: LWPOLYLINE y coordinate appears before an x coordinate.');
+          current.y = numberValue([pair], 20);
+        } else if (pair.code === 42) {
+          if (!current) throw new Error('Invalid DXF: LWPOLYLINE bulge appears before a vertex.');
+          current.bulge = parseDxfBulgeValue(pair.value);
         }
       }
-      if (points.length >= 2) {
+      finishVertex();
+      if (vertices.length >= 2) {
         const flags = data.filter((pair) => pair.code === 70).map((pair) => Number(pair.value.trim()));
         const closed = flags.some((flag) => Number.isFinite(flag) && (Math.abs(flag) & 1) === 1);
+        const bulged = bulgedPolylineEntities(
+          doc,
+          layer,
+          color,
+          vertices,
+          closed,
+          unitScale,
+          'LWPOLYLINE',
+        );
+        if (bulged) {
+          doc.entities.push(...bulged);
+          continue;
+        }
         entity = {
           id: nextEntityId(doc),
           type: 'polyline',
           layer,
           ...(color ? { color } : {}),
-          points,
+          points: vertices.map((vertex) => ({
+            x: vertex.x * unitScale,
+            y: vertex.y * unitScale,
+          })),
           closed,
         };
       }
@@ -1753,17 +1920,17 @@ export function importSketchDxf(dxf: string): CadSketchDocument {
           type: 'text',
           layer,
           ...(color ? { color } : {}),
-          position: { x: numberValue(data, 10, 0), y: numberValue(data, 20, 0) },
+          position: { x: numberValue(data, 10, 0) * unitScale, y: numberValue(data, 20, 0) * unitScale },
           value,
-          height: numberValue(data, 40, 2.5),
+          height: numberValue(data, 40, 2.5) * unitScale,
           rotationDeg: numberValue(data, 50, 0),
         };
       }
     } else if (type === 'DIMENSION') {
       const dimensionType = Math.abs(Math.trunc(numberValue(data, 70, 0))) & 7;
       if (dimensionType === 0 || dimensionType === 1) {
-        const start = { x: numberValue(data, 13, 0), y: numberValue(data, 23, 0) };
-        const end = { x: numberValue(data, 14, 0), y: numberValue(data, 24, 0) };
+        const start = { x: numberValue(data, 13, 0) * unitScale, y: numberValue(data, 23, 0) * unitScale };
+        const end = { x: numberValue(data, 14, 0) * unitScale, y: numberValue(data, 24, 0) * unitScale };
         const dx = end.x - start.x;
         const dy = end.y - start.y;
         const length = Math.hypot(dx, dy);
@@ -1772,8 +1939,8 @@ export function importSketchDxf(dxf: string): CadSketchDocument {
           const ny = dx / length;
           const hasDefinitionPoint = data.some((pair) => pair.code === 10) && data.some((pair) => pair.code === 20);
           const definitionPoint = hasDefinitionPoint
-            ? { x: numberValue(data, 10, 0), y: numberValue(data, 20, 0) }
-            : { x: numberValue(data, 11, 0), y: numberValue(data, 21, 0) };
+            ? { x: numberValue(data, 10, 0) * unitScale, y: numberValue(data, 20, 0) * unitScale }
+            : { x: numberValue(data, 11, 0) * unitScale, y: numberValue(data, 21, 0) * unitScale };
           const rawOffset = (definitionPoint.x - start.x) * nx + (definitionPoint.y - start.y) * ny;
           const offset = Number.isFinite(rawOffset)
             ? (Math.abs(rawOffset) < 1e-9 ? 0 : Number(rawOffset.toFixed(6)))

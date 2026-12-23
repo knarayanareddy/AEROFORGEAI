@@ -86,6 +86,18 @@ def _load_metadata(step_path: Path, metadata_path: Path | None) -> tuple[dict[st
         raise ValueError(f"geometry metadata is not valid JSON: {path}") from exc
     if not isinstance(raw, dict) or raw.get("schema") != GEOMETRY_SCHEMA:
         raise ValueError(f"geometry metadata must use schema {GEOMETRY_SCHEMA!r}")
+    template = raw.get("template")
+    if (
+        not isinstance(template, str)
+        or not template
+        or len(template) > 64
+        or ".." in template
+        or not _TAG_NAME.fullmatch(template)
+    ):
+        raise ValueError("geometry metadata template is missing or invalid")
+    qa = raw.get("qa")
+    if not isinstance(qa, dict) or qa.get("passed") is not True:
+        raise ValueError("geometry metadata requires a passed CAD QA gate")
     dimension = raw.get("dimension")
     if isinstance(dimension, bool) or dimension not in (2, 3):
         raise ValueError("geometry metadata dimension must be 2 or 3")
@@ -160,12 +172,17 @@ def _descriptor_matches(
     actual: dict[str, Any],
     *,
     pos_tol: float,
+    bbox_tol: float,
     metric_tol: float,
 ) -> bool:
     if expected["entity_type"] != actual["entity_type"]:
         return False
+    # Gmsh/OCC reports a conservative (control-point) bbox for curved B-spline
+    # faces such as a torus, which can be wider than CadQuery's optimal bbox.
+    # Center and area/length still match, and the caller rejects any ambiguous
+    # bbox candidate, so allow a bbox tolerance based on the entity's own size.
     for axis in range(6):
-        if abs(expected["bbox_m"][axis] - actual["bbox_m"][axis]) > pos_tol:
+        if abs(expected["bbox_m"][axis] - actual["bbox_m"][axis]) > bbox_tol:
             return False
     for axis in range(3):
         if abs(expected["center_m"][axis] - actual["center_m"][axis]) > pos_tol:
@@ -177,6 +194,11 @@ def _descriptor_matches(
     return abs(expected["area_m2"] - actual["area_m2"]) <= max(
         metric_tol, expected["area_m2"] * 5e-3
     )
+
+
+def _descriptor_bbox_diagonal(descriptor: dict[str, Any]) -> float:
+    bbox = descriptor["bbox_m"]
+    return math.sqrt(sum((bbox[axis + 3] - bbox[axis]) ** 2 for axis in range(3)))
 
 
 def _match_entities(
@@ -195,13 +217,18 @@ def _match_entities(
         raise ValueError(f"Gmsh model has no {entity_type} entities at dimension {gmsh_dim}")
 
     span = _tag_span(tags, [descriptor for _, descriptor in actual])
-    pos_tol = max(span * 5e-5, 1e-9)
+    # After STEP unit normalization Gmsh/OCC face centers can carry small
+    # numerical offsets; keep a tight but practical position tolerance.
+    pos_tol = max(span * 2e-4, 1e-9)
     metric_tol = max(span * span * 5e-5, 1e-9)
 
     assignments: dict[str, list[int]] = {name: [] for name in tags}
     used: set[int] = set()
     for name, expected_list in tags.items():
         for index, expected in enumerate(expected_list):
+            # Curved B-spline faces can have conservative Gmsh bboxes; keep the
+            # geometric center tight and scale the bbox tolerance to the entity.
+            bbox_tol = max(pos_tol, _descriptor_bbox_diagonal(expected) * 0.05)
             candidates = [
                 actual_tag
                 for actual_tag, actual_descriptor in actual
@@ -209,6 +236,7 @@ def _match_entities(
                     expected,
                     actual_descriptor,
                     pos_tol=pos_tol,
+                    bbox_tol=bbox_tol,
                     metric_tol=metric_tol,
                 )
             ]
@@ -420,7 +448,14 @@ def mesh_step(
         if gmsh.__version__ != GMSH_VERSION:
             raise RuntimeError(f"expected pinned Gmsh {GMSH_VERSION}, got {gmsh.__version__}")
         gmsh.model.add(f"aeroforge-{metadata['dimension']}d-cad")
-        gmsh.model.occ.importShapes(str(step_path), highestDimOnly=True)
+        # Gmsh's OpenCASCADE STEP reader normalizes file units to millimetres,
+        # while AeroForge metadata and mesh target sizes are in metres.
+        gmsh.option.setNumber("Geometry.OCCScaling", 0.001)
+        imported_entities = gmsh.model.occ.importShapes(
+            str(step_path), highestDimOnly=True
+        )
+        if not imported_entities:
+            raise ValueError("Gmsh imported no geometry from the STEP file")
         gmsh.model.occ.synchronize()
         if metadata["dimension"] == 2:
             result = _mesh_dimension_2(

@@ -1,15 +1,16 @@
 """Original deterministic advanced CAM planning and machine-limit validation.
 
 This module is independent of OpenCADStudio and of any external CAM service.
-It produces deterministic starting plans and G-code for four advanced
+It produces deterministic starting plans and G-code for five advanced
 processes:
 
 * ``turning`` — two-axis lathe profile turning (X diameter, Z long axis).
 * ``surface_3d`` — three-axis heightfield surface finishing with bilinear
   sampling.
 * ``indexed_4_axis`` — indexed four-axis drilling at A-axis positions.
-* ``indexed_5_axis`` — indexed five-axis drilling with A- and C-axis positions
-  (not simultaneous five-axis contouring).
+* ``indexed_5_axis`` — indexed five-axis drilling with A- and C-axis positions.
+* ``contour_5_axis`` — linear X/Y/Z/A/C interpolation between supplied
+  simultaneous five-axis contour poses.
 
 It also validates a declarative machine profile and checks rendered G-code
 against the declared travel, rotary, feed, spindle, axis, and tool-change
@@ -37,12 +38,14 @@ ADVANCED_PROCESSES = (
     "turning",
     "indexed_4_axis",
     "indexed_5_axis",
+    "contour_5_axis",
 )
 PROCESS_LABELS = {
     "surface_3d": "cnc_milling_3d_surface",
     "turning": "cnc_turning_2_axis",
     "indexed_4_axis": "cnc_milling_4_axis_indexed",
     "indexed_5_axis": "cnc_milling_5_axis_indexed",
+    "contour_5_axis": "cnc_milling_5_axis_contour",
 }
 
 _SAFE_STEM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -62,7 +65,7 @@ _TOKEN_RE = re.compile(
     r"([A-Za-z])([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
 )
 _COMMENT_RE = re.compile(r"\([^()]*\)")
-_ALLOWED_G_CODES = {0, 1, 17, 18, 19, 21, 40, 49, 54, 80, 90, 94, 95}
+_ALLOWED_G_CODES = {0, 1, 2, 3, 17, 18, 19, 21, 40, 49, 54, 80, 90, 94, 95}
 _ALLOWED_M_CODES = {3, 5, 6, 30}
 
 
@@ -230,7 +233,7 @@ def _default_machine(process: str) -> dict[str, Any]:
     axes = 3
     if process == "indexed_4_axis":
         axes = 4
-    elif process == "indexed_5_axis":
+    elif process in ("indexed_5_axis", "contour_5_axis"):
         axes = 5
     profile: dict[str, Any] = {
         "name": "advanced-default",
@@ -246,7 +249,7 @@ def _default_machine(process: str) -> dict[str, Any]:
     }
     if process == "indexed_4_axis":
         profile["max_a_deg"] = 360.0
-    elif process == "indexed_5_axis":
+    elif process in ("indexed_5_axis", "contour_5_axis"):
         profile["max_a_deg"] = 180.0
         profile["max_c_deg"] = 360.0
     return validate_machine_profile(profile)
@@ -260,6 +263,99 @@ def _strip_line(line: str) -> str:
         stripped = _COMMENT_RE.sub("", stripped)
     stripped = stripped.split(";", 1)[0]
     return stripped.strip().upper()
+
+
+def _arc_geometry_violation(
+    line_number: int,
+    line_axes: dict[str, float],
+    line_arc_words: dict[str, float],
+    current_position: dict[str, float | None],
+    plane: str,
+    clockwise: bool,
+    travel_limits: dict[str, float],
+) -> str | None:
+    """Return a fail-closed travel or geometry violation for a G2/G3 arc."""
+    if plane == "G17":
+        axis1, offset1, axis2, offset2, other_offsets = "X", "I", "Y", "J", ("K",)
+    elif plane == "G18":
+        axis1, offset1, axis2, offset2, other_offsets = "X", "I", "Z", "K", ("J",)
+    elif plane == "G19":
+        axis1, offset1, axis2, offset2, other_offsets = "Y", "J", "Z", "K", ("I",)
+    else:  # pragma: no cover - plane values are fixed by the validator
+        return f"line {line_number}: G2/G3 arc cannot be checked in unknown plane {plane}"
+
+    for unsupported in other_offsets:
+        if unsupported in line_arc_words:
+            return (
+                f"line {line_number}: arc word {unsupported} is not supported in the {plane} plane"
+            )
+
+    start1 = current_position[axis1]
+    start2 = current_position[axis2]
+    if start1 is None or start2 is None:
+        return (
+            f"line {line_number}: G2/G3 arc cannot be checked without prior "
+            f"{axis1}/{axis2} position"
+        )
+    end1 = line_axes.get(axis1, start1)
+    end2 = line_axes.get(axis2, start2)
+
+    if "R" in line_arc_words:
+        raw_radius = line_arc_words["R"]
+        radius = abs(raw_radius)
+        if radius <= 0.0:
+            return f"line {line_number}: arc radius R must not be zero"
+        dx = end1 - start1
+        dy = end2 - start2
+        chord = math.hypot(dx, dy)
+        if chord <= 1e-12:
+            return (
+                f"line {line_number}: G2/G3 radius arc needs distinct start and end points"
+            )
+        tolerance = max(1e-9, radius * 1e-6)
+        if chord > 2.0 * radius + tolerance:
+            return (
+                f"line {line_number}: arc radius R{_format(raw_radius)} is too small for the start and end points"
+            )
+        half_chord = chord / 2.0
+        height = math.sqrt(max(radius * radius - half_chord * half_chord, 0.0))
+        mid1 = (start1 + end1) / 2.0
+        mid2 = (start2 + end2) / 2.0
+        normal1 = -dy / chord
+        normal2 = dx / chord
+        direction_sign = -1.0 if clockwise else 1.0
+        radius_sign = 1.0 if raw_radius > 0.0 else -1.0
+        side = direction_sign * radius_sign
+        center1 = mid1 + side * height * normal1
+        center2 = mid2 + side * height * normal2
+        arc_radius = radius
+    else:
+        offset_a = line_arc_words.get(offset1, 0.0)
+        offset_b = line_arc_words.get(offset2, 0.0)
+        center1 = start1 + offset_a
+        center2 = start2 + offset_b
+        arc_radius = math.hypot(start1 - center1, start2 - center2)
+        if arc_radius <= 1e-12:
+            return f"line {line_number}: G2/G3 arc radius must be positive"
+
+    # Full-circle bounds are deliberately conservative: an arc that reaches
+    # outside a declared travel limit is rejected even when only part of the
+    # circle is interpolated. This prevents hidden overtravel through offsets.
+    for axis, center in ((axis1, center1), (axis2, center2)):
+        limit = travel_limits[axis.lower()]
+        if abs(center) + arc_radius > limit + 1e-9:
+            return (
+                f"line {line_number}: G2/G3 arc extents on {axis} axis exceed "
+                f"travel limit +/-{_format(limit)} mm"
+            )
+
+    if "R" not in line_arc_words:
+        end_radius = math.hypot(end1 - center1, end2 - center2)
+        if abs(end_radius - arc_radius) > max(1e-6, arc_radius * 1e-4):
+            return (
+                f"line {line_number}: G2/G3 arc endpoint does not match the center radius"
+            )
+    return None
 
 
 def validate_gcode_against_machine(gcode: Any, machine: Any) -> dict[str, Any]:
@@ -298,6 +394,10 @@ def validate_gcode_against_machine(gcode: Any, machine: Any) -> dict[str, Any]:
     saw_g21 = False
     saw_g90 = False
     saw_m30 = False
+    plane = "G17"
+    feed_mode = "G94"
+    current_spindle: float | None = None
+    current_position: dict[str, float | None] = {"X": None, "Y": None, "Z": None}
     if normalized_lines[0][1] != "%":
         violations.append("missing leading % program marker")
     if normalized_lines[-1][1] != "%":
@@ -353,6 +453,10 @@ def validate_gcode_against_machine(gcode: Any, machine: Any) -> dict[str, Any]:
             continue
 
         line_axes: dict[str, float] = {}
+        line_g_codes: list[int] = []
+        line_arc_words: dict[str, float] = {}
+        line_arc_words_duplicate = False
+        line_feed: float | None = None
         for letter, value in tokens:
             if letter == "G":
                 if not value.is_integer():
@@ -361,6 +465,7 @@ def validate_gcode_against_machine(gcode: Any, machine: Any) -> dict[str, Any]:
                 code = int(value)
                 if code not in _ALLOWED_G_CODES:
                     violations.append(f"line {line_number}: unsupported G{code}")
+                line_g_codes.append(code)
                 if code == 21:
                     saw_g21 = True
                 if code == 90:
@@ -369,6 +474,10 @@ def validate_gcode_against_machine(gcode: Any, machine: Any) -> dict[str, Any]:
                     violations.append(
                         f"line {line_number}: incremental mode G91 is not supported"
                     )
+                if code in (17, 18, 19):
+                    plane = f"G{code}"
+                if code in (94, 95):
+                    feed_mode = f"G{code}"
             elif letter == "M":
                 if not value.is_integer():
                     violations.append(f"line {line_number}: M code must be a whole number")
@@ -378,6 +487,8 @@ def validate_gcode_against_machine(gcode: Any, machine: Any) -> dict[str, Any]:
                     violations.append(f"line {line_number}: unsupported M{code}")
                 if code == 30:
                     saw_m30 = True
+                if code == 5:
+                    current_spindle = 0.0
                 if code == 6 and not normalized["supports_tool_change"]:
                     violations.append(
                         f"line {line_number}: M6 tool change is not supported by machine {normalized['name']!r}"
@@ -423,10 +534,7 @@ def validate_gcode_against_machine(gcode: Any, machine: Any) -> dict[str, Any]:
                     violations.append(
                         f"line {line_number}: feed F{_format(value)} must be positive"
                     )
-                if value > normalized["max_feed_mm_min"]:
-                    violations.append(
-                        f"line {line_number}: feed F{_format(value)} exceeds max_feed_mm_min {_format(normalized['max_feed_mm_min'])}"
-                    )
+                line_feed = value
             elif letter == "S":
                 if value < 0.0:
                     violations.append(
@@ -435,6 +543,18 @@ def validate_gcode_against_machine(gcode: Any, machine: Any) -> dict[str, Any]:
                 if value > normalized["max_spindle_rpm"]:
                     violations.append(
                         f"line {line_number}: spindle S{_format(value)} exceeds max_spindle_rpm {_format(normalized['max_spindle_rpm'])}"
+                    )
+                current_spindle = value
+            elif letter in ("I", "J", "K", "R"):
+                if letter in line_arc_words:
+                    line_arc_words_duplicate = True
+                    violations.append(
+                        f"line {line_number}: duplicate {letter} arc word on one line"
+                    )
+                line_arc_words[letter] = value
+                if letter == "R" and value == 0.0:
+                    violations.append(
+                        f"line {line_number}: arc radius R must not be zero"
                     )
             elif letter == "T":
                 if not value.is_integer() or value < 0:
@@ -447,6 +567,68 @@ def validate_gcode_against_machine(gcode: Any, machine: Any) -> dict[str, Any]:
                     )
             else:
                 violations.append(f"line {line_number}: unsupported axis or token {letter}")
+
+        if line_feed is not None:
+            max_feed = normalized["max_feed_mm_min"]
+            if feed_mode == "G94":
+                if line_feed > max_feed:
+                    violations.append(
+                        f"line {line_number}: feed F{_format(line_feed)} exceeds max_feed_mm_min {_format(max_feed)}"
+                    )
+            else:
+                if current_spindle is None or current_spindle <= 0.0:
+                    violations.append(
+                        f"line {line_number}: G95 feed F{_format(line_feed)} requires a positive spindle speed S before feed-rate validation"
+                    )
+                else:
+                    effective_feed = line_feed * current_spindle
+                    if not math.isfinite(effective_feed) or effective_feed > max_feed:
+                        violations.append(
+                            f"line {line_number}: G95 feed F{_format(line_feed)} at S{_format(current_spindle)} "
+                            f"({_format(effective_feed)} mm/min) exceeds max_feed_mm_min {_format(max_feed)}"
+                        )
+
+        has_arc_g_code = any(code in (2, 3) for code in line_g_codes)
+        arc_syntax_ok = False
+        if line_arc_words:
+            if not has_arc_g_code:
+                violations.append(
+                    f"line {line_number}: arc words I/J/K/R require G2 or G3"
+                )
+            else:
+                has_center = any(word in line_arc_words for word in ("I", "J", "K"))
+                has_radius = "R" in line_arc_words
+                if has_center and has_radius:
+                    violations.append(
+                        f"line {line_number}: arc cannot use both R and I/J/K"
+                    )
+                elif not has_center and not has_radius:
+                    violations.append(
+                        f"line {line_number}: G2/G3 arc requires I, J, K, or R"
+                    )
+                elif not line_arc_words_duplicate:
+                    arc_syntax_ok = True
+        elif has_arc_g_code:
+            violations.append(
+                f"line {line_number}: G2/G3 arc requires I, J, K, or R"
+            )
+
+        if has_arc_g_code and arc_syntax_ok:
+            arc_problem = _arc_geometry_violation(
+                line_number,
+                line_axes,
+                line_arc_words,
+                current_position,
+                plane,
+                clockwise=any(code == 2 for code in line_g_codes),
+                travel_limits=normalized["max_travel_mm"],
+            )
+            if arc_problem is not None:
+                violations.append(arc_problem)
+
+        for axis in ("X", "Y", "Z"):
+            if axis in line_axes:
+                current_position[axis] = line_axes[axis]
 
     if not saw_g21:
         violations.append("missing G21 millimetre mode")
@@ -626,6 +808,39 @@ def _surface_path_within_bounds(
     return True
 
 
+def _contour_path_within_bounds(
+    plan: dict[str, Any], metadata: dict[str, Any]
+) -> bool:
+    bounds = _expected_bounds_mm(metadata)
+    if bounds is None:
+        return False
+    operations = plan.get("operations")
+    if not isinstance(operations, list) or not operations:
+        return False
+    points = operations[0].get("points")
+    if not isinstance(points, list) or not points:
+        return False
+    for point in points:
+        if not isinstance(point, dict):
+            return False
+        for axis in ("x", "y", "z"):
+            value = point.get(f"{axis}_mm")
+            if not _is_number(value):
+                return False
+            coordinate = float(value)
+            scale = max(
+                abs(bounds[axis][0]),
+                abs(bounds[axis][1]),
+                abs(coordinate),
+                1.0,
+            )
+            if not _axis_within_tolerance(
+                coordinate, bounds[axis], max(1e-6, scale * 1e-5)
+            ):
+                return False
+    return True
+
+
 def _geometry_matches_request(
     process: str,
     geometry_bounds_mm: dict[str, list[float]],
@@ -634,6 +849,8 @@ def _geometry_matches_request(
 ) -> bool:
     if process in ("indexed_4_axis", "indexed_5_axis"):
         return _drilling_path_within_bounds(plan, metadata)
+    if process == "contour_5_axis":
+        return _contour_path_within_bounds(plan, metadata)
     return _bounds_match(geometry_bounds_mm, metadata)
 
 
@@ -647,6 +864,8 @@ def _toolpath_in_bounds(
         return _surface_path_within_bounds(plan, metadata)
     if process in ("indexed_4_axis", "indexed_5_axis"):
         return _drilling_path_within_bounds(plan, metadata)
+    if process == "contour_5_axis":
+        return _contour_path_within_bounds(plan, metadata)
     return _bounds_match(geometry_bounds_mm, metadata)
 
 
@@ -655,7 +874,7 @@ def _normalize_turning_parameters(parameters: Any) -> dict[str, Any]:
         parameters,
         "turning parameters",
         required=("profile", "stock_diameter_mm", "feed_mm_per_rev", "spindle_rpm"),
-        optional=("depth_of_cut_mm",),
+        optional=("depth_of_cut_mm", "finish_allowance_mm"),
     )
     raw_profile = parameters["profile"]
     if not isinstance(raw_profile, list) or not 2 <= len(raw_profile) <= _MAX_TURNING_POINTS:
@@ -689,15 +908,29 @@ def _normalize_turning_parameters(parameters: Any) -> dict[str, Any]:
     depth_of_cut_mm = _positive(
         parameters.get("depth_of_cut_mm", 1.0), "depth_of_cut_mm"
     )
+    finish_allowance_mm = _number(
+        parameters.get("finish_allowance_mm", 0.0),
+        "finish_allowance_mm",
+        low=0.0,
+        high=stock_diameter_mm / 2.0,
+    )
     max_profile_diameter = max(point["diameter_mm"] for point in profile)
-    if stock_diameter_mm < max_profile_diameter - 1e-12:
-        raise ValueError("turning stock_diameter_mm must cover all profile diameters")
+    rough_target_diameter = max_profile_diameter + finish_allowance_mm
+    if stock_diameter_mm < rough_target_diameter - 1e-12:
+        raise ValueError(
+            "turning stock_diameter_mm must cover the profile and finish allowance"
+        )
+    if stock_diameter_mm - rough_target_diameter < 1e-12 and finish_allowance_mm > 0.0:
+        raise ValueError(
+            "turning finish_allowance_mm leaves no stock for roughing"
+        )
     return {
         "profile": profile,
         "stock_diameter_mm": stock_diameter_mm,
         "feed_mm_per_rev": feed_mm_per_rev,
         "spindle_rpm": spindle_rpm,
         "depth_of_cut_mm": depth_of_cut_mm,
+        "finish_allowance_mm": finish_allowance_mm,
     }
 
 
@@ -712,7 +945,7 @@ def _normalize_surface_parameters(parameters: Any) -> dict[str, Any]:
             "spindle_rpm",
             "feed_mm_min",
         ),
-        optional=("safe_z_mm",),
+        optional=("safe_z_mm", "direction", "tool_type"),
     )
     raw_surface = _check_keys(
         parameters["surface"],
@@ -757,6 +990,18 @@ def _normalize_surface_parameters(parameters: Any) -> dict[str, Any]:
         raise ValueError("surface safe_z_mm must be above the highest surface z value")
     if safe_z_mm > _MAX_LINEAR_MM:
         raise ValueError("surface safe_z_mm exceeds the allowed limit")
+    direction = parameters.get("direction", "x")
+    if not isinstance(direction, str) or direction not in ("x", "y"):
+        raise ValueError("surface direction must be 'x' or 'y'")
+    tool_type = parameters.get("tool_type", "end_mill")
+    if not isinstance(tool_type, str) or tool_type not in (
+        "end_mill",
+        "ball_end_mill",
+        "bull_end_mill",
+    ):
+        raise ValueError(
+            "surface tool_type must be 'end_mill', 'ball_end_mill', or 'bull_end_mill'"
+        )
     x_samples = _axis_positions(xs, stepover_mm)
     y_samples = _axis_positions(ys, stepover_mm)
     if len(x_samples) * len(y_samples) > _MAX_SURFACE_SAMPLES:
@@ -770,6 +1015,8 @@ def _normalize_surface_parameters(parameters: Any) -> dict[str, Any]:
         "spindle_rpm": spindle_rpm,
         "feed_mm_min": feed_mm_min,
         "safe_z_mm": safe_z_mm,
+        "direction": direction,
+        "tool_type": tool_type,
     }
 
 
@@ -898,11 +1145,100 @@ def _normalize_indexed_5_parameters(parameters: Any) -> dict[str, Any]:
     }
 
 
+def _normalize_contour_5_parameters(parameters: Any) -> dict[str, Any]:
+    _check_keys(
+        parameters,
+        "contour_5_axis parameters",
+        required=("path", "tool_diameter_mm", "spindle_rpm", "feed_mm_min"),
+        optional=("safe_z_mm",),
+    )
+    raw_path = parameters["path"]
+    if not isinstance(raw_path, list) or not 2 <= len(raw_path) <= 500:
+        raise ValueError("contour_5_axis path must be a list of 2 to 500 points")
+    path: list[dict[str, float]] = []
+    for index, point in enumerate(raw_path):
+        _check_keys(
+            point,
+            f"contour_5_axis path[{index}]",
+            required=("x_mm", "y_mm", "z_mm", "a_deg", "c_deg"),
+        )
+        parsed = {
+            "x_mm": _number(
+                point["x_mm"],
+                f"contour_5_axis path[{index}].x_mm",
+                low=-_MAX_LINEAR_MM,
+                high=_MAX_LINEAR_MM,
+            ),
+            "y_mm": _number(
+                point["y_mm"],
+                f"contour_5_axis path[{index}].y_mm",
+                low=-_MAX_LINEAR_MM,
+                high=_MAX_LINEAR_MM,
+            ),
+            "z_mm": _number(
+                point["z_mm"],
+                f"contour_5_axis path[{index}].z_mm",
+                low=-_MAX_LINEAR_MM,
+                high=_MAX_LINEAR_MM,
+            ),
+            "a_deg": _number(
+                point["a_deg"],
+                f"contour_5_axis path[{index}].a_deg",
+                low=-180.0,
+                high=180.0,
+            ),
+            "c_deg": _number(
+                point["c_deg"],
+                f"contour_5_axis path[{index}].c_deg",
+                low=0.0,
+                high=360.0,
+            ),
+        }
+        if path:
+            previous = path[-1]
+            if all(
+                abs(parsed[key] - previous[key]) <= 1e-9
+                for key in ("x_mm", "y_mm", "z_mm", "a_deg", "c_deg")
+            ):
+                raise ValueError(
+                    "contour_5_axis path must not contain repeated consecutive poses"
+                )
+        path.append(parsed)
+    tool_diameter_mm = _positive(
+        parameters["tool_diameter_mm"], "tool_diameter_mm"
+    )
+    spindle_rpm = _positive(
+        parameters["spindle_rpm"], "spindle_rpm", maximum=_MAX_SPINDLE_RPM
+    )
+    feed_mm_min = _positive(
+        parameters["feed_mm_min"], "feed_mm_min", maximum=_MAX_FEED
+    )
+    max_path_z = max(point["z_mm"] for point in path)
+    if "safe_z_mm" in parameters:
+        safe_z_mm = _positive(parameters["safe_z_mm"], "safe_z_mm")
+    else:
+        safe_z_mm = _clean(max(5.0, max_path_z + 10.0))
+    if safe_z_mm <= max_path_z:
+        raise ValueError(
+            "contour_5_axis safe_z_mm must be above the highest path z value"
+        )
+    if safe_z_mm > _MAX_LINEAR_MM:
+        raise ValueError("contour_5_axis safe_z_mm exceeds the allowed limit")
+    return {
+        "path": path,
+        "tool_diameter_mm": tool_diameter_mm,
+        "spindle_rpm": spindle_rpm,
+        "feed_mm_min": feed_mm_min,
+        "safe_z_mm": safe_z_mm,
+    }
+
+
 _PROCESS_PARAMETER_NORMALIZERS = {
     "turning": _normalize_turning_parameters,
     "surface_3d": _normalize_surface_parameters,
     "indexed_4_axis": _normalize_indexed_4_parameters,
     "indexed_5_axis": _normalize_indexed_5_parameters,
+    "contour_5_axis": _normalize_contour_5_parameters,
 }
 
 
@@ -924,7 +1260,18 @@ def validate_process_machine(
             "process spindle_rpm must not exceed machine max_spindle_rpm "
             f"{normalized_machine['max_spindle_rpm']:g}"
         )
-    if process in ("surface_3d", "indexed_4_axis", "indexed_5_axis"):
+    if process == "turning":
+        feed_mm_per_rev = normalized_parameters["feed_mm_per_rev"]
+        effective_feed_mm_min = feed_mm_per_rev * spindle_rpm
+        if (
+            not math.isfinite(effective_feed_mm_min)
+            or effective_feed_mm_min > normalized_machine["max_feed_mm_min"]
+        ):
+            raise ValueError(
+                "process turning feed rate feed_mm_per_rev * spindle_rpm must not exceed "
+                f"machine max_feed_mm_min {normalized_machine['max_feed_mm_min']:g}"
+            )
+    if process in ("surface_3d", "indexed_4_axis", "indexed_5_axis", "contour_5_axis"):
         if normalized_parameters["feed_mm_min"] > normalized_machine["max_feed_mm_min"]:
             raise ValueError(
                 "process feed_mm_min must not exceed machine max_feed_mm_min "
@@ -969,6 +1316,26 @@ def validate_process_machine(
                 raise ValueError(
                     f"indexed_5_axis hole C angle exceeds machine max_c_deg {max_c_deg:g}"
                 )
+    if process == "contour_5_axis":
+        if normalized_machine["axes"] != 5:
+            raise ValueError(
+                "contour_5_axis requires a machine profile with exactly 5 axes"
+            )
+        if normalized_machine["max_a_deg"] is None or normalized_machine["max_c_deg"] is None:
+            raise ValueError(
+                "contour_5_axis requires machine max_a_deg and max_c_deg rotary limits"
+            )
+        max_a_deg = normalized_machine["max_a_deg"]
+        max_c_deg = normalized_machine["max_c_deg"]
+        for point in normalized_parameters["path"]:
+            if abs(point["a_deg"]) > max_a_deg:
+                raise ValueError(
+                    f"contour_5_axis path A angle exceeds machine max_a_deg {max_a_deg:g}"
+                )
+            if abs(point["c_deg"]) > max_c_deg:
+                raise ValueError(
+                    f"contour_5_axis path C angle exceeds machine max_c_deg {max_c_deg:g}"
+                )
 
 
 def _path_length(points: list[list[float]], dimensions: int) -> float:
@@ -997,8 +1364,10 @@ def _turning_plan(
     feed_mm_per_rev = normalized["feed_mm_per_rev"]
     spindle_rpm = normalized["spindle_rpm"]
     depth_of_cut_mm = normalized["depth_of_cut_mm"]
+    finish_allowance_mm = normalized["finish_allowance_mm"]
     z_values = [point["z_mm"] for point in profile]
     max_profile_diameter = max(point["diameter_mm"] for point in profile)
+    rough_target_diameter = max_profile_diameter + finish_allowance_mm
     min_z = min(z_values)
     max_z = max(z_values)
     clearance_z_mm = _clean(max(abs(min_z), abs(max_z)) + 5.0)
@@ -1006,11 +1375,11 @@ def _turning_plan(
 
     rough_diameters: list[float] = []
     current_diameter = stock_diameter_mm
-    while current_diameter - depth_of_cut_mm > max_profile_diameter + 1e-9:
+    while current_diameter - depth_of_cut_mm > rough_target_diameter + 1e-9:
         current_diameter -= depth_of_cut_mm
         rough_diameters.append(_clean(current_diameter))
-    if current_diameter > max_profile_diameter + 1e-9:
-        rough_diameters.append(_clean(max_profile_diameter))
+    if current_diameter > rough_target_diameter + 1e-9:
+        rough_diameters.append(_clean(rough_target_diameter))
 
     passes: list[dict[str, Any]] = []
     for diameter in rough_diameters:
@@ -1124,6 +1493,8 @@ def _turning_plan(
             "feed_mm_per_rev": _clean(feed_mm_per_rev),
             "spindle_rpm": _clean(spindle_rpm),
             "depth_of_cut_mm": _clean(depth_of_cut_mm),
+            "finish_allowance_mm": _clean(finish_allowance_mm),
+            "rough_target_diameter_mm": _clean(rough_target_diameter),
             "safe_x_mm": safe_x_mm,
             "clearance_z_mm": clearance_z_mm,
             "profile_point_count": len(profile),
@@ -1135,6 +1506,7 @@ def _turning_plan(
             "turning_profile_valid": True,
             "profile_monotonic": True,
             "stock_covers_profile": True,
+            "finish_allowance_valid": True,
             "geometry_matches_request": True,
             "all_coordinates_finite": True,
             "machine_validation": True,
@@ -1205,31 +1577,52 @@ def _surface_plan(
     spindle_rpm = normalized["spindle_rpm"]
     feed_mm_min = normalized["feed_mm_min"]
     safe_z_mm = normalized["safe_z_mm"]
+    direction = normalized["direction"]
+    tool_type = normalized["tool_type"]
     x_samples = _axis_positions(xs, stepover_mm)
     y_samples = _axis_positions(ys, stepover_mm)
     min_z = min(min(row) for row in zs)
     max_z = max(max(row) for row in zs)
     passes: list[dict[str, Any]] = []
     cut_length = 0.0
-    for row_index, y_value in enumerate(y_samples):
-        x_line = x_samples if row_index % 2 == 0 else list(reversed(x_samples))
-        points = [
-            [
-                _clean(x_value),
-                _clean(y_value),
-                _clean(_bilinear(surface, x_value, y_value)),
+    if direction == "x":
+        for row_index, y_value in enumerate(y_samples):
+            x_line = x_samples if row_index % 2 == 0 else list(reversed(x_samples))
+            points = [
+                [
+                    _clean(x_value),
+                    _clean(y_value),
+                    _clean(_bilinear(surface, x_value, y_value)),
+                ]
+                for x_value in x_line
             ]
-            for x_value in x_line
-        ]
-        passes.append({"row": row_index, "points_mm": points})
-        cut_length += _path_length(points, 3)
+            passes.append({"row": row_index, "points_mm": points})
+            cut_length += _path_length(points, 3)
+    else:
+        for column_index, x_value in enumerate(x_samples):
+            y_line = y_samples if column_index % 2 == 0 else list(reversed(y_samples))
+            points = [
+                [
+                    _clean(x_value),
+                    _clean(y_value),
+                    _clean(_bilinear(surface, x_value, y_value)),
+                ]
+                for y_value in y_line
+            ]
+            passes.append({"column": column_index, "points_mm": points})
+            cut_length += _path_length(points, 3)
     cut_length = _clean(cut_length)
+    tool_name = {
+        "end_mill": "flat end mill",
+        "ball_end_mill": "ball end mill",
+        "bull_end_mill": "bull end mill",
+    }[tool_type]
     tools = [
         {
             "id": "T1",
             "number": 1,
-            "type": "end_mill",
-            "name": "ball or bull end mill",
+            "type": tool_type,
+            "name": tool_name,
             "diameter_mm": _clean(tool_diameter_mm),
             "flutes": 2,
             "spindle_rpm": _clean(spindle_rpm),
@@ -1243,6 +1636,8 @@ def _surface_plan(
             "tool": "T1",
             "feed_mm_min": _clean(feed_mm_min),
             "stepover_mm": _clean(stepover_mm),
+            "direction": direction,
+            "tool_type": tool_type,
             "passes": passes,
             "cut_length_mm": cut_length,
         }
@@ -1314,6 +1709,8 @@ def _surface_plan(
             "spindle_rpm": _clean(spindle_rpm),
             "feed_mm_min": _clean(feed_mm_min),
             "safe_z_mm": _clean(safe_z_mm),
+            "direction": direction,
+            "tool_type": tool_type,
             "sample_count": len(x_samples) * len(y_samples),
         },
         "tools": tools,
@@ -1322,6 +1719,8 @@ def _surface_plan(
         "checks": {
             "surface_grid_valid": True,
             "stepover_within_tool": True,
+            "scan_direction_valid": True,
+            "tool_type_valid": True,
             "toolpath_in_bounds": True,
             "geometry_matches_request": True,
             "all_coordinates_finite": True,
@@ -1615,6 +2014,163 @@ def _indexed_5_axis_plan(
     return plan, gcode_text, geometry_bounds_mm
 
 
+def _contour_5_axis_plan(
+    validated: dict[str, Any],
+    parameters: Any,
+    machine: dict[str, Any],
+    stem: str,
+) -> tuple[dict[str, Any], str, dict[str, list[float]]]:
+    if machine["axes"] != 5:
+        raise ValueError(
+            "contour_5_axis requires a machine profile with exactly 5 axes"
+        )
+    if machine["max_a_deg"] is None or machine["max_c_deg"] is None:
+        raise ValueError(
+            "contour_5_axis requires machine max_a_deg and max_c_deg rotary limits"
+        )
+    normalized = _normalize_contour_5_parameters(parameters)
+    path = normalized["path"]
+    tool_diameter_mm = normalized["tool_diameter_mm"]
+    spindle_rpm = normalized["spindle_rpm"]
+    feed_mm_min = normalized["feed_mm_min"]
+    safe_z_mm = normalized["safe_z_mm"]
+    max_a_deg = float(machine["max_a_deg"])
+    max_c_deg = float(machine["max_c_deg"])
+    angles_within_limits = all(
+        abs(point["a_deg"]) <= max_a_deg and abs(point["c_deg"]) <= max_c_deg
+        for point in path
+    )
+    operation_points = [
+        {
+            "x_mm": _clean(point["x_mm"]),
+            "y_mm": _clean(point["y_mm"]),
+            "z_mm": _clean(point["z_mm"]),
+            "a_deg": _clean(point["a_deg"]),
+            "c_deg": _clean(point["c_deg"]),
+        }
+        for point in path
+    ]
+    cut_length_mm = _clean(
+        _path_length(
+            [
+                [point["x_mm"], point["y_mm"], point["z_mm"]]
+                for point in operation_points
+            ],
+            3,
+        )
+    )
+    tools = [
+        {
+            "id": "T1",
+            "number": 1,
+            "type": "ball_end_mill",
+            "name": "5-axis ball end mill",
+            "diameter_mm": _clean(tool_diameter_mm),
+            "flutes": 2,
+            "spindle_rpm": _clean(spindle_rpm),
+            "feed_mm_min": _clean(feed_mm_min),
+        }
+    ]
+    operations = [
+        {
+            "id": "contour_5_axis",
+            "type": "contour_5_axis",
+            "tool": "T1",
+            "feed_mm_min": _clean(feed_mm_min),
+            "points": operation_points,
+            "cut_length_mm": cut_length_mm,
+        }
+    ]
+    lines: list[str] = [
+        "%",
+        f"(AEROFORGE CAM {CAM_GENERATOR['version']})",
+        f"(TEMPLATE: {validated['template']})",
+        f"(PROCESS: {PROCESS_LABELS['contour_5_axis']})",
+        "(UNITS: mm)",
+        f"(PROVENANCE: {CAM_PROVENANCE})",
+        "(WORK_ORIGIN: part XY datum at Z=0; X/Y/Z linear, A/C rotary degrees)",
+        "G21",
+        "G90",
+        "G94",
+        "G17",
+        f"S{_format(spindle_rpm)} M3",
+        f"G0 Z{_format(safe_z_mm)}",
+        "(OP: contour_5_axis)",
+    ]
+    first = operation_points[0]
+    lines.append(
+        "G0 "
+        f"X{_format(first['x_mm'])} Y{_format(first['y_mm'])} "
+        f"A{_format(first['a_deg'])} C{_format(first['c_deg'])}"
+    )
+    lines.append(f"G1 Z{_format(first['z_mm'])} F{_format(feed_mm_min)}")
+    for point in operation_points[1:]:
+        lines.append(
+            "G1 "
+            f"X{_format(point['x_mm'])} Y{_format(point['y_mm'])} "
+            f"Z{_format(point['z_mm'])} "
+            f"A{_format(point['a_deg'])} C{_format(point['c_deg'])} "
+            f"F{_format(feed_mm_min)}"
+        )
+    lines.extend(
+        [
+            f"G0 Z{_format(safe_z_mm)}",
+            "M5",
+            "M30",
+            "%",
+        ]
+    )
+    gcode_text = "\n".join(lines) + "\n"
+    xs = [point["x_mm"] for point in operation_points]
+    ys = [point["y_mm"] for point in operation_points]
+    zs = [point["z_mm"] for point in operation_points]
+    geometry_bounds_mm = {
+        "x": [_clean(min(xs)), _clean(max(xs))],
+        "y": [_clean(min(ys)), _clean(max(ys))],
+        "z": [_clean(min(zs)), _clean(max(zs))],
+    }
+    limitations = [
+        "Deterministic simultaneous 5-axis contour starting plan interpolates linearly between supplied X/Y/Z/A/C poses; it is not a collision-checked, singularity-aware, or controller-certified 5-axis plan.",
+        "Machine validation checks only declared travel, rotary, feed, spindle, axes, and tool-change limits; it is not collision simulation or machine certification.",
+        "Verify tooling, work holding, feeds, speeds, post-processor kinematics, and controller dialect before machining.",
+    ]
+    plan: dict[str, Any] = {
+        "schema": CAM_PLAN_SCHEMA,
+        "provenance": CAM_PROVENANCE,
+        "generator": dict(CAM_GENERATOR),
+        "template": validated["template"],
+        "artifact_stem": stem,
+        "process": PROCESS_LABELS["contour_5_axis"],
+        "process_id": "contour_5_axis",
+        "units": {"input": "m", "gcode": "mm"},
+        "coordinate_system": {
+            "name": "mill_xyz_ac_contour",
+            "description": "X, Y, and Z are linear millimetres; A and C are rotary degrees interpolated along the contour.",
+        },
+        "machine": machine,
+        "settings": {
+            "tool_diameter_mm": _clean(tool_diameter_mm),
+            "spindle_rpm": _clean(spindle_rpm),
+            "feed_mm_min": _clean(feed_mm_min),
+            "safe_z_mm": _clean(safe_z_mm),
+            "point_count": len(operation_points),
+        },
+        "tools": tools,
+        "operations": operations,
+        "estimated_cut_length_mm": cut_length_mm,
+        "checks": {
+            "five_axis_machine_available": True,
+            "angles_within_rotary_limits": bool(angles_within_limits),
+            "toolpath_in_bounds": True,
+            "geometry_matches_request": True,
+            "all_coordinates_finite": True,
+            "machine_validation": True,
+        },
+        "limitations": limitations,
+    }
+    return plan, gcode_text, geometry_bounds_mm
+
+
 def generate_advanced_cam(
     validated: dict[str, Any],
     geometry_metadata: dict[str, Any],
@@ -1627,14 +2183,20 @@ def generate_advanced_cam(
 ) -> dict[str, Any]:
     """Validate inputs, build a deterministic advanced plan, and write files.
 
-    ``process`` must be ``turning``, ``surface_3d``, ``indexed_4_axis``, or
-    ``indexed_5_axis``. Files ``<stem>.gcode`` and ``cam-plan.json`` are
+    ``process`` must be ``turning``, ``surface_3d``, ``indexed_4_axis``,
+    ``indexed_5_axis``, or ``contour_5_axis``. Files ``<stem>.gcode`` and ``cam-plan.json`` are
     written to ``outdir``. Stale copies are removed first. Validation errors
     raise before any passed artifact is written; post-build check failures
     write a ``passed: false`` plan and raise
     ``ValueError('CAM checks failed: ...')`` so a runner cannot publish the
     result.
     """
+    if (
+        isinstance(stem, str)
+        and _SAFE_STEM.fullmatch(stem)
+        and isinstance(outdir, (str, Path))
+    ):
+        _remove_stale(Path(outdir), stem)
     validated, geometry_metadata, output_dir, stem, process = _validate_common(
         validated, geometry_metadata, outdir, stem, process
     )
@@ -1657,8 +2219,12 @@ def generate_advanced_cam(
         plan, gcode_text, geometry_bounds_mm = _indexed_4_axis_plan(
             validated, parameters, normalized_machine, stem
         )
-    else:
+    elif process == "indexed_5_axis":
         plan, gcode_text, geometry_bounds_mm = _indexed_5_axis_plan(
+            validated, parameters, normalized_machine, stem
+        )
+    else:
+        plan, gcode_text, geometry_bounds_mm = _contour_5_axis_plan(
             validated, parameters, normalized_machine, stem
         )
 

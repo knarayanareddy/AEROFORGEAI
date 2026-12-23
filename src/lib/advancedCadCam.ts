@@ -23,6 +23,7 @@ export const ADVANCED_CAM_PROCESSES = [
   'surface_3d',
   'indexed_4_axis',
   'indexed_5_axis',
+  'contour_5_axis',
 ] as const;
 
 export type AdvancedCamProcess = (typeof ADVANCED_CAM_PROCESSES)[number];
@@ -44,7 +45,7 @@ export interface AdvancedCamInput {
   machine: Record<string, unknown>;
 }
 
-export const DRAWING_SHEET_SIZES = ['A3', 'A4'] as const;
+export const DRAWING_SHEET_SIZES = ['A0', 'A1', 'A2', 'A3', 'A4'] as const;
 export type DrawingSheetSize = (typeof DRAWING_SHEET_SIZES)[number];
 
 export interface DrawingConfigInput {
@@ -91,6 +92,8 @@ const MAX_SURFACE_GRID = 200;
 const MAX_SURFACE_SAMPLES = 50_000;
 const MAX_TURNING_POINTS = 200;
 const MAX_HOLES = 200;
+const MAX_CONTOUR_POINTS = 500;
+const MAX_ASSEMBLY_MATES = 24;
 const MIN_DIMENSION_M = 0.0001;
 const MAX_DIMENSION_M = 10;
 const MAX_TRANSLATE_M = 20;
@@ -264,7 +267,7 @@ export function validateDrawingConfig(value: unknown): string | null {
   }
   if (value.sheet_size !== undefined) {
     if (typeof value.sheet_size !== 'string' || !(DRAWING_SHEET_SIZES as readonly string[]).includes(value.sheet_size)) {
-      return 'Drawing sheet_size must be A3 or A4.';
+      return 'Drawing sheet_size must be A0, A1, A2, A3, or A4.';
     }
   }
   return null;
@@ -394,9 +397,10 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return result;
 }
 
-const BASE_FEATURE_TYPES = ['box', 'cylinder', 'sphere', 'cone', 'extrude', 'revolve', 'sweep', 'loft'];
+const BASE_FEATURE_TYPES = ['box', 'cylinder', 'sphere', 'cone', 'extrude', 'revolve', 'sweep', 'loft', 'torus'];
 const ALL_FEATURE_TYPES = [
   ...BASE_FEATURE_TYPES,
+  'hole',
   'fillet',
   'chamfer',
   'shell',
@@ -685,6 +689,18 @@ function baseFeatureProblem(feature: unknown, context: string): string | null {
     }
     return optionalTransformProblem(feature, context);
   }
+  if (type === 'torus') {
+    const keys = keysProblem(feature, context, ['type', 'major_radius_m', 'minor_radius_m'], ['translate_m', 'rotate_deg']);
+    if (keys) return keys;
+    const major = dimensionProblem(feature.major_radius_m, `${context}.major_radius_m`);
+    if (major) return major;
+    const minor = dimensionProblem(feature.minor_radius_m, `${context}.minor_radius_m`);
+    if (minor) return minor;
+    if ((feature.major_radius_m as number) <= (feature.minor_radius_m as number)) {
+      return `${context}.major_radius_m must be greater than minor_radius_m.`;
+    }
+    return optionalTransformProblem(feature, context);
+  }
   return null;
 }
 
@@ -704,6 +720,35 @@ function featureProblem(feature: unknown, index: number): string | null {
       return `${context}.open_face must be one of top, bottom, front, back, left, right, none.`;
     }
     return dimensionProblem(feature.thickness_m, `${context}.thickness_m`);
+  }
+  if (type === 'hole') {
+    const keys = keysProblem(
+      feature,
+      context,
+      ['type', 'diameter_m', 'position_m'],
+      ['axis', 'direction', 'depth_m', 'through'],
+    );
+    if (keys) return keys;
+    const diameter = dimensionProblem(feature.diameter_m, `${context}.diameter_m`);
+    if (diameter) return diameter;
+    const position = vector3Problem(feature.position_m, `${context}.position_m`, -MAX_TRANSLATE_M, MAX_TRANSLATE_M);
+    if (position) return position;
+    const axis = feature.axis ?? 'z';
+    if (typeof axis !== 'string' || !['x', 'y', 'z'].includes(axis)) {
+      return `${context}.axis must be one of x, y, z.`;
+    }
+    const direction = feature.direction ?? 'negative';
+    if (direction !== 'positive' && direction !== 'negative') {
+      return `${context}.direction must be one of positive, negative.`;
+    }
+    const through = feature.through ?? false;
+    if (typeof through !== 'boolean') return `${context}.through must be true or false.`;
+    if (through) {
+      if ('depth_m' in feature) return `${context}: hole depth_m must be omitted when through is true.`;
+      return null;
+    }
+    if (!('depth_m' in feature)) return `${context}.depth_m is required when through is false.`;
+    return dimensionProblem(feature.depth_m, `${context}.depth_m`);
   }
   if (type === 'fillet') {
     const keys = keysProblem(feature, context, ['type', 'radius_m']);
@@ -802,8 +847,8 @@ export function validateAdvancedTemplateParameters(
     return featuresProblem(parameters.features, 'features');
   }
   if (template === 'assembly-3d') {
-    if (keys.some((key) => key !== 'components' && key !== 'name')) {
-      return 'assembly-3d parameters may contain only components and optional name.';
+    if (keys.some((key) => key !== 'components' && key !== 'name' && key !== 'mates')) {
+      return 'assembly-3d parameters may contain only components, optional mates, and optional name.';
     }
     if (parameters.name !== undefined) {
       const nameProblem = safeNameProblem(parameters.name, 'Assembly name', 32);
@@ -813,6 +858,7 @@ export function validateAdvancedTemplateParameters(
       return 'assembly-3d components must be a list of 2 to 12 components.';
     }
     const names = new Set<string>();
+    const exactNames = new Set<string>();
     for (const [index, component] of parameters.components.entries()) {
       const context = `components[${index}]`;
       if (!isPlainObject(component)) return `Assembly component ${index + 1} must be a JSON object.`;
@@ -825,6 +871,7 @@ export function validateAdvancedTemplateParameters(
       if (nameProblem) return nameProblem;
       if (names.has(component.name.toLowerCase())) return `Assembly component name ${component.name} is duplicated.`;
       names.add(component.name.toLowerCase());
+      exactNames.add(component.name);
       const componentFeatures = featuresProblem(component.features, `${context}.features`);
       if (componentFeatures) return componentFeatures;
       if ('translation_m' in component) {
@@ -834,6 +881,79 @@ export function validateAdvancedTemplateParameters(
       if ('rotation_deg' in component) {
         const problem = vector3Problem(component.rotation_deg, `${context}.rotation_deg`, -MAX_ANGLE_DEG, MAX_ANGLE_DEG);
         if (problem) return problem;
+      }
+    }
+    if (parameters.mates !== undefined) {
+      if (!Array.isArray(parameters.mates) || parameters.mates.length < 1 || parameters.mates.length > MAX_ASSEMBLY_MATES) {
+        return `assembly-3d mates must be a list of 1 to ${MAX_ASSEMBLY_MATES} mates.`;
+      }
+      const dependencies = new Map<string, string[]>();
+      for (const [index, mate] of parameters.mates.entries()) {
+        const label = `assembly mates[${index}]`;
+        if (!isPlainObject(mate)) return `${label} must be a JSON object.`;
+        const mateKeys = keysProblem(
+          mate,
+          label,
+          ['type', 'component', 'target'],
+          ['component_point_m', 'target_point_m', 'axis', 'offset_m'],
+        );
+        if (mateKeys) return mateKeys;
+        if (mate.type !== 'coincident' && mate.type !== 'distance') {
+          return `${label}.type must be one of coincident, distance.`;
+        }
+        if (typeof mate.component !== 'string' || !exactNames.has(mate.component)) {
+          return `${label}.component must name an existing component.`;
+        }
+        if (typeof mate.target !== 'string' || !exactNames.has(mate.target)) {
+          return `${label}.target must name an existing component.`;
+        }
+        const componentKey = mate.component;
+        const targetKey = mate.target;
+        if (componentKey === targetKey) {
+          return `${label}.component and target must differ.`;
+        }
+        for (const pointKey of ['component_point_m', 'target_point_m'] as const) {
+          if (mate[pointKey] !== undefined) {
+            const problem = vector3Problem(mate[pointKey], `${label}.${pointKey}`, -MAX_TRANSLATE_M, MAX_TRANSLATE_M);
+            if (problem) return problem;
+          }
+        }
+        if (mate.type === 'distance') {
+          if (!('axis' in mate)) return `${label}.axis is required for a distance mate.`;
+          const axisProblem = vector3Problem(mate.axis, `${label}.axis`, -MAX_TRANSLATE_M, MAX_TRANSLATE_M);
+          if (axisProblem) return axisProblem;
+          const axis = mate.axis as number[];
+          if (Math.hypot(axis[0], axis[1], axis[2]) <= 1e-12) {
+            return `${label}.axis must be a non-zero vector.`;
+          }
+          if (!('offset_m' in mate)) return `${label}.offset_m is required for a distance mate.`;
+          const offsetProblem = numberRangeProblem(mate.offset_m, `${label}.offset_m`, -MAX_TRANSLATE_M, MAX_TRANSLATE_M);
+          if (offsetProblem) return offsetProblem;
+        } else if ('axis' in mate || 'offset_m' in mate) {
+          return `${label}: coincident mates must not set axis or offset_m.`;
+        }
+        const existingTargets = dependencies.get(componentKey);
+        if (existingTargets === undefined) {
+          dependencies.set(componentKey, [targetKey]);
+        } else {
+          existingTargets.push(targetKey);
+        }
+      }
+      const visiting = new Set<string>();
+      const visited = new Set<string>();
+      const hasCycle = (name: string): boolean => {
+        if (visiting.has(name)) return true;
+        if (visited.has(name)) return false;
+        visiting.add(name);
+        for (const targetName of dependencies.get(name) ?? []) {
+          if (hasCycle(targetName)) return true;
+        }
+        visiting.delete(name);
+        visited.add(name);
+        return false;
+      };
+      for (const name of exactNames) {
+        if (hasCycle(name)) return 'assembly mates must not contain a dependency cycle.';
       }
     }
     return null;
@@ -859,7 +979,7 @@ export function validateProcessParameters(process: AdvancedCamProcess, parameter
       parameters,
       'turning parameters',
       ['profile', 'stock_diameter_mm', 'feed_mm_per_rev', 'spindle_rpm'],
-      ['depth_of_cut_mm'],
+      ['depth_of_cut_mm', 'finish_allowance_mm'],
     );
     if (keys) return keys;
     if (!Array.isArray(parameters.profile) || parameters.profile.length < 2 || parameters.profile.length > MAX_TURNING_POINTS) {
@@ -889,9 +1009,22 @@ export function validateProcessParameters(process: AdvancedCamProcess, parameter
     const depthValue = parameters.depth_of_cut_mm === undefined ? 1 : parameters.depth_of_cut_mm;
     const depthProblem = positiveProblem(depthValue, 'depth_of_cut_mm');
     if (depthProblem) return depthProblem;
+    const finishAllowanceValue = parameters.finish_allowance_mm === undefined ? 0 : parameters.finish_allowance_mm;
+    const finishAllowanceProblem = numberRangeProblem(
+      finishAllowanceValue,
+      'finish_allowance_mm',
+      0,
+      (parameters.stock_diameter_mm as number) / 2,
+    );
+    if (finishAllowanceProblem) return finishAllowanceProblem;
     const maxProfileDiameter = Math.max(...profile.map((point) => point.diameter_mm));
-    if ((parameters.stock_diameter_mm as number) < maxProfileDiameter - 1e-12) {
-      return 'turning stock_diameter_mm must cover all profile diameters.';
+    const roughTargetDiameter = maxProfileDiameter + (finishAllowanceValue as number);
+    const stockDiameter = parameters.stock_diameter_mm as number;
+    if (stockDiameter < roughTargetDiameter - 1e-12) {
+      return 'turning stock_diameter_mm must cover the profile and finish allowance.';
+    }
+    if (stockDiameter - roughTargetDiameter < 1e-12 && (finishAllowanceValue as number) > 0) {
+      return 'turning finish_allowance_mm leaves no stock for roughing.';
     }
     return null;
   }
@@ -900,7 +1033,7 @@ export function validateProcessParameters(process: AdvancedCamProcess, parameter
       parameters,
       'surface_3d parameters',
       ['surface', 'tool_diameter_mm', 'stepover_mm', 'spindle_rpm', 'feed_mm_min'],
-      ['safe_z_mm'],
+      ['safe_z_mm', 'direction', 'tool_type'],
     );
     if (keys) return keys;
     if (!isPlainObject(parameters.surface)) return 'surface must be a JSON object.';
@@ -976,6 +1109,67 @@ export function validateProcessParameters(process: AdvancedCamProcess, parameter
     if (sampleCount(xs) * sampleCount(ys) > MAX_SURFACE_SAMPLES) {
       return `surface toolpath is too dense; reduce samples to at most ${MAX_SURFACE_SAMPLES}.`;
     }
+    const direction = parameters.direction ?? 'x';
+    if (direction !== 'x' && direction !== 'y') {
+      return "surface direction must be 'x' or 'y'.";
+    }
+    const toolType = parameters.tool_type ?? 'end_mill';
+    if (toolType !== 'end_mill' && toolType !== 'ball_end_mill' && toolType !== 'bull_end_mill') {
+      return "surface tool_type must be 'end_mill', 'ball_end_mill', or 'bull_end_mill'.";
+    }
+    return null;
+  }
+  if (process === 'contour_5_axis') {
+    const keys = keysProblem(
+      parameters,
+      'contour_5_axis parameters',
+      ['path', 'tool_diameter_mm', 'spindle_rpm', 'feed_mm_min'],
+      ['safe_z_mm'],
+    );
+    if (keys) return keys;
+    if (!Array.isArray(parameters.path) || parameters.path.length < 2 || parameters.path.length > MAX_CONTOUR_POINTS) {
+      return `contour_5_axis path must be a list of 2 to ${MAX_CONTOUR_POINTS} points.`;
+    }
+    const path: number[][] = [];
+    for (const [index, point] of parameters.path.entries()) {
+      const label = `contour_5_axis path[${index}]`;
+      if (!isPlainObject(point)) return `${label} must be a JSON object.`;
+      const pointKeys = keysProblem(point, label, ['x_mm', 'y_mm', 'z_mm', 'a_deg', 'c_deg']);
+      if (pointKeys) return pointKeys;
+      for (const axis of ['x_mm', 'y_mm', 'z_mm']) {
+        const problem = numberRangeProblem(point[axis], `${label}.${axis}`, -MAX_LINEAR_MM, MAX_LINEAR_MM);
+        if (problem) return problem;
+      }
+      const aProblem = numberRangeProblem(point.a_deg, `${label}.a_deg`, -180, 180);
+      if (aProblem) return aProblem;
+      const cProblem = numberRangeProblem(point.c_deg, `${label}.c_deg`, 0, 360);
+      if (cProblem) return cProblem;
+      path.push([
+        point.x_mm as number,
+        point.y_mm as number,
+        point.z_mm as number,
+        point.a_deg as number,
+        point.c_deg as number,
+      ]);
+    }
+    for (let index = 1; index < path.length; index += 1) {
+      if (path[index].every((value, axis) => Math.abs(value - path[index - 1][axis]) <= 1e-9)) {
+        return `contour_5_axis path must not repeat the same pose consecutively at index ${index}.`;
+      }
+    }
+    const toolProblem = positiveProblem(parameters.tool_diameter_mm, 'tool_diameter_mm');
+    if (toolProblem) return toolProblem;
+    const spindleProblem = positiveProblem(parameters.spindle_rpm, 'spindle_rpm', MAX_SPINDLE_RPM);
+    if (spindleProblem) return spindleProblem;
+    const feedProblem = positiveProblem(parameters.feed_mm_min, 'feed_mm_min', MAX_FEED);
+    if (feedProblem) return feedProblem;
+    const maxZ = Math.max(...path.map((point) => point[2]));
+    const safeValue = parameters.safe_z_mm === undefined ? Math.max(5, maxZ + 10) : parameters.safe_z_mm;
+    const safeProblem = positiveProblem(safeValue, 'safe_z_mm');
+    if (safeProblem) return safeProblem;
+    if ((safeValue as number) <= maxZ) {
+      return 'contour_5_axis safe_z_mm must be above the highest path z value.';
+    }
     return null;
   }
   const isFive = process === 'indexed_5_axis';
@@ -1041,7 +1235,7 @@ export function validateAdvancedCamInput(
   machine: unknown,
 ): string | null {
   if (!(ADVANCED_CAM_PROCESSES as readonly string[]).includes(process)) {
-    return 'Choose an advanced CAM process: turning, surface_3d, indexed_4_axis, or indexed_5_axis.';
+    return 'Choose an advanced CAM process: turning, surface_3d, indexed_4_axis, indexed_5_axis, or contour_5_axis.';
   }
   const parameterProblem = validateProcessParameters(process, processParameters);
   if (parameterProblem) return parameterProblem;
@@ -1052,7 +1246,13 @@ export function validateAdvancedCamInput(
   if ((params.spindle_rpm as number) > profile.max_spindle_rpm) {
     return `Process spindle_rpm must not exceed machine max_spindle_rpm ${profile.max_spindle_rpm}.`;
   }
-  if ((process === 'surface_3d' || process === 'indexed_4_axis' || process === 'indexed_5_axis')
+  if (process === 'turning') {
+    const effectiveFeed = (params.feed_mm_per_rev as number) * (params.spindle_rpm as number);
+    if (!Number.isFinite(effectiveFeed) || effectiveFeed > profile.max_feed_mm_min) {
+      return `Turning feed rate feed_mm_per_rev * spindle_rpm must not exceed machine max_feed_mm_min ${profile.max_feed_mm_min}.`;
+    }
+  }
+  if ((process === 'surface_3d' || process === 'indexed_4_axis' || process === 'indexed_5_axis' || process === 'contour_5_axis')
     && (params.feed_mm_min as number) > profile.max_feed_mm_min) {
     return `Process feed_mm_min must not exceed machine max_feed_mm_min ${profile.max_feed_mm_min}.`;
   }
@@ -1086,6 +1286,23 @@ export function validateAdvancedCamInput(
       }
       if (Math.abs(hole.c_deg as number) > profile.max_c_deg) {
         return `Indexed 5-axis hole C angle exceeds machine max_c_deg ${profile.max_c_deg}.`;
+      }
+    }
+  }
+  if (process === 'contour_5_axis') {
+    if (profile.axes !== 5) return 'Contour 5-axis CAM requires a machine profile with exactly 5 axes.';
+    if (profile.max_a_deg === undefined || profile.max_a_deg === null) {
+      return 'Contour 5-axis CAM requires a machine max_a_deg rotary limit.';
+    }
+    if (profile.max_c_deg === undefined || profile.max_c_deg === null) {
+      return 'Contour 5-axis CAM requires a machine max_c_deg rotary limit.';
+    }
+    for (const point of params.path as Array<Record<string, unknown>>) {
+      if (Math.abs(point.a_deg as number) > profile.max_a_deg) {
+        return `Contour 5-axis point A angle exceeds machine max_a_deg ${profile.max_a_deg}.`;
+      }
+      if (Math.abs(point.c_deg as number) > profile.max_c_deg) {
+        return `Contour 5-axis point C angle exceeds machine max_c_deg ${profile.max_c_deg}.`;
       }
     }
   }
@@ -1169,6 +1386,18 @@ export const SAMPLE_INDEXED_5_AXIS_PARAMETERS: Record<string, unknown> = {
   safe_z_mm: 15,
 };
 
+export const SAMPLE_CONTOUR_5_AXIS_PARAMETERS: Record<string, unknown> = {
+  path: [
+    { x_mm: -10, y_mm: 0, z_mm: 0, a_deg: 0, c_deg: 0 },
+    { x_mm: 0, y_mm: 5, z_mm: 2, a_deg: 15, c_deg: 30 },
+    { x_mm: 10, y_mm: 0, z_mm: 0, a_deg: 0, c_deg: 60 },
+  ],
+  tool_diameter_mm: 3,
+  spindle_rpm: 8000,
+  feed_mm_min: 600,
+  safe_z_mm: 15,
+};
+
 export const SAMPLE_MACHINE_PROFILES: Record<AdvancedCamProcess, MachineProfileInput> = {
   surface_3d: {
     name: 'bench-3axis',
@@ -1205,6 +1434,16 @@ export const SAMPLE_MACHINE_PROFILES: Record<AdvancedCamProcess, MachineProfileI
     max_a_deg: 120,
     max_c_deg: 360,
   },
+  contour_5_axis: {
+    name: 'bench-5axis-contour',
+    axes: 5,
+    max_travel_mm: { x: 200, y: 200, z: 100 },
+    max_feed_mm_min: 2000,
+    max_spindle_rpm: 12000,
+    supports_tool_change: false,
+    max_a_deg: 120,
+    max_c_deg: 360,
+  },
 };
 
 export const ADVANCED_TEMPLATE_SAMPLE_JSON: Record<AdvancedCadTemplate, string> = {
@@ -1218,6 +1457,7 @@ export const ADVANCED_PROCESS_SAMPLE_JSON: Record<AdvancedCamProcess, string> = 
   surface_3d: JSON.stringify(SAMPLE_SURFACE_PARAMETERS, null, 2),
   indexed_4_axis: JSON.stringify(SAMPLE_INDEXED_PARAMETERS, null, 2),
   indexed_5_axis: JSON.stringify(SAMPLE_INDEXED_5_AXIS_PARAMETERS, null, 2),
+  contour_5_axis: JSON.stringify(SAMPLE_CONTOUR_5_AXIS_PARAMETERS, null, 2),
 };
 
 export const ADVANCED_MACHINE_SAMPLE_JSON: Record<AdvancedCamProcess, string> = {
@@ -1225,6 +1465,7 @@ export const ADVANCED_MACHINE_SAMPLE_JSON: Record<AdvancedCamProcess, string> = 
   surface_3d: JSON.stringify(SAMPLE_MACHINE_PROFILES.surface_3d, null, 2),
   indexed_4_axis: JSON.stringify(SAMPLE_MACHINE_PROFILES.indexed_4_axis, null, 2),
   indexed_5_axis: JSON.stringify(SAMPLE_MACHINE_PROFILES.indexed_5_axis, null, 2),
+  contour_5_axis: JSON.stringify(SAMPLE_MACHINE_PROFILES.contour_5_axis, null, 2),
 };
 
 export function buildAdvancedCadJob(

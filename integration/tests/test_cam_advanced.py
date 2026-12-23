@@ -11,6 +11,8 @@ from aeroforge_integration.cam_advanced import (
     generate_advanced_cam,
     validate_gcode_against_machine,
     validate_machine_profile,
+    validate_process_machine,
+    validate_process_parameters,
 )
 
 VALIDATED = {"template": "flange-3d", "parameters": {"outer_diameter_m": 0.12}}
@@ -108,6 +110,28 @@ INDEXED5_PARAMETERS = {
     "safe_z_mm": 15.0,
 }
 INDEXED5_METADATA = INDEXED_METADATA
+CONTOUR5_PARAMETERS = {
+    "path": [
+        {"x_mm": 10.0, "y_mm": 10.0, "z_mm": -1.0, "a_deg": 0.0, "c_deg": 0.0},
+        {"x_mm": 20.0, "y_mm": 15.0, "z_mm": -2.0, "a_deg": 30.0, "c_deg": 45.0},
+        {"x_mm": 30.0, "y_mm": 10.0, "z_mm": -1.0, "a_deg": -30.0, "c_deg": 90.0},
+    ],
+    "tool_diameter_mm": 6.0,
+    "spindle_rpm": 9000.0,
+    "feed_mm_min": 600.0,
+    "safe_z_mm": 15.0,
+}
+CONTOUR5_METADATA = {
+    "schema": "aeroforge.geometry.v2",
+    "template": "flange-3d",
+    "dimension": 3,
+    "qa": {"passed": True},
+    "expected_bounds_m": {
+        "x": [0.005, 0.040],
+        "y": [0.005, 0.020],
+        "z": [-0.005, 0.0],
+    },
+}
 
 
 def machine(**overrides):
@@ -232,6 +256,140 @@ class GcodeMachineValidationTests(unittest.TestCase):
         self.assertTrue(result["passed"], result["violations"])
         self.assertEqual(result["violations"], [])
 
+    def test_valid_gcode_with_g2_g3_arcs_passes(self):
+        cases = [
+            "G2 X30.000 Y20.000 Z-2.000 I10.000 J0.000 F300.000",
+            "G3 X30.000 Y20.000 Z-2.000 R10.000 F300.000",
+            "G18 G2 X30.000 Z-2.000 I10.000 K0.000 F300.000",
+        ]
+        for arc_line in cases:
+            with self.subTest(arc_line=arc_line):
+                gcode = GOOD_GCODE.replace(
+                    "G1 X30.000 Y40.000 Z-2.000 F300.000", arc_line
+                )
+                result = validate_gcode_against_machine(gcode, machine())
+                self.assertTrue(result["passed"], result["violations"])
+                self.assertEqual(result["violations"], [])
+
+    def test_g2_g3_arc_offset_cannot_hide_overtravel(self):
+        gcode = """%
+G21
+G90
+G94
+G17
+S10000 M3
+G0 Z0.000
+G0 X0.000 Y0.000
+G2 X1.000 Y0.000 I100.000 J0.000 F300.000
+G0 Z5.000
+M5
+M30
+%
+"""
+        result = validate_gcode_against_machine(
+            gcode,
+            machine(max_travel_mm={"x": 50.0, "y": 50.0, "z": 50.0}),
+        )
+        self.assertFalse(result["passed"])
+        self.assertRegex(
+            "\n".join(result["violations"]),
+            "G2/G3 arc extents on X axis exceed travel limit",
+        )
+
+        no_prior = """%
+G21
+G90
+G94
+G17
+S10000 M3
+G2 X10.000 Y0.000 I5.000 J0.000 F300.000
+M30
+%
+"""
+        missing = validate_gcode_against_machine(no_prior, machine())
+        self.assertFalse(missing["passed"])
+        self.assertRegex(
+            "\n".join(missing["violations"]),
+            "cannot be checked without prior X/Y position",
+        )
+
+    def test_g95_feed_is_checked_against_mm_per_min_limit(self):
+        g95_good = """%
+G21
+G90
+G95
+S2000.000 M3
+G0 X50.000 Z10.000
+G1 X20.000 Z-10.000 F0.200
+M5
+M30
+%
+"""
+        lathe = machine(
+            name="test-lathe",
+            axes=3,
+            max_feed_mm_min=1000.0,
+            max_spindle_rpm=4000.0,
+        )
+        good = validate_gcode_against_machine(g95_good, lathe)
+        self.assertTrue(good["passed"], good["violations"])
+
+        too_fast = validate_gcode_against_machine(
+            g95_good.replace("F0.200", "F5.000"), lathe
+        )
+        self.assertFalse(too_fast["passed"])
+        self.assertRegex(
+            "\n".join(too_fast["violations"]),
+            "G95 feed F5.000 at S2000.000.*exceeds max_feed_mm_min",
+        )
+
+        no_spindle = """%
+G21
+G90
+G95
+G1 X20.000 Z-10.000 F0.200
+M30
+%
+"""
+        missing = validate_gcode_against_machine(no_spindle, lathe)
+        self.assertFalse(missing["passed"])
+        self.assertRegex(
+            "\n".join(missing["violations"]),
+            "G95 feed.*requires a positive spindle speed",
+        )
+
+    def test_malformed_g2_g3_arcs_fail_closed(self):
+        cases = [
+            (
+                "G2 X30.000 Y40.000 Z-2.000 F300.000",
+                "requires I, J, K, or R",
+            ),
+            (
+                "G2 X30.000 Y40.000 Z-2.000 I5.000 R5.000 F300.000",
+                "cannot use both R and I/J/K",
+            ),
+            (
+                "G3 X30.000 Y40.000 Z-2.000 R0.000 F300.000",
+                "must not be zero",
+            ),
+            (
+                "G1 X30.000 Y40.000 Z-2.000 I5.000 F300.000",
+                "require G2 or G3",
+            ),
+            (
+                "G2 X30.000 Y40.000 Z-2.000 I5.000 I6.000 F300.000",
+                "duplicate I arc word",
+            ),
+        ]
+        for arc_line, expected in cases:
+            with self.subTest(expected=expected):
+                gcode = GOOD_GCODE.replace(
+                    "G1 X30.000 Y40.000 Z-2.000 F300.000", arc_line
+                )
+                result = validate_gcode_against_machine(gcode, machine())
+                self.assertFalse(result["passed"])
+                self.assertRegex("\n".join(result["violations"]), expected)
+
     def test_gcode_violations_are_reported(self):
         cases = [
             (GOOD_GCODE.replace("X10.000", "X150.000"), machine(), "exceeds travel limit"),
@@ -280,7 +438,7 @@ class GcodeMachineValidationTests(unittest.TestCase):
             (GOOD_GCODE.replace("F300.000", "F0.000", 1), machine(), "must be positive"),
             (GOOD_GCODE.replace("S10000", "S-1"), machine(), "must not be negative"),
             (GOOD_GCODE.replace("G0 X10.000 Y20.000", "G0 X10.000 X20.000"), machine(), "duplicate X"),
-            (GOOD_GCODE.replace("G1 Z-2.000", "G2 Z-2.000"), machine(), "unsupported G2"),
+            (GOOD_GCODE.replace("G1 Z-2.000", "G2 Z-2.000"), machine(), "requires I, J, K, or R"),
             (GOOD_GCODE.replace("G1 Z-2.000", "G1 Xnan"), machine(), "malformed|non-finite"),
             (GOOD_GCODE.replace("G0 X10.000 Y20.000", "G0 Q10.000"), machine(), "unsupported axis or token"),
             (GOOD_GCODE.replace("%\nG21", "G21", 1), machine(), "missing leading %"),
@@ -550,6 +708,411 @@ class AdvancedCamGenerationTests(unittest.TestCase):
             " ".join(a_plan["machine_validation"]["violations"]),
         )
 
+    def test_contour_5_axis_plan_writes_interpolated_gcode_and_checks(self):
+        outdir = self.tmp / "contour-5axis"
+        profile = machine(
+            name="test-5axis",
+            axes=5,
+            max_a_deg=90.0,
+            max_c_deg=180.0,
+            max_spindle_rpm=12000.0,
+            max_feed_mm_min=1000.0,
+        )
+        plan = generate_advanced_cam(
+            VALIDATED,
+            CONTOUR5_METADATA,
+            outdir,
+            stem="blade",
+            process="contour_5_axis",
+            parameters=CONTOUR5_PARAMETERS,
+            machine=profile,
+        )
+        self.assertTrue(plan["passed"], plan["checks"])
+        self.assertEqual(plan["process"], "cnc_milling_5_axis_contour")
+        self.assertEqual(plan["process_id"], "contour_5_axis")
+        operation = plan["operations"][0]
+        self.assertEqual(operation["id"], "contour_5_axis")
+        self.assertEqual(operation["type"], "contour_5_axis")
+        self.assertEqual(len(operation["points"]), 3)
+        self.assertEqual(
+            operation["points"][0],
+            {"x_mm": 10.0, "y_mm": 10.0, "z_mm": -1.0, "a_deg": 0.0, "c_deg": 0.0},
+        )
+        self.assertEqual(operation["points"][1]["a_deg"], 30.0)
+        self.assertEqual(operation["points"][2]["c_deg"], 90.0)
+        self.assertGreater(operation["cut_length_mm"], 0.0)
+        self.assertEqual(plan["tools"][0]["type"], "ball_end_mill")
+        self.assertEqual(plan["tools"][0]["diameter_mm"], 6.0)
+        self.assertEqual(plan["settings"]["safe_z_mm"], 15.0)
+        self.assertTrue(plan["checks"]["five_axis_machine_available"])
+        self.assertTrue(plan["checks"]["angles_within_rotary_limits"])
+        self.assertTrue(plan["checks"]["geometry_matches_request"])
+        self.assertTrue(plan["checks"]["toolpath_in_bounds"])
+        self.assertTrue(plan["checks"]["machine_validation"])
+        gcode_path = outdir / "blade.gcode"
+        gcode = gcode_path.read_text(encoding="utf-8")
+        self.assertIn("(PROCESS: cnc_milling_5_axis_contour)", gcode)
+        self.assertIn("G0 X10.000 Y10.000 A0.000 C0.000", gcode)
+        self.assertIn("G1 Z-1.000 F600.000", gcode)
+        self.assertIn(
+            "G1 X20.000 Y15.000 Z-2.000 A30.000 C45.000 F600.000", gcode
+        )
+        self.assertIn(
+            "G1 X30.000 Y10.000 Z-1.000 A-30.000 C90.000 F600.000", gcode
+        )
+        self.assertTrue(gcode.rstrip().endswith("M30\n%"))
+        self.assertEqual(
+            plan["gcode"]["sha256"], hashlib.sha256(gcode_path.read_bytes()).hexdigest()
+        )
+
+    def test_contour_5_axis_requires_five_axis_machine_and_rotary_limits(self):
+        parameters = validate_process_parameters("contour_5_axis", CONTOUR5_PARAMETERS)
+        self.assertEqual(len(parameters["path"]), 3)
+        for name, profile, expected in [
+            (
+                "four-axis",
+                validate_machine_profile(
+                    machine(axes=4, max_a_deg=180.0, max_c_deg=180.0)
+                ),
+                "exactly 5 axes",
+            ),
+            (
+                "missing-c-limit",
+                validate_machine_profile(machine(axes=5, max_a_deg=180.0)),
+                "max_a_deg and max_c_deg",
+            ),
+            (
+                "missing-a-limit",
+                validate_machine_profile(machine(axes=5, max_c_deg=180.0)),
+                "max_a_deg and max_c_deg",
+            ),
+        ]:
+            with self.subTest(case=name):
+                with self.assertRaisesRegex(ValueError, expected):
+                    validate_process_machine("contour_5_axis", parameters, profile)
+                outdir = self.tmp / f"contour-{name}"
+                with self.assertRaisesRegex(ValueError, expected):
+                    generate_advanced_cam(
+                        VALIDATED,
+                        CONTOUR5_METADATA,
+                        outdir,
+                        stem="blade",
+                        process="contour_5_axis",
+                        parameters=CONTOUR5_PARAMETERS,
+                        machine=profile,
+                    )
+                self.assertFalse((outdir / "blade.gcode").exists())
+                self.assertFalse((outdir / "cam-plan.json").exists())
+
+        a_limited = validate_machine_profile(
+            machine(axes=5, max_a_deg=20.0, max_c_deg=180.0)
+        )
+        with self.assertRaisesRegex(ValueError, "A angle exceeds"):
+            validate_process_machine("contour_5_axis", parameters, a_limited)
+        c_limited = validate_machine_profile(
+            machine(axes=5, max_a_deg=180.0, max_c_deg=45.0)
+        )
+        with self.assertRaisesRegex(ValueError, "C angle exceeds"):
+            validate_process_machine("contour_5_axis", parameters, c_limited)
+
+        outdir = self.tmp / "contour-rotary-limit"
+        with self.assertRaisesRegex(ValueError, "CAM checks failed"):
+            generate_advanced_cam(
+                VALIDATED,
+                CONTOUR5_METADATA,
+                outdir,
+                stem="blade",
+                process="contour_5_axis",
+                parameters=CONTOUR5_PARAMETERS,
+                machine=machine(
+                    axes=5,
+                    max_a_deg=180.0,
+                    max_c_deg=45.0,
+                    max_spindle_rpm=12000.0,
+                    max_feed_mm_min=1000.0,
+                ),
+            )
+        plan = json.loads((outdir / "cam-plan.json").read_text(encoding="utf-8"))
+        self.assertFalse(plan["passed"])
+        self.assertFalse(plan["checks"]["angles_within_rotary_limits"])
+        self.assertFalse(plan["checks"]["machine_validation"])
+        self.assertIn(
+            "C90.000 exceeds rotary limit",
+            " ".join(plan["machine_validation"]["violations"]),
+        )
+
+    def test_contour_5_axis_uses_bounds_containment(self):
+        larger = {
+            **CONTOUR5_METADATA,
+            "expected_bounds_m": {
+                "x": [0.0, 0.050],
+                "y": [0.0, 0.030],
+                "z": [-0.010, 0.0],
+            },
+        }
+        plan = generate_advanced_cam(
+            VALIDATED,
+            larger,
+            self.tmp / "contour-containment",
+            stem="blade",
+            process="contour_5_axis",
+            parameters=CONTOUR5_PARAMETERS,
+            machine=machine(
+                axes=5,
+                max_a_deg=90.0,
+                max_c_deg=180.0,
+                max_spindle_rpm=12000.0,
+                max_feed_mm_min=1000.0,
+            ),
+        )
+        self.assertTrue(plan["passed"], plan["checks"])
+        self.assertTrue(plan["checks"]["geometry_matches_request"])
+        self.assertTrue(plan["checks"]["toolpath_in_bounds"])
+
+        too_small = {
+            **CONTOUR5_METADATA,
+            "expected_bounds_m": {
+                "x": [0.010, 0.020],
+                "y": [0.005, 0.020],
+                "z": [-0.005, 0.0],
+            },
+        }
+        outdir = self.tmp / "contour-outside"
+        with self.assertRaisesRegex(ValueError, "CAM checks failed"):
+            generate_advanced_cam(
+                VALIDATED,
+                too_small,
+                outdir,
+                stem="blade",
+                process="contour_5_axis",
+                parameters=CONTOUR5_PARAMETERS,
+                machine=machine(
+                    axes=5,
+                    max_a_deg=90.0,
+                    max_c_deg=180.0,
+                    max_spindle_rpm=12000.0,
+                    max_feed_mm_min=1000.0,
+                ),
+            )
+        plan = json.loads((outdir / "cam-plan.json").read_text(encoding="utf-8"))
+        self.assertFalse(plan["passed"])
+        self.assertFalse(plan["checks"]["geometry_matches_request"])
+        self.assertFalse(plan["checks"]["toolpath_in_bounds"])
+
+    def test_contour_5_axis_negative_z_defaults_to_positive_safe_z(self):
+        parameters = {
+            **CONTOUR5_PARAMETERS,
+            "path": [
+                {**CONTOUR5_PARAMETERS["path"][0], "z_mm": -50.0},
+                {**CONTOUR5_PARAMETERS["path"][1], "z_mm": -60.0},
+            ],
+        }
+        parameters.pop("safe_z_mm", None)
+        validated = validate_process_parameters("contour_5_axis", parameters)
+        self.assertGreaterEqual(validated["safe_z_mm"], 5.0)
+        self.assertGreater(validated["safe_z_mm"], -50.0)
+        self.assertRegex(str(validated["safe_z_mm"]), r"^-?\d")
+        self.assertGreaterEqual(float(validated["safe_z_mm"]), 5.0)
+
+    def test_contour_5_axis_invalid_parameters_fail_closed(self):
+        repeated_pose = {
+            **CONTOUR5_PARAMETERS,
+            "path": [
+                CONTOUR5_PARAMETERS["path"][0],
+                CONTOUR5_PARAMETERS["path"][0],
+            ],
+        }
+        too_high_a = {
+            **CONTOUR5_PARAMETERS,
+            "path": [
+                CONTOUR5_PARAMETERS["path"][0],
+                {**CONTOUR5_PARAMETERS["path"][1], "a_deg": 181.0},
+            ],
+        }
+        cases = [
+            ("one-point", {**CONTOUR5_PARAMETERS, "path": CONTOUR5_PARAMETERS["path"][:1]}, "2 to 500"),
+            ("repeated-pose", repeated_pose, "repeated consecutive poses"),
+            ("a-range", too_high_a, "a_deg"),
+            (
+                "safe-z-below-path",
+                {
+                    **CONTOUR5_PARAMETERS,
+                    "safe_z_mm": 3.0,
+                    "path": [
+                        CONTOUR5_PARAMETERS["path"][0],
+                        {**CONTOUR5_PARAMETERS["path"][1], "z_mm": 5.0},
+                    ],
+                },
+                "above the highest path z",
+            ),
+            (
+                "safe-z-nonpositive",
+                {**CONTOUR5_PARAMETERS, "safe_z_mm": -1.0},
+                "must be > 0",
+            ),
+            (
+                "missing-path-field",
+                {
+                    **CONTOUR5_PARAMETERS,
+                    "path": [
+                        CONTOUR5_PARAMETERS["path"][0],
+                        {"x_mm": 20.0, "y_mm": 15.0, "z_mm": -2.0, "a_deg": 30.0},
+                    ],
+                },
+                "missing required fields",
+            ),
+            ("extra-field", {**CONTOUR5_PARAMETERS, "extra": True}, "unexpected fields"),
+            ("tool", {**CONTOUR5_PARAMETERS, "tool_diameter_mm": 0.0}, "tool_diameter_mm"),
+            ("nan", {**CONTOUR5_PARAMETERS, "feed_mm_min": float("nan")}, "finite"),
+        ]
+        for name, parameters, expected in cases:
+            with self.subTest(case=name):
+                outdir = self.tmp / f"contour-bad-{name}"
+                with self.assertRaisesRegex(ValueError, expected):
+                    generate_advanced_cam(
+                        VALIDATED,
+                        CONTOUR5_METADATA,
+                        outdir,
+                        stem="blade",
+                        process="contour_5_axis",
+                        parameters=parameters,
+                        machine=machine(
+                            axes=5,
+                            max_a_deg=180.0,
+                            max_c_deg=180.0,
+                            max_spindle_rpm=12000.0,
+                            max_feed_mm_min=1000.0,
+                        ),
+                    )
+                self.assertFalse((outdir / "blade.gcode").exists())
+                self.assertFalse((outdir / "cam-plan.json").exists())
+
+    def test_contour_5_axis_generation_is_deterministic(self):
+        first = self.tmp / "contour-first"
+        second = self.tmp / "contour-second"
+        profile = machine(
+            axes=5,
+            max_a_deg=90.0,
+            max_c_deg=180.0,
+            max_spindle_rpm=12000.0,
+            max_feed_mm_min=1000.0,
+        )
+        for outdir in (first, second):
+            generate_advanced_cam(
+                VALIDATED,
+                CONTOUR5_METADATA,
+                outdir,
+                stem="blade",
+                process="contour_5_axis",
+                parameters=CONTOUR5_PARAMETERS,
+                machine=profile,
+            )
+        self.assertEqual(
+            (first / "blade.gcode").read_bytes(),
+            (second / "blade.gcode").read_bytes(),
+        )
+        self.assertEqual(
+            (first / "cam-plan.json").read_bytes(),
+            (second / "cam-plan.json").read_bytes(),
+        )
+
+    def test_turning_finish_allowance_controls_roughing_target(self):
+        parameters = {**TURNING_PARAMETERS, "finish_allowance_mm": 2.0}
+        outdir = self.tmp / "turning-allowance"
+        plan = generate_advanced_cam(
+            VALIDATED,
+            TURNING_METADATA,
+            outdir,
+            stem="shaft",
+            process="turning",
+            parameters=parameters,
+            machine=machine(
+                name="test-lathe",
+                axes=3,
+                max_feed_mm_min=1000.0,
+                max_spindle_rpm=4000.0,
+            ),
+        )
+        self.assertTrue(plan["passed"], plan["checks"])
+        self.assertEqual(plan["settings"]["finish_allowance_mm"], 2.0)
+        self.assertEqual(plan["settings"]["rough_target_diameter_mm"], 32.0)
+        rough = [
+            path_pass["x_mm"]
+            for path_pass in plan["operations"][0]["passes"]
+            if path_pass["kind"] == "rough"
+        ]
+        self.assertEqual(rough, [35.0, 32.0])
+        finish = [
+            path_pass
+            for path_pass in plan["operations"][0]["passes"]
+            if path_pass["kind"] == "finish"
+        ]
+        self.assertEqual(finish[0]["points_mm"][0][0], 20.0)
+        self.assertTrue(plan["checks"]["finish_allowance_valid"])
+        self.assertTrue(plan["checks"]["machine_validation"])
+
+        for name, bad_value, expected in [
+            ("negative", -1.0, "must be >= 0"),
+            ("too-large", 25.0, "must be <= 20"),
+            ("leaves-no-stock", 10.0, "leaves no stock"),
+        ]:
+            with self.subTest(case=name):
+                with self.assertRaisesRegex(ValueError, expected):
+                    generate_advanced_cam(
+                        VALIDATED,
+                        TURNING_METADATA,
+                        self.tmp / f"turning-bad-{name}",
+                        stem="shaft",
+                        process="turning",
+                        parameters={**TURNING_PARAMETERS, "finish_allowance_mm": bad_value},
+                    )
+
+    def test_surface_direction_and_tool_type_are_honored(self):
+        parameters = {
+            **SURFACE_PARAMETERS,
+            "direction": "y",
+            "tool_type": "ball_end_mill",
+        }
+        outdir = self.tmp / "surface-y"
+        plan = generate_advanced_cam(
+            VALIDATED,
+            SURFACE_METADATA,
+            outdir,
+            stem="panel",
+            process="surface_3d",
+            parameters=parameters,
+            machine=machine(max_spindle_rpm=10000.0),
+        )
+        self.assertTrue(plan["passed"], plan["checks"])
+        self.assertEqual(plan["settings"]["direction"], "y")
+        self.assertEqual(plan["settings"]["tool_type"], "ball_end_mill")
+        self.assertEqual(plan["tools"][0]["type"], "ball_end_mill")
+        self.assertEqual(plan["operations"][0]["direction"], "y")
+        self.assertEqual(plan["operations"][0]["tool_type"], "ball_end_mill")
+        passes = plan["operations"][0]["passes"]
+        self.assertEqual(len(passes), 11)
+        self.assertEqual(len(passes[0]["points_mm"]), 6)
+        self.assertEqual(passes[0]["points_mm"][0], [0.0, 0.0, 0.0])
+        self.assertEqual(passes[1]["points_mm"][0], [2.0, 10.0, 0.2])
+        self.assertTrue(plan["checks"]["scan_direction_valid"])
+        self.assertTrue(plan["checks"]["tool_type_valid"])
+
+        for name, overrides, expected in [
+            ("direction", {"direction": "z"}, "direction"),
+            ("tool-type", {"tool_type": "laser"}, "tool_type"),
+        ]:
+            with self.subTest(case=name):
+                with self.assertRaisesRegex(ValueError, expected):
+                    generate_advanced_cam(
+                        VALIDATED,
+                        SURFACE_METADATA,
+                        self.tmp / f"surface-bad-{name}",
+                        stem="panel",
+                        process="surface_3d",
+                        parameters={**SURFACE_PARAMETERS, **overrides},
+                        machine=machine(max_spindle_rpm=10000.0),
+                    )
+
     def test_generation_is_deterministic(self):
         first = self.tmp / "first"
         second = self.tmp / "second"
@@ -613,6 +1176,89 @@ class AdvancedCamGenerationTests(unittest.TestCase):
                 process="surface_3d",
                 parameters=ragged,
             )
+
+    def test_turning_feed_rate_uses_mm_per_min_limit(self):
+        parameters = validate_process_parameters("turning", TURNING_PARAMETERS)
+        valid_profile = validate_machine_profile(
+            machine(
+                name="test-lathe",
+                axes=3,
+                max_feed_mm_min=1000.0,
+                max_spindle_rpm=4000.0,
+            )
+        )
+        validate_process_machine("turning", parameters, valid_profile)
+
+        too_fast_parameters = validate_process_parameters(
+            "turning", {**TURNING_PARAMETERS, "feed_mm_per_rev": 1000.0}
+        )
+        tight_profile = validate_machine_profile(
+            machine(
+                name="test-lathe",
+                axes=3,
+                max_feed_mm_min=2000.0,
+                max_spindle_rpm=4000.0,
+            )
+        )
+        with self.assertRaisesRegex(
+            ValueError, "feed_mm_per_rev \\* spindle_rpm must not exceed machine max_feed_mm_min"
+        ):
+            validate_process_machine("turning", too_fast_parameters, tight_profile)
+
+        outdir = self.tmp / "turning-feed-limit"
+        with self.assertRaisesRegex(ValueError, "CAM checks failed"):
+            generate_advanced_cam(
+                VALIDATED,
+                TURNING_METADATA,
+                outdir,
+                stem="shaft",
+                process="turning",
+                parameters={**TURNING_PARAMETERS, "feed_mm_per_rev": 1000.0},
+                machine=machine(
+                    name="test-lathe",
+                    axes=3,
+                    max_feed_mm_min=2000.0,
+                    max_spindle_rpm=4000.0,
+                ),
+            )
+        plan = json.loads((outdir / "cam-plan.json").read_text(encoding="utf-8"))
+        self.assertFalse(plan["passed"])
+        self.assertFalse(plan["checks"]["machine_validation"])
+        self.assertRegex(
+            " ".join(plan["machine_validation"]["violations"]),
+            "G95 feed.*exceeds max_feed_mm_min",
+        )
+
+    def test_validation_failure_removes_stale_artifacts(self):
+        outdir = self.tmp / "stale-validation"
+        outdir.mkdir()
+        (outdir / "panel.gcode").write_text("stale", encoding="utf-8")
+        (outdir / "cam-plan.json").write_text('{"passed": true}', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "3-D geometry metadata"):
+            generate_advanced_cam(
+                VALIDATED,
+                {**SURFACE_METADATA, "dimension": 2},
+                outdir,
+                stem="panel",
+                process="surface_3d",
+                parameters=SURFACE_PARAMETERS,
+            )
+        self.assertFalse((outdir / "panel.gcode").exists())
+        self.assertFalse((outdir / "cam-plan.json").exists())
+
+        (outdir / "panel.gcode").write_text("stale", encoding="utf-8")
+        (outdir / "cam-plan.json").write_text('{"passed": true}', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "process must be one of"):
+            generate_advanced_cam(
+                VALIDATED,
+                SURFACE_METADATA,
+                outdir,
+                stem="panel",
+                process="bogus_process",
+                parameters=SURFACE_PARAMETERS,
+            )
+        self.assertFalse((outdir / "panel.gcode").exists())
+        self.assertFalse((outdir / "cam-plan.json").exists())
 
     def test_invalid_turning_parameters_fail_closed(self):
         bad_profiles = [

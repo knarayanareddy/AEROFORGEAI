@@ -21,48 +21,63 @@ The limits below are part of the decision.
 ### General 3-D CAD templates
 
 - `general-3d`: validated JSON feature tree with 1–24 ordered features.
-  Supports box, cylinder, sphere, cone, and extrude primitives; revolve
-  (polygon `[radius_m, axial_m]` profile and `angle_deg` around local Z);
-  sweep (3-D polyline `path_m` with a circle, rectangle, or polygon profile
-  and `right`/`transformed` transition); loft (2–8 circle/rectangle/polygon
-  sections at distinct `z_m` values, optional `ruled`); `mirror` across
-  `xy`, `xz`, or `yz` with optional `keep_original`; `linear_pattern` along
-  a normalized direction; `circular_pattern` around local X, Y, or Z with
-  optional partial angle; optional translate/rotate on base features;
-  fillet and chamfer; shell with inward `thickness_m` and optional
-  `open_face` (`top` default, `bottom`, `front`, `back`, `left`, `right`, or
-  `none`); boolean union/cut/intersect with an inline base tool; and
+  Supports box, cylinder, sphere, cone, torus (`major_radius_m > minor_radius_m`),
+  and extrude primitives; revolve (polygon `[radius_m, axial_m]` profile and
+  `angle_deg` around local Z); sweep (3-D polyline `path_m` with a circle,
+  rectangle, or polygon profile and `right`/`transformed` transition); loft
+  (2–8 circle/rectangle/polygon sections at distinct `z_m` values, optional
+  `ruled`); `hole` (`diameter_m`, `position_m`, `axis` x/y/z default z,
+  `direction` positive/negative default negative, `depth_m` or `through=true`);
+  `mirror` across `xy`, `xz`, or `yz` with optional `keep_original`;
+  `linear_pattern` along a normalized direction; `circular_pattern` around
+  local X, Y, or Z with optional partial angle; optional translate/rotate on
+  base features; fillet and chamfer; shell with inward `thickness_m` and
+  optional `open_face` (`top` default, `bottom`, `front`, `back`, `left`,
+  `right`, or `none`); boolean union/cut/intersect with an inline base tool; and
   translate/rotate transforms on the current solid. Rejects unknown
   fields/types, non-finite values, bad ranges, invalid/self-intersecting
   profiles, repeated sweep points, duplicate loft heights, non-intersecting
-  cuts, and empty or zero-volume solids.
+  cuts/holes, and empty or zero-volume solids.
 - `step-import-3d`: strict base64 STEP upload up to 2,000,000 decoded bytes
   with an ISO-10303-21 header check, imported through CadQuery. Does not accept
   external file paths. Records `STEP_IMPORTED` provenance and redacts base64
-  from geometry metadata.
+  from both `faces.json` and the published `manifest.json`.
 - `assembly-3d`: 2–12 uniquely named components built from the same feature
   language, optionally translated/rotated, combined into a multi-solid
-  compound, with an optional assembly `name`. Records
+  compound, with an optional assembly `name` and optional `mates`. Mates are
+  `coincident` or `distance` constraints between named components using
+  `component_point_m`/`target_point_m`, with `axis` and `offset_m` for
+  `distance`; unknown references, self-mates, and dependency cycles fail closed.
+  Deterministic topological resolution adjusts component translations only
+  (rotations are preserved; there are no angle/rotation mates). Records
   `CADQUERY_ASSEMBLY_GENERATED` and writes an `assembly` metadata object in
-  `faces.json` with the assembly name, overall `bounds_m` and `solid_count`,
-  and per-component `name`, `translation_m`, `rotation_deg`, `solid_count`,
-  and `bounds_m`. This is placement metadata, not named mates or constraints.
-- Stems: `model`, `imported`, `assembly`. STEP QA now checks expected solid
-  count; faces are tagged `body`; tag-driven Gmsh meshing supports multi-volume
-  compounds.
+  `faces.json` with the assembly name, resolved mates, overall `bounds_m` and
+  `solid_count`, and per-component final `name`, `translation_m`,
+  `rotation_deg`, `solid_count`, and `bounds_m`.
+- STEP export declares `SI_UNIT($,.METRE.)` while numeric coordinates remain
+  metres; exact-fit re-import QA uses metre cascade units. Stems: `model`,
+  `imported`, `assembly`. STEP QA checks expected solid count and finite
+  metadata; faces are tagged `body`; tag-driven Gmsh meshing requires
+  `metadata.qa.passed == true` and scales the millimetre STEP import back to
+  metres for multi-volume compounds.
 
 ### Engineering drawings
 
 - Every 3-D job generates `drawing.svg`, `drawing.dxf`, `drawing.pdf`, and
   `drawing.json` from its STEP using OpenCASCADE hidden-line projection.
-- Views: front, top, right, and isometric on an A3 or A4 landscape sheet
-  with border and title block. An optional request `drawing` object sets
-  `title`, `drawing_number`, `revision`, `material`, and `sheet_size`
-  (`A3`/`A4`); defaults remain `AEROFORGE <TEMPLATE>`, `AF-<TEMPLATE>`,
-  revision `A`, material `NOT SPECIFIED`, and `A3`. Unknown or invalid fields
-  fail closed. DXF is R2018 with layers `OUTLINE`, `HIDDEN`, `DIM`, `TITLE`,
-  `BORDER` and native ezdxf `DIMENSION` entities. PDF is a deterministic vector
-  sheet with no new dependency.
+- Views: front, top, right, and isometric on an A0–A4 landscape sheet with
+  border and title block. An optional request `drawing` object sets `title`,
+  `drawing_number`, `revision`, `material`, and `sheet_size` (`A0`–`A4`);
+  defaults remain `AEROFORGE <TEMPLATE>`, `AF-<TEMPLATE>`, revision `A`, material
+  `NOT SPECIFIED`, and `A3`. Unknown or invalid fields fail closed. STEP
+  length units are parsed from the file declaration and imported to millimetres
+  fail-closed; the old model-size span heuristic was removed. DXF is R2018 with
+  layers `OUTLINE`, `HIDDEN`, `DIM`, `TITLE`, `BORDER`, six native linear
+  `DIMENSION` entities on the front/top/right views, and a paper-space `Sheet`
+  layout with page setup and full-sheet viewport. PDF is a deterministic vector
+  sheet with Info metadata and no new dependency. Failed rendering or failed
+  configured DWG conversion removes all drawing outputs (SVG, DXF, PDF, DWG,
+  and JSON).
 - DWG is optional and delegated to an operator-installed, licensed external
   converter selected through `AEROFORGE_DWG_CONVERTER`: ODA File Converter
   (proprietary; commercial use needs an ODA licence and the binary is not
@@ -78,30 +93,47 @@ The limits below are part of the decision.
 
 ### Advanced CAM and machine validation
 
-- `general-3d`, `step-import-3d`, and `assembly-3d` require `cam.process`
-  (`turning`, `surface_3d`, `indexed_4_axis`, or `indexed_5_axis`),
-  `cam.process_parameters`, and a `cam.machine` profile.
-  - `turning`: 2-axis lathe profile with roughing and finish passes.
-  - `surface_3d`: 3-axis heightfield raster finish with bilinear sampling.
+- `general-3d`, `step-import-3d`, and `assembly-3d` require explicit
+  `cam.process`, `cam.process_parameters`, and a `cam.machine` profile early in
+  the request contract. Processes are `turning`, `surface_3d`, `indexed_4_axis`,
+  `indexed_5_axis`, and `contour_5_axis`.
+  - `turning`: 2-axis lathe profile with roughing and finish passes and optional
+    `finish_allowance_mm`.
+  - `surface_3d`: 3-axis heightfield raster finish with bilinear sampling,
+    optional `direction` (`x`/`y`) and `tool_type` (`end_mill`,
+    `ball_end_mill`, `bull_end_mill`).
   - `indexed_4_axis`: indexed 4-axis drilling.
   - `indexed_5_axis`: indexed 5-axis A/C drilling with `a_deg`/`c_deg` hole
-    positions and safe-Z retracts (not simultaneous five-axis contouring).
+    positions and safe-Z retracts.
+  - `contour_5_axis`: simultaneous linear 5-axis A/C contour path (2–500 points)
+    with a ball-end mill, 5-axis machine/rotary limits, and containment bounds
+    checks; no kinematic singularity or collision simulation.
 - Fixed templates keep 2.5-D milling and can optionally validate their G-code
-  against a machine profile.
+  against a machine profile. Single-tool plans omit `T/M6` so no-ATC machines
+  validate them; multi-tool plans still require `supports_tool_change`.
 - Machine profiles declare axes (3–5), travel, optional `max_a_deg` and
   `max_c_deg` rotary limits, feed, spindle, and tool-change support. Rendered
-  G-code is checked against the declared limits, including A/C rotary words.
-  `indexed_5_axis` requires exactly 5 axes and both rotary limits. Toolpath
-  bounds are checked against CAD metadata bounds.
-  Machine validation is not collision simulation, machine certification, or
-  physical validation.
+  G-code is checked against the declared limits, including A/C rotary words,
+  G95 turning feed (`feed_mm_per_rev * spindle_rpm <= max_feed_mm_min`), current
+  spindle state, and G2/G3 arcs (`I/J/K/R`, plane/prior position, conservative
+  full-circle travel extents). `indexed_5_axis` and `contour_5_axis` require
+  exactly 5 axes and both rotary limits. Stale G-code/CAM plans are removed
+  before failed rebuilds when the stem is safe. If fixed-template machine
+  validation fails, a `passed: false` plan may be written for audit, but the job
+  fails closed and publishes no manifest. Machine validation is not collision
+  simulation, machine certification, or physical validation.
 
 ### Browser UI and audit fixes
 
-- CAD Job panel exposes all six templates; JSON feature-tree/assembly input;
-  STEP file upload or base64; drawing title-block and A3/A4 inputs; and
-  advanced CAM process, process-parameters, and machine JSON inputs, including
-  indexed 5-axis. Drawing artifacts appear in the generic manifest list.
+- CAD Job panel exposes all six templates; JSON feature-tree/assembly input
+  (including torus/hole and optional assembly mates); STEP file upload or
+  base64 with an upload generation token so stale file reads are ignored;
+  drawing title-block and A0–A4 inputs; and advanced CAM process,
+  process-parameters, and machine JSON inputs, including indexed 5-axis and
+  contour 5-axis. Client validators mirror torus/hole, assembly mates, A0–A4,
+  contour_5_axis, turning `finish_allowance_mm`, surface `direction`/`tool_type`,
+  and the early explicit-CAM requirement for general templates. Drawing
+  artifacts appear in the generic manifest list.
 - Geometry selects the actual STL artifact (`flange.stl`, `part.stl`,
   `model.stl`, `imported.stl`, `assembly.stl`) instead of hard-coding `part.stl`.
 - Browser CAM checks tool type for each operation, honors profile target
@@ -111,7 +143,11 @@ The limits below are part of the decision.
   plans because GRBL cannot automatically change tools.
 - Browser DXF export/import was rewritten to emit structurally valid R2000
   DXF with native aligned `DIMENSION` entities, dimension blocks, tables,
-  handles, and safer import validation. Imported dimensions round-trip.
+  handles, and safer import validation. Imported dimensions round-trip. DXF
+  import parses `$INSUNITS` and converts to millimetres (unitless=mm;
+  inch/feet/mm/cm/m supported; unsupported values fail closed) and converts
+  both `LWPOLYLINE` bulges and old-style `POLYLINE`/`VERTEX` bulges to `ARC`
+  entities.
 
 ## Independence and license boundary
 
@@ -126,28 +162,64 @@ license decision and notice review.
 The following are **not** implemented or not yet proven and must not be claimed
 as complete:
 
-- Associative feature trees, editable sketches driving solids, named assembly
-  mates/constraints, and unrestricted B-rep editing. The general feature
-  language supports revolve, sweep, loft, shell, mirror, and linear/circular
-  patterns, but it is still not a visual associative modeler.
+- Associative feature trees, editable sketches driving solids, and
+  unrestricted B-rep editing. Assembly mates are translation-only coincident
+  and distance constraints; there are no angle/rotation mates or named mate
+  solver for arbitrary geometry. The general feature language supports torus,
+  hole, revolve, sweep, loft, shell, mirror, and linear/circular patterns, but
+  it is still not a visual associative modeler or browser B-rep kernel.
 - Real ODA/LibreDWG conversion has not been run in this workspace because no
   converter binary is installed; only fake CLI emulation tests were run. Also
-  missing: associative dimensions; paper-space/layout editing; GD&T; tolerance
-  analysis; drawing generation for the 2-D wedge.
-- Arbitrary B-rep surface machining strategies, simultaneous 5-axis
-  contouring (indexed 5-axis A/C drilling is supported), adaptive clearing,
-  rest machining, turning material-removal simulation, fixture and tool-holder
-  collision simulation.
+  missing: associative dimensions; editable paper-space layouts (a generated
+  `Sheet` layout with viewport now exists); GD&T; tolerance analysis; drawing
+  generation for the 2-D wedge.
+- Arbitrary B-rep surface machining strategies, full kinematic/collision
+  simulation for five-axis machining, adaptive clearing, rest machining,
+  turning material-removal simulation, fixture and tool-holder collision
+  simulation. `contour_5_axis` provides linear A/C interpolation, not
+  singularity-aware or collision-checked motion.
 - Full controller-specific post-processors, backlash/acceleration modeling,
   and machine certification.
 - Production readiness: full GitHub Actions CI, production PostgreSQL CAD tests
   (not run locally because the test DSN was unset), a real Kubernetes/worker
   cluster run, and deployed same-origin OIDC job-service verification.
 - Full browser/UI verification of the new advanced templates in a deployed
-  release and release approval of the static production bundle.
+  release and release approval of the static production bundle. Automated
+  checks passed on 2026-12-23; a fresh live browser check of the new fields was
+  not performed after the hardening pass.
 
 ## Verification snapshot (2026-12-23)
 
+- Final review fixes (2026-12-23): `step-import-3d` validates the declared STEP
+  length unit at contract time and imports with metre cascade units, so
+  millimetre, inch, and metre STEP files all become metres; a real millimetre
+  and metre STEP import-to-drawing test checks bounds and 40 mm drawing width.
+  One re-entrant `STEP_IO_LOCK` in `step_units.py` serializes all OpenCASCADE
+  `write.step.unit`/`xstep.cascade.unit` changes across CAD export, QA,
+  general STEP import, and drawing import; `verify_step_artifact` normalizes
+  its own metre import when called directly. Gmsh descriptor matching allows a
+  curved-face bbox tolerance based on entity size while keeping center and
+  area/length tight, fixing torus mesh matching. Drawing output cleanup runs
+  before title/sheet validation, so rejected requests remove stale outputs.
+  Browser DXF import converts old-style `POLYLINE`/`VERTEX` bulges to arcs.
+  `contour_5_axis` default `safe_z_mm` is `max(5, max_path_z + 10)` on server
+  and client so negative-Z paths retract to a positive height. A combined
+  end-to-end test covers a mated torus/hole assembly, A2 drawing, and contour
+  5-axis CAM.
+- Hardening pass (2026-12-23, latest): full Python suite **309 tests OK
+  (29 skipped)**; full frontend suite **616 passed (4 skipped)**;
+  `npm run typecheck`, `npm run lint`, production profile check, production
+  build, production bundle check, and static headers passed. New coverage includes torus/hole features, assembly
+  coincident/distance mates and cycle rejection, A0–A2 sheets, paper-space
+  layout and six native dimensions, PDF metadata, STEP unit declaration and
+  drawing-unit parsing, manifest base64 redaction, Gmsh QA gating, early CAM
+  requirement, contour_5_axis and containment/limits, turning finish allowance
+  and G95 feed checks, surface direction/tool_type, G2/G3 arc extents, no-ATC
+  single-tool plans, stale-output cleanup, client parity, STEP upload race, and
+  browser DXF `$INSUNITS`/bulge handling. Real DWG conversion, production
+  PostgreSQL DSN/worker, real cluster execution, and deployed OIDC same-origin
+  verification remain unverified. `OpenAPI` was updated for A0–A4, mates, new
+  feature types/processes.
 - Parallel hardening pass (2026-12-23): full Python suite **268 tests OK
   (29 skipped)** and full frontend suite **588 passed (4 skipped)**; typecheck,
   lint, production profile check, production build, production bundle check,
