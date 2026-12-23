@@ -10,6 +10,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import tempfile
 import time
@@ -58,17 +59,56 @@ def submit(client: TestClient, body: dict[str, object]):
     )
 
 
+TERMINAL_STATUSES = {"succeeded", "failed", "cancelled"}
+
+
+def get_job_state(client: TestClient, job_id: str) -> dict[str, object] | None:
+    response = client.get(f"/v1/jobs/{job_id}", headers=HEADERS)
+    if response.status_code == 200:
+        return response.json()
+    return None
+
+
+def stop_job(client: TestClient, job_id: str, timeout: float = 5.0) -> dict[str, object] | None:
+    """Cancel a stuck job and wait until its worker thread has stopped."""
+    client.post(f"/v1/jobs/{job_id}/cancel", headers=HEADERS)
+    deadline = time.monotonic() + timeout
+    last: dict[str, object] | None = None
+    while time.monotonic() < deadline:
+        last = get_job_state(client, job_id)
+        if last is not None and last["status"] in TERMINAL_STATUSES:
+            return last
+        time.sleep(0.1)
+    # A child that ignores SIGTERM would keep the non-daemon worker thread alive
+    # until the runner timeout expires. Kill its process group as a last resort.
+    process = getattr(client.app.state, "processes", {}).get(job_id)
+    if process is not None and process.poll() is None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        kill_deadline = time.monotonic() + timeout
+        while time.monotonic() < kill_deadline:
+            last = get_job_state(client, job_id)
+            if last is not None and last["status"] in TERMINAL_STATUSES:
+                return last
+            time.sleep(0.1)
+    return last
+
+
 def wait_for_terminal(client: TestClient, job_id: str, timeout: float = 90.0) -> dict[str, object]:
     deadline = time.monotonic() + timeout
     last: dict[str, object] | None = None
     while time.monotonic() < deadline:
-        response = client.get(f"/v1/jobs/{job_id}", headers=HEADERS)
-        if response.status_code == 200:
-            last = response.json()
-            if last["status"] in {"succeeded", "failed", "cancelled"}:
-                return last
+        last = get_job_state(client, job_id)
+        if last is not None and last["status"] in TERMINAL_STATUSES:
+            return last
         time.sleep(0.1)
-    raise AssertionError(f"CAD job did not finish within {timeout}s; last state: {last!r}")
+    after_cancel = stop_job(client, job_id)
+    raise AssertionError(
+        f"CAD job did not finish within {timeout}s; "
+        f"last state: {last!r}; after cancel: {after_cancel!r}"
+    )
 
 
 class LocalCadJobTests(unittest.TestCase):
@@ -133,7 +173,7 @@ class LocalCadJobTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.dict(
                 os.environ,
-                {"SU2_BIN": "/nonexistent/SU2_CFD"},
+                {"SU2_BIN": "/nonexistent/SU2_CFD", "AEROFORGE_SU2_TIMEOUT": "30"},
                 clear=False,
             ):
                 os.environ.pop("AEROFORGE_PYTHON", None)
