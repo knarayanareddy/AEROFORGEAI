@@ -60,7 +60,11 @@ config or a host adapter, the production panels fail closed.
   token exchange failure, host precedence, missing config, and that tokens are
   not persisted. Production API tests cover missing auth, missing/mismatched
   project scope, viewer role, viewer membership, multiple projects, success,
-  invalid prompts, extra fields, and audit events.
+  invalid prompts, extra fields, and audit events. `e2e/oidc-signin.spec.ts`
+  runs the built production app in Chromium against a loopback HTTPS test
+  identity provider. It checks the PKCE token exchange, in-memory token use,
+  callback query cleanup, bad callback state, and failed token exchange; it is
+  not a real identity provider sign-in test.
 
 ## Built-in OIDC runtime config
 
@@ -100,9 +104,9 @@ Validation rules:
   paths that start with `/` (not `//`), contain no `#` or backslash, and resolve
   to the app origin. Cross-origin endpoints are rejected so the production CSP
   keeps `connect-src 'self'`.
-- `redirectUri` is required. It must use the app origin, start with `/`, and may
-  not contain credentials, a query, or a hash. Do not omit it or rely on an
-  implicit default. Register this exact URI for the public client. A callback
+- `redirectUri` is required. It must use the HTTPS app origin, start with `/`,
+  and may not contain credentials, a query, or a hash. Do not omit it or rely on
+  an implicit default. Register this exact URI for the public client. A callback
   on a different path is rejected and cleaned without a token exchange.
 - The config file is public runtime configuration. Never put a client secret,
   access token, or other secret in it. Public browser clients use PKCE without a

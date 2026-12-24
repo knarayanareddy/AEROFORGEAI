@@ -6,9 +6,14 @@ web build, the built-in OIDC/PKCE runtime configuration, and the same-origin API
 and OIDC proxies through one HTTPS origin.
 
 **Verification status:** the Dockerfile, nginx configuration, header renderer,
-and manifest checks are in this repository. This sandbox has no container
-runtime, registry, cluster, or OIDC provider, so the image was not built or
-started and nginx was not run. See the operator checklist at the end.
+and manifest checks are in this repository. The GitHub Actions workflow
+`.github/workflows/production-web-image.yml` builds the image with verified
+immutable base digests and runs `scripts/verify-production-web-image.sh` on
+pull requests and pushes to `main`. That workflow checks `nginx -t`, routes,
+headers, runtime config, proxying, and fail-closed startup in a real container.
+This local sandbox has no container runtime, registry, cluster, or OIDC
+provider, so the image was not built or started locally and the CI workflow has
+not been run here. See the operator checklist at the end.
 
 ## What the image contains
 
@@ -60,7 +65,10 @@ The build stage:
 Push the image to the reviewed registry, capture its immutable
 `repository@sha256:...` digest, and retain SBOM, vulnerability-scan, and
 attestation evidence using the same release process as the runner image
-(`integration/container/README.md`). `deploy/k8s/production/web-deployment.yaml`
+(`integration/container/README.md`). For the evidence capture script, validator,
+and signing procedure, see [`docs/supply-chain-evidence.md`](../../docs/supply-chain-evidence.md).
+The web-image CI workflow builds and tests the image, but does not capture or
+sign release evidence. `deploy/k8s/production/web-deployment.yaml`
 expects that digest.
 
 The build context filter is `web.Dockerfile.dockerignore` (BuildKit reads the
@@ -230,9 +238,40 @@ local JWKS file and does not discover keys at request time.
 Secrets. `docs/production-operator-handoff.md` and
 `docs/release-checklist.md` track the staging evidence still required.
 
+## Continuous Docker verification
+
+`.github/workflows/production-web-image.yml` runs on pull requests and pushes to
+`main`. It builds `deploy/production/web.Dockerfile` with the verified multi-arch
+index digests recorded in the workflow (Docker Hub, resolved 2026-12-24) and
+runs `scripts/verify-production-web-image.sh` against the built image. The
+script:
+
+- runs `nginx -t` through the real entrypoint with a read-only root filesystem,
+  tmpfs `/tmp`, dropped capabilities, no-new-privileges, and UID/GID `101`;
+- starts the web container with a mounted test `job-service-config.json` and a
+  stub API container from the same pinned Node base image digest;
+- checks `/healthz`, `/`, `/_headers`, `/vercel.json`, `/app`, `/app/`,
+  `/app/VERSION.json`, `/app/LICENSE`, `/job-service-config.json`, and the
+  same-origin `/v1/` and `/health/` proxies (including `401` with
+  `WWW-Authenticate: Bearer`);
+- checks CSP hashes and same-origin directives, HSTS, nosniff,
+  `X-Frame-Options: DENY`, `Referrer-Policy`, and no-store on runtime config;
+- checks that placeholder or plaintext public origins, plaintext OIDC upstreams,
+  and path-bearing upstreams fail closed at startup; and
+- removes all temporary containers and networks in a trap.
+
+Operators can run the same check locally after building an image:
+
+```sh
+IMAGE=registry.example/aeroforge/web@sha256:<resolved-digest> \
+STUB_IMAGE=node:22.12.0-alpine@sha256:51eff88af6dff26f59316b6e356188ffa2c422bd3c3b76f2556a2e7e89d080bd \
+scripts/verify-production-web-image.sh
+```
+
 ## What was checked here
 
 - `sh -n deploy/production/entrypoint.sh`
+- `bash -n scripts/verify-production-web-image.sh`
 - `node --check deploy/production/render-nginx-security-headers.mjs`
 - Header renderer against a fixture with the current CSP directives (and a
   negative check when `frame-src 'self'` was absent)
@@ -246,5 +285,7 @@ Secrets. `docs/production-operator-handoff.md` and
 Not run here: Docker build, image startup, real `nginx -t`, TLS ingress,
 OpenCADStudio in the nginx-served image, real OIDC sign-in/token exchange,
 Kubernetes apply, NetworkPolicy enforcement, migration Job, and a real CAD job.
+The production web image workflow is configured to run the Docker build and
+container checks in CI; record its result before treating the image as verified.
 Do not mark those as verified until they are run on the staging cluster and the
 results are recorded.

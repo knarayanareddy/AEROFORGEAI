@@ -466,6 +466,17 @@ class SmokeTest:
             raise SmokeError("cannot resolve the Kubernetes API Service ClusterIP for the egress probe")
         self.api_port = int(ports[0].get("port", 443))
 
+    def work_subpath(self) -> str:
+        mount = PurePosixPath(self.work_mount)
+        workdir = PurePosixPath(self.workdir)
+        try:
+            relative = workdir.relative_to(mount)
+        except ValueError as exc:
+            raise SmokeError("smoke work directory is outside the solver work mount") from exc
+        if not relative.parts or any(part in {"", ".", ".."} for part in relative.parts):
+            raise SmokeError("smoke work directory subPath is unsafe")
+        return "/".join(relative.parts)
+
     def job_manifest(
         self,
         name: str,
@@ -476,6 +487,8 @@ class SmokeTest:
         lightweight: bool = False,
         env_from: list[dict[str, str]] | None = None,
         container_name: str = "solver",
+        work_mount: str | None = None,
+        work_subpath: str | None = None,
     ):
         labels = {
             "app.kubernetes.io/name": "aeroforge",
@@ -487,6 +500,12 @@ class SmokeTest:
             if lightweight
             else {"requests": {"cpu": "1", "memory": "1Gi"}, "limits": {"cpu": "4", "memory": "8Gi"}}
         )
+        work_mount_entry: dict[str, str] = {
+            "name": "work",
+            "mountPath": self.work_mount if work_mount is None else work_mount,
+        }
+        if work_subpath is not None:
+            work_mount_entry["subPath"] = work_subpath
         container = {
             "name": container_name,
             "image": self.image,
@@ -503,7 +522,7 @@ class SmokeTest:
                 "capabilities": {"drop": ["ALL"]},
             },
             "volumeMounts": [
-                {"name": "work", "mountPath": self.work_mount},
+                work_mount_entry,
                 {"name": "tmp", "mountPath": "/tmp"},
             ],
         }
@@ -687,13 +706,25 @@ class SmokeTest:
             all(env.get(key) == value for key, value in expected.items()),
             "solver Job passes engine request file, workdir, SU2_BIN, and repo root",
         )
+        mount_entries = container.get("volumeMounts") or []
         mounts = {
             mount.get("name"): mount.get("mountPath")
-            for mount in container.get("volumeMounts") or []
+            for mount in mount_entries
         }
+        work_mounts = [mount for mount in mount_entries if mount.get("name") == "work"]
+        expected_subpath = self.work_subpath()
         self.check(
-            mounts.get("work") == self.work_mount and mounts.get("tmp") == "/tmp",
-            "solver container mounts only shared work and tmp",
+            len(work_mounts) == 1
+            and work_mounts[0].get("mountPath") == self.workdir
+            and work_mounts[0].get("subPath") == expected_subpath
+            and expected_subpath not in {"", "/", ".", ".."}
+            and not expected_subpath.startswith("/")
+            and ".." not in expected_subpath.split("/"),
+            "solver container mounts only its own attempt directory subPath",
+        )
+        self.check(
+            len(mount_entries) == 2 and mounts.get("tmp") == "/tmp",
+            "solver container mounts only work and tmp",
         )
         volumes = {volume.get("name"): volume for volume in pod.get("volumes") or []}
         work_volume = volumes.get("work") or {}
@@ -759,6 +790,10 @@ class SmokeTest:
 
     def run_negative_solver_checks(self) -> None:
         limit = min(self.args.timeout, 120)
+        isolated_work = {
+            "work_mount": self.workdir,
+            "work_subpath": self.work_subpath(),
+        }
         base_env = {
             "AEROFORGE_SOLVER_WORKDIR": self.workdir,
             "AEROFORGE_ENGINE_ID": "su2-wedge",
@@ -780,6 +815,7 @@ class SmokeTest:
                 },
                 deadline=limit,
                 lightweight=True,
+                **isolated_work,
             )
         )
         self.wait_job_failed(wrong_version, timeout=limit)
@@ -801,6 +837,7 @@ class SmokeTest:
                 },
                 deadline=limit,
                 lightweight=True,
+                **isolated_work,
             )
         )
         self.wait_job_failed(missing_request, timeout=limit)
@@ -818,6 +855,7 @@ class SmokeTest:
                 {"AEROFORGE_SMOKE_WORKDIR": self.workdir},
                 deadline=limit,
                 lightweight=True,
+                **isolated_work,
             )
         )
         self.wait_job(verifier, timeout=limit)
@@ -859,6 +897,8 @@ class SmokeTest:
                     "SU2_BIN": self.su2_bin,
                     "AEROFORGE_REPO_ROOT": self.repo_root,
                 },
+                work_mount=self.workdir,
+                work_subpath=self.work_subpath(),
             )
         )
         self.validate_solver_job(self.get_json("job", solver))

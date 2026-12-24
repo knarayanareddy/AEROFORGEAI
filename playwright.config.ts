@@ -2,6 +2,7 @@ import { defineConfig, devices } from '@playwright/test';
 
 const demoUrl = 'http://127.0.0.1:4173';
 const productionUrl = 'http://127.0.0.1:4174';
+const oidcSignInUrl = 'https://127.0.0.1:4175';
 const cadJobUrl = process.env.AEROFORGE_E2E_BASE_URL ?? demoUrl;
 
 export default defineConfig({
@@ -25,6 +26,15 @@ export default defineConfig({
       reuseExistingServer: !process.env.CI,
       timeout: 120_000,
     },
+    {
+      // Test-only gateway with a local OIDC provider. Build into an ignored
+      // directory so it cannot race the production server above.
+      command: 'AEROFORGE_OUT_DIR=build/oidc-e2e-dist npm run build:production && node scripts/serve-production-oidc-e2e.mjs --dir=build/oidc-e2e-dist --port=4175',
+      url: `${oidcSignInUrl}/healthz`,
+      ignoreHTTPSErrors: true,
+      reuseExistingServer: !process.env.CI,
+      timeout: 180_000,
+    },
   ],
   projects: [
     {
@@ -36,6 +46,11 @@ export default defineConfig({
       name: 'production',
       testMatch: /(production-profile|opencadstudio-handoff)\.spec\.ts/,
       use: { baseURL: productionUrl, ...devices['Desktop Chrome'] },
+    },
+    {
+      name: 'oidc-signin',
+      testMatch: /oidc-signin\.spec\.ts/,
+      use: { baseURL: oidcSignInUrl, ignoreHTTPSErrors: true, ...devices['Desktop Chrome'] },
     },
     {
       // Opt-in local API flow; the spec skips unless AEROFORGE_E2E_CAD_JOB=1.

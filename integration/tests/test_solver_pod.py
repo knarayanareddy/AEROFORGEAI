@@ -208,9 +208,16 @@ class KubernetesSolverExecutorTests(unittest.TestCase):
                     "limits": {"cpu": "4", "memory": "8Gi"},
                 },
             )
-            mounts = {mount["name"]: mount["mountPath"] for mount in container["volumeMounts"]}
-            self.assertEqual(mounts["work"], str(mount))
-            self.assertEqual(mounts["tmp"], "/tmp")
+            mounts = {mount["name"]: mount for mount in container["volumeMounts"]}
+            expected_subpath = str(workdir.relative_to(mount.resolve()))
+            self.assertEqual(mounts["work"]["mountPath"], str(workdir))
+            self.assertEqual(mounts["work"]["subPath"], expected_subpath)
+            self.assertTrue(expected_subpath.startswith("jobs/") and expected_subpath.endswith("/attempt-1"))
+            self.assertFalse(expected_subpath.startswith("/"))
+            self.assertNotIn("..", expected_subpath.split("/"))
+            self.assertNotEqual(mounts["work"]["mountPath"], str(mount))
+            self.assertEqual(mounts["tmp"]["mountPath"], "/tmp")
+            self.assertEqual(set(mounts), {"work", "tmp"})
             volumes = {volume["name"]: volume for volume in pod["volumes"]}
             self.assertEqual(volumes["work"]["persistentVolumeClaim"]["claimName"], "aeroforge-work")
             self.assertNotIn("hostPath", volumes["work"])
@@ -220,6 +227,126 @@ class KubernetesSolverExecutorTests(unittest.TestCase):
             self.assertEqual(len(deletes), 1)
             self.assertEqual(deletes[0]["path"], f"/apis/batch/v1/namespaces/aeroforge/jobs/{name}")
             self.assertEqual(deletes[0]["query"], "propagationPolicy=Background")
+
+    def test_executor_mounts_only_own_attempt_subpath_and_not_siblings(self):
+        with FakeKubernetesServer() as server, tempfile.TemporaryDirectory() as tmp:
+            context, mount = make_context(tmp)
+            workdir = context.workdir.resolve()
+            sibling_attempt = workdir.parent / "attempt-2"
+            sibling_attempt.mkdir()
+            unrelated_job = mount / "jobs" / str(uuid4()) / "attempt-1"
+            unrelated_job.mkdir(parents=True)
+            name = f"aeroforge-solver-{context.job_id.hex}-1"
+            server.httpd.statuses[name] = {"succeeded": 1}
+            api = KubernetesJobApi(api_url=server.url, namespace="aeroforge", token="token")
+            executor = KubernetesSolverExecutor(
+                api=api,
+                solver_image=IMAGE,
+                work_pvc="aeroforge-work",
+                work_root=mount / "jobs",
+                work_mount_path=mount,
+                poll_interval_seconds=0.01,
+            )
+            outcome = executor(context)
+            self.assertEqual(outcome.status, "succeeded")
+            job = next(request for request in server.httpd.requests if request["method"] == "POST")["body"]
+            container = job["spec"]["template"]["spec"]["containers"][0]
+            work_mount = next(item for item in container["volumeMounts"] if item["name"] == "work")
+            expected_subpath = str(workdir.relative_to(mount.resolve()))
+            self.assertEqual(work_mount["subPath"], expected_subpath)
+            self.assertEqual(work_mount["mountPath"], str(workdir))
+            self.assertNotEqual(work_mount["subPath"], "")
+            self.assertNotEqual(work_mount["subPath"], "/")
+            self.assertNotEqual(work_mount["subPath"], "..")
+            self.assertFalse(work_mount["subPath"].startswith("/"))
+            self.assertNotIn("..", work_mount["subPath"].split("/"))
+            self.assertNotEqual(work_mount["mountPath"], str(mount))
+            self.assertNotIn(sibling_attempt.name, work_mount["subPath"])
+            self.assertNotIn(str(sibling_attempt.relative_to(mount.resolve())), work_mount["subPath"])
+            self.assertNotIn(str(unrelated_job.relative_to(mount.resolve())), work_mount["subPath"])
+            self.assertTrue((workdir / "request.json").is_file())
+            self.assertFalse((sibling_attempt / "request.json").exists())
+            self.assertFalse((unrelated_job / "request.json").exists())
+            self.assertNotIn("hostPath", {volume["name"]: volume for volume in job["spec"]["template"]["spec"]["volumes"]}["work"])
+
+    def test_worker_attempt_directory_matches_solver_subpath(self):
+        from aeroforge_integration.worker import DurableWorker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mount = Path(tmp) / "work"
+            work_root = mount / "jobs"
+            job = type("ClaimedJob", (), {"id": uuid4(), "attempt": 1})()
+            fake_worker = type("Worker", (), {"config": type("Config", (), {"work_root": work_root})()})()
+            workdir = DurableWorker._create_workdir(fake_worker, job)
+            api = KubernetesJobApi(api_url="http://127.0.0.1:1", namespace="aeroforge", token="token")
+            executor = KubernetesSolverExecutor(
+                api=api,
+                solver_image=IMAGE,
+                work_pvc="aeroforge-work",
+                work_root=work_root,
+                work_mount_path=mount,
+            )
+            self.assertEqual(
+                executor._job_subpath(workdir.resolve()),
+                f"jobs/{job.id}/attempt-1",
+            )
+
+    def test_executor_rejects_root_outside_missing_and_escaping_workdirs_before_job_creation(self):
+        with FakeKubernetesServer() as server, tempfile.TemporaryDirectory() as tmp:
+            context, mount = make_context(tmp)
+            api = KubernetesJobApi(api_url=server.url, namespace="aeroforge", token="token")
+            executor = KubernetesSolverExecutor(
+                api=api,
+                solver_image=IMAGE,
+                work_pvc="aeroforge-work",
+                work_root=mount / "jobs",
+                work_mount_path=mount,
+                poll_interval_seconds=0.01,
+            )
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            missing = mount / "jobs" / str(uuid4()) / "attempt-1"
+            escaped_link = mount / "jobs" / str(uuid4()) / "attempt-1"
+            escaped_link.parent.mkdir(parents=True)
+            escaped_link.symlink_to(outside, target_is_directory=True)
+            invalid_workdirs = [
+                mount / "jobs",
+                outside,
+                missing,
+                escaped_link,
+            ]
+            for workdir in invalid_workdirs:
+                with self.subTest(workdir=str(workdir)):
+                    invalid_context = JobContext(
+                        **{
+                            **context.__dict__,
+                            "workdir": workdir,
+                        }
+                    )
+                    with self.assertRaises(ValueError):
+                        executor(invalid_context)
+            self.assertEqual(
+                [request for request in server.httpd.requests if request["method"] == "POST"],
+                [],
+            )
+            lexical = KubernetesSolverExecutor(
+                api=api,
+                solver_image=IMAGE,
+                work_pvc="aeroforge-work",
+                work_root=Path("/work/jobs"),
+                work_mount_path=Path("/work"),
+            )
+            for unsafe in (
+                Path("/work"),
+                Path("/work/jobs"),
+                Path("/work/jobs/job/../attempt-1"),
+                Path("/work/other/attempt-1"),
+                Path("relative/attempt-1"),
+            ):
+                with self.subTest(subpath=unsafe):
+                    with self.assertRaises(ValueError):
+                        lexical._job_subpath(unsafe)
+            self.assertEqual(lexical._job_subpath(Path("/work/jobs/job-1/attempt-1")), "jobs/job-1/attempt-1")
 
     def test_kubernetes_api_brackets_ipv6_service_host(self):
         api = KubernetesJobApi(
@@ -393,6 +520,8 @@ class KubernetesSolverExecutorTests(unittest.TestCase):
                 KubernetesSolverExecutor(**{**common, "work_pvc": "../bad"})
             with self.assertRaises(ValueError):
                 KubernetesSolverExecutor(**{**common, "work_root": Path("/var/lib/aeroforge/jobs")})
+            with self.assertRaises(ValueError):
+                KubernetesSolverExecutor(**{**common, "work_root": mount})
             with self.assertRaises(ValueError):
                 KubernetesSolverExecutor(**{**common, "su2_bin": "relative/SU2_CFD"})
             with self.assertRaises(ValueError):

@@ -1,0 +1,133 @@
+# CI-only PostgreSQL and test NetworkPolicy for the disposable kind smoke test.
+# __POSTGRES_IMAGE__ is replaced by scripts/ci-k8s-smoke.sh with the verified
+# immutable postgres:16-alpine digest. Dummy credentials are test-only.
+#
+# The production overlay uses an external managed PostgreSQL, so the aeroforge
+# namespace has no PostgreSQL workload or Service. This manifest supplies both
+# and permits migration Job ingress to PostgreSQL; the migration Job's own
+# egress rule must still come from the production NetworkPolicy (the smoke test
+# fails closed if it is missing).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ci-postgres
+  namespace: aeroforge
+  labels:
+    app: ci-postgres
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ci-postgres
+  template:
+    metadata:
+      labels:
+        app: ci-postgres
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: __POSTGRES_IMAGE__
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -eu
+              mkdir -p "$PGDATA"
+              chmod 0700 "$PGDATA"
+              exec /usr/local/bin/docker-entrypoint.sh postgres
+          env:
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: POSTGRES_USER
+              value: aeroforge
+            - name: POSTGRES_PASSWORD
+              value: aeroforge-ci
+            - name: POSTGRES_DB
+              value: aeroforge
+            - name: POSTGRES_INITDB_ARGS
+              value: --auth-host=scram-sha-256 --auth-local=trust
+          ports:
+            - name: postgres
+              containerPort: 5432
+              protocol: TCP
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "aeroforge", "-d", "aeroforge"]
+            initialDelaySeconds: 5
+            periodSeconds: 3
+            timeoutSeconds: 3
+            failureThreshold: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /run/postgresql
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: run
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: aeroforge
+  labels:
+    app: ci-postgres
+spec:
+  type: ClusterIP
+  selector:
+    app: ci-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+      protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ci-postgres-ingress
+  namespace: aeroforge
+spec:
+  podSelector:
+    matchLabels:
+      app: ci-postgres
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: migration
+      ports:
+        - protocol: TCP
+          port: 5432

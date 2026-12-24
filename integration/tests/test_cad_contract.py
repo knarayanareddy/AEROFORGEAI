@@ -7,6 +7,7 @@ from aeroforge_integration.cad_contract import (
     CAD_REQUEST_SCHEMA,
     CAD_REQUEST_SCHEMA_ID,
     CAD_TEMPLATES,
+    CAM_MATERIALS,
     validate_cad_request,
 )
 
@@ -60,6 +61,15 @@ class CadContractTests(unittest.TestCase):
         drawing_properties = CAD_REQUEST_SCHEMA["properties"]["drawing"]["properties"]
         for field in ("project", "approved_by", "notes"):
             self.assertIn(field, drawing_properties)
+        cam_properties = CAD_REQUEST_SCHEMA["properties"]["cam"]["properties"]
+        self.assertEqual(cam_properties["material"]["enum"], list(CAM_MATERIALS))
+        self.assertIn("tabs", cam_properties)
+        self.assertEqual(
+            cam_properties["tabs"]["properties"]["count"]["minimum"], 2
+        )
+        self.assertEqual(
+            cam_properties["tabs"]["properties"]["count"]["maximum"], 8
+        )
 
     def test_wedge_request_normalises_numbers(self):
         self.assertEqual(
@@ -299,6 +309,64 @@ class CadContractTests(unittest.TestCase):
             }
         )
         self.assertEqual(bracket["cam"], {"stock_thickness_mm": 6.0})
+
+    def test_optional_cam_material_and_tabs_validate_and_keep_scope(self):
+        wedge = validate_cad_request(
+            {
+                "template": "wedge-2d",
+                "parameters": {"theta_deg": 10.0},
+                "cam": {
+                    "material": "mild_steel_1018",
+                    "tabs": {"count": 6, "width_mm": 4, "height_mm": 0.8},
+                },
+            }
+        )
+        self.assertEqual(
+            wedge["cam"],
+            {
+                "material": "mild_steel_1018",
+                "tabs": {"count": 6, "width_mm": 4.0, "height_mm": 0.8},
+            },
+        )
+        for bad_cam, pattern in (
+            ({"material": "unobtainium"}, "cam.material"),
+            ({"material": ""}, "cam.material"),
+            ({"tabs": {"count": 1}}, "count"),
+            ({"tabs": {"count": 9}}, "count"),
+            ({"tabs": {"count": 4.5}}, "whole number"),
+            ({"tabs": {"width_mm": 0.5}}, "width_mm"),
+            ({"tabs": {"height_mm": 0}}, "height_mm"),
+            ({"tabs": {"extra": 1}}, "unexpected cam.tabs"),
+            ({"tabs": []}, "cam.tabs"),
+        ):
+            with self.subTest(bad_cam=bad_cam):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    validate_cad_request(
+                        {
+                            "template": "wedge-2d",
+                            "parameters": {"theta_deg": 10.0},
+                            "cam": bad_cam,
+                        }
+                    )
+        for field, value in (("material", "brass_360"), ("tabs", {"count": 4})):
+            with self.subTest(advanced_field=field):
+                with self.assertRaisesRegex(ValueError, "milling override fields"):
+                    validate_cad_request(
+                        {
+                            "template": "general-3d",
+                            "parameters": {
+                                "features": [
+                                    {
+                                        "type": "box",
+                                        "length_m": 0.1,
+                                        "width_m": 0.08,
+                                        "height_m": 0.04,
+                                    }
+                                ]
+                            },
+                            "cam": {**GENERAL_CAM, field: value},
+                        }
+                    )
 
     def test_optional_drawing_config_normalises_and_keeps_defaults(self):
         base = {

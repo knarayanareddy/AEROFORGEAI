@@ -4,10 +4,11 @@ The durable worker creates one Kubernetes Job per claimed attempt from the
 server-side engine registry. The Job pod carries the
 ``app.kubernetes.io/component: solver-sandbox`` label, so the
 ``aeroforge-solver-sandbox`` NetworkPolicy denies all ingress and egress. The
-worker and solver share only the ``aeroforge-work`` PersistentVolumeClaim:
-the validated engine request arrives as ``request.json`` on the shared work
-directory and manifest-declared artifacts are read from that directory. The
-solver pod never mounts a service account token.
+worker and solver share the ``aeroforge-work`` PersistentVolumeClaim, but the
+solver pod mounts only its own attempt directory through a validated
+``subPath``. The validated engine request arrives as ``request.json`` in that
+directory and manifest-declared artifacts are read from it. The solver pod
+never mounts the shared PVC root and never mounts a service account token.
 """
 from __future__ import annotations
 
@@ -199,8 +200,8 @@ class KubernetesSolverExecutor:
             raise ValueError("work_mount_path must be an absolute Path")
         resolved_mount = Path(os.path.normpath(str(work_mount_path)))
         resolved_root = Path(os.path.normpath(str(work_root)))
-        if resolved_root != resolved_mount and resolved_mount not in resolved_root.parents:
-            raise ValueError("work_root must be inside work_mount_path so the solver pod sees the same path")
+        if resolved_root == resolved_mount or resolved_mount not in resolved_root.parents:
+            raise ValueError("work_root must be strictly inside work_mount_path so the solver pod can isolate job directories")
         for label, value in (("su2_bin", su2_bin), ("python_bin", python_bin), ("repo_root", repo_root)):
             if value is None and label in {"python_bin", "repo_root"}:
                 continue
@@ -239,6 +240,43 @@ class KubernetesSolverExecutor:
             raise ValueError("solver Job name is invalid")
         return name
 
+    def _job_subpath(self, workdir: Path) -> str:
+        """Return a safe PVC-relative subPath for one job/attempt directory."""
+        if not isinstance(workdir, Path) or not workdir.is_absolute():
+            raise ValueError("solver job work directory must be an absolute Path")
+        if any(part in {"", ".", ".."} for part in workdir.parts):
+            raise ValueError("solver job work directory must not contain relative path segments")
+        # Use realpath so the subPath check matches __call__, which resolves
+        # symlinked mount paths before validating the attempt directory.
+        mount = Path(os.path.realpath(str(self.work_mount_path)))
+        root = Path(os.path.realpath(str(self.work_root)))
+        normalized = Path(os.path.realpath(str(workdir)))
+        if normalized == root:
+            raise ValueError("solver job must mount a job attempt directory, not the work root")
+        if root not in normalized.parents:
+            raise ValueError("job work directory is outside the shared solver work root")
+        if mount not in normalized.parents:
+            raise ValueError("job work directory is outside the shared solver work mount")
+        try:
+            relative = normalized.relative_to(mount)
+        except ValueError as exc:
+            raise ValueError("job work directory is outside the shared solver work mount") from exc
+        parts = relative.parts
+        if not parts or any(
+            part in {"", ".", ".."}
+            or "/" in part
+            or "\\" in part
+            or "\x00" in part
+            or "\n" in part
+            or "\r" in part
+            for part in parts
+        ):
+            raise ValueError("solver Job work subPath is invalid")
+        subpath = "/".join(parts)
+        if not subpath or subpath.startswith("/") or subpath in {".", ".."}:
+            raise ValueError("solver Job work subPath is invalid")
+        return subpath
+
     @staticmethod
     def _write_request_file(workdir: Path, request: dict[str, Any]) -> Path:
         request_path = workdir / "request.json"
@@ -255,6 +293,8 @@ class KubernetesSolverExecutor:
 
     def _build_job(self, context: Any, workdir: Path, spec: EngineSpec) -> dict[str, Any]:
         name = self._job_name(context)
+        pod_workdir = Path(os.path.normpath(str(workdir)))
+        work_subpath = self._job_subpath(pod_workdir)
         labels = {
             "app.kubernetes.io/name": "aeroforge",
             "app.kubernetes.io/component": _SOLVER_COMPONENT,
@@ -264,11 +304,11 @@ class KubernetesSolverExecutor:
             # /tmp is an emptyDir in the solver pod, so the image's HOME path is
             # not present. Use the job work directory, which is writable by
             # uid 10001 and isolated per attempt, for tool caches and config.
-            "HOME": str(workdir),
-            "AEROFORGE_SOLVER_WORKDIR": str(workdir),
+            "HOME": str(pod_workdir),
+            "AEROFORGE_SOLVER_WORKDIR": str(pod_workdir),
             "AEROFORGE_ENGINE_ID": spec.engine_id,
             "AEROFORGE_ENGINE_VERSION": spec.version,
-            "AEROFORGE_ENGINE_REQUEST_PATH": str(workdir / "request.json"),
+            "AEROFORGE_ENGINE_REQUEST_PATH": str(pod_workdir / "request.json"),
             "AEROFORGE_ENGINE_TIMEOUT": str(self.su2_timeout_seconds),
             "AEROFORGE_IMAGE_DIGEST": image.rsplit("@", 1)[-1],
         }
@@ -342,7 +382,11 @@ class KubernetesSolverExecutor:
                                     "capabilities": {"drop": ["ALL"]},
                                 },
                                 "volumeMounts": [
-                                    {"name": "work", "mountPath": str(self.work_mount_path)},
+                                    {
+                                        "name": "work",
+                                        "mountPath": str(pod_workdir),
+                                        "subPath": work_subpath,
+                                    },
                                     {"name": "tmp", "mountPath": "/tmp"},
                                 ],
                             }
@@ -369,14 +413,23 @@ class KubernetesSolverExecutor:
                 "job exceeded configured wall-clock timeout",
             )
         try:
+            mount = self.work_mount_path.resolve(strict=True)
             root = self.work_root.resolve(strict=True)
             workdir = Path(context.workdir).resolve(strict=True)
         except OSError as exc:
             raise ValueError("solver work directory is missing") from exc
-        if workdir != root and root not in workdir.parents:
-            raise ValueError("job work directory is outside the shared solver work root")
+        if not mount.is_dir() or not root.is_dir():
+            raise ValueError("solver work mount and root must be directories")
+        if root == mount or mount not in root.parents:
+            raise ValueError("solver work root is outside the shared solver work mount")
+        if workdir == root or root not in workdir.parents:
+            raise ValueError("solver job work directory must be a job attempt directory below the shared solver work root")
+        if workdir == mount or mount not in workdir.parents:
+            raise ValueError("job work directory is outside the shared solver work mount")
         if not workdir.is_dir():
             raise ValueError("job work directory is not a directory")
+        # Validate the subPath before writing files or creating the Kubernetes Job.
+        self._job_subpath(workdir)
         spec = self.registry.require(context.engine)
         validated_request = spec.validate_request(context.request)
         self._write_request_file(workdir, validated_request)

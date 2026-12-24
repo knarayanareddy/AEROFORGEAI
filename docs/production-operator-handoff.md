@@ -28,6 +28,20 @@ OIDC sign-in, OpenCADStudio web build, and same-origin API on one HTTPS origin:
   applies `integration/migrations/` in order, records SHA-256 checksums in
   `schema_migrations`, and is idempotent. The Kubernetes migration Job runs it
   before the API/worker enable gates are turned on.
+- `deploy/k8s/production/networkpolicy.yaml` includes `aeroforge-migration-egress`
+  for the migration Job pod. It allows only DNS (TCP/UDP 53) and PostgreSQL
+  (TCP 5432); replace the documented PostgreSQL CIDR with the reviewed endpoint.
+- `.github/workflows/production-web-image.yml` and
+  `scripts/verify-production-web-image.sh` define CI build and runtime checks
+  for `deploy/production/web.Dockerfile` (`nginx -t`, routes, CSP and security
+  headers, same-origin 401, and fail-closed startup) with verified immutable
+  Node/nginx base digests. The workflow is defined but did not run in this
+  sandbox.
+- `.github/workflows/production-k8s-smoke.yml` and `scripts/ci-k8s-smoke.sh`
+  define a disposable kind + Calico CI smoke test for strict manifests, Pod
+  Security `restricted` admission, NetworkPolicy enforcement, worker RBAC, and
+  the production migration Job with an idempotent rerun against in-cluster
+  PostgreSQL. The workflow is defined but did not run in this sandbox.
 
 The browser built-in auth contract is `/job-service-config.json` with schema
 `aeroforge.job-service.v1`: `projectId`, HTTPS `issuer`, `clientId`,
@@ -38,7 +52,16 @@ Code + PKCE (S256), holds the access token in memory only, and keeps the CSP at
 `window.aeroforgeJobService` still takes precedence. See
 [`deploy/production/README.md`](../deploy/production/README.md) for Dex and
 Keycloak path examples and [`docs/same-origin-job-service.md`](same-origin-job-service.md)
-for the full browser/API contract.
+for the full browser/API contract. The `redirectUri` must use the HTTPS app
+origin.
+
+Related runbooks: staging evidence and load/SSE checks in
+[`docs/production-staging-verification.md`](production-staging-verification.md),
+metrics and alerts in
+[`docs/production-observability.md`](production-observability.md), JWKS and
+secret rotation in [`docs/oidc-key-rotation.md`](oidc-key-rotation.md), and
+image evidence in
+[`docs/supply-chain-evidence.md`](supply-chain-evidence.md).
 
 Required operator values, secret creation, OIDC claim mapping, the migration
 sequence, and the verification steps are in
@@ -47,7 +70,8 @@ short: build and push the immutable API/worker and web images; replace all
 manifest placeholders in a reviewed overlay; create
 `aeroforge-production-secrets` and `aeroforge-oidc-jwks` out of band; configure
 PostgreSQL, S3-compatible storage, the OIDC provider, DNS, TLS, and reviewed
-NetworkPolicy CIDRs; apply with `AEROFORGE_ENABLE_PRODUCTION_API=false` and
+NetworkPolicy CIDRs (including the migration Job's PostgreSQL egress policy);
+apply with `AEROFORGE_ENABLE_PRODUCTION_API=false` and
 `AEROFORGE_ENABLE_WORKER=false`; wait for `aeroforge-migrate`; provision the
 project/tenant/membership rows; then enable both gates and run the staging
 checks.
@@ -228,32 +252,65 @@ with the staging deployment evidence.
 
 ## Web gateway, OIDC, and Kubernetes verification limits
 
-The production web image, Ingress, web ConfigMap, migration Job, and web
-NetworkPolicies exist and pass local static checks, but the following were not
+The production web image, Ingress, web ConfigMap, migration Job, web
+NetworkPolicies, and optional monitoring manifests exist. New CI workflows and
+helper scripts define repeatable checks for them, but the following were not
 run in this sandbox because it has no container runtime, registry, cluster, or
 OIDC provider:
 
 - building or starting `deploy/production/web.Dockerfile`, or running `nginx -t`
-  against the rendered server block;
+  against the rendered server block. The `Production web image` workflow
+  (`.github/workflows/production-web-image.yml` and
+  `scripts/verify-production-web-image.sh`) defines these checks and must run on
+  GitHub Actions or a Docker host before the image checks count as evidence;
+- applying the kustomization, admission under Pod Security `restricted`,
+  NetworkPolicy enforcement by the CNI, migration Job execution on PostgreSQL,
+  and secret mounting. The `Production Kubernetes smoke` workflow
+  (`.github/workflows/production-k8s-smoke.yml` and `scripts/ci-k8s-smoke.sh`)
+  defines a disposable kind + Calico check for strict manifests, Pod Security,
+  NetworkPolicy, worker RBAC, and the migration Job with an idempotent rerun.
+  It was not run in this sandbox and does not replace a real staging cluster;
 - verifying TLS termination, HTTP-to-HTTPS redirect, SSE non-buffering through
   the real ingress, and same-origin `/v1/`, `/health/`, `/oidc/`, and `/app/`
   routing;
-- real OIDC sign-in, PKCE token exchange, issuer/audience/claims mapping,
-  JWKS rotation, and project membership authorization;
-- applying the kustomization, admission under Pod Security `restricted`,
-  NetworkPolicy enforcement by the CNI, migration Job execution on PostgreSQL,
-  and secret mounting;
+- real OIDC sign-in, PKCE token exchange, issuer/audience/claims mapping, JWKS
+  rotation with a real identity provider, and project membership authorization.
+  The local mock-IdP browser E2E (`e2e/oidc-signin.spec.ts` with
+  `scripts/serve-production-oidc-e2e.mjs`) passed against the loopback HTTPS
+  test provider only. JWKS reload and claim-matrix tests passed locally, but
+  no real IdP, kubelet Secret projection, or staging sign-in was run;
+- capturing and validating real SBOM, vulnerability scan, provenance, and signed
+  attestation evidence for production images.
+  `scripts/capture-production-image-evidence.sh`,
+  `scripts/check-production-image-evidence.py`, and
+  [`docs/supply-chain-evidence.md`](supply-chain-evidence.md) are stub-tested
+  only; no real image was built, scanned, or signed here, and no CI workflow was
+  added for evidence capture;
+- scraping `/metrics` or delivering alerts. The token-gated `/metrics` endpoint
+  and optional `deploy/k8s/monitoring/production/` manifests have local contract
+  tests only; no Prometheus Operator, Alertmanager, kube-state-metrics, or
+  cluster apply was available;
+- running `scripts/verify-production-staging.sh` or
+  `scripts/load-test-production.py` against a real staging origin. Both scripts
+  were tested on loopback stubs only; see
+  [`docs/production-staging-verification.md`](production-staging-verification.md);
 - browser OpenCADStudio handoff and a real `cad-parametric` job end to end via
   the production web gateway.
 
-Local checks that did run: manifest policy validation in skeleton mode
+Local checks that did run include: manifest policy validation in skeleton mode
 (`python3 scripts/check-production-manifests.py --allow-placeholders`), strict
-validation of a placeholder-resolved fixture copy, YAML schema validation of
+validation of a resolved test-overlay fixture copy, YAML schema validation of
 the production objects (excluding `kustomization.yaml`), shell/Node/Python
-syntax checks for the web entrypoint and header renderer, and header-renderer
-checks against the CSP fixture. These checks do not substitute for the staging
-checks in [`docs/same-origin-job-service.md`](same-origin-job-service.md) and
-[`deploy/k8s/production/README.md`](../deploy/k8s/production/README.md).
+syntax checks for the web entrypoint and header renderer, header-renderer
+checks against the CSP fixture, and focused unit/contract tests for
+observability, OIDC JWKS reload and claims, staging/load scripts, and
+supply-chain script validation. These checks do not substitute for the staging
+checks in [`docs/same-origin-job-service.md`](same-origin-job-service.md),
+[`deploy/k8s/production/README.md`](../deploy/k8s/production/README.md), and
+[`docs/release-checklist.md`](release-checklist.md), nor for the workflow runs
+listed above. Keep `AEROFORGE_ENABLE_PRODUCTION_API` and
+`AEROFORGE_ENABLE_WORKER` at `false` and keep production traffic and protected
+data off the deployment until the staging evidence is recorded.
 
 ## CFD evidence last mile
 
@@ -314,7 +371,11 @@ The repository provides:
 - `integration/aeroforge_integration/production_app.py`, which mounts the
   durable OIDC job API only when `AEROFORGE_ENABLE_PRODUCTION_API=true` and
   every production readiness check passes; otherwise it stays fail-closed and
-  returns 503.
+  returns 503;
+- `integration/aeroforge_integration/observability.py` and the optional
+  monitoring manifests in `deploy/k8s/monitoring/production/` for the
+  token-gated `/metrics` endpoint and alerts, documented in
+  [`docs/production-observability.md`](production-observability.md).
 
 Before enabling it:
 
@@ -329,16 +390,23 @@ Before enabling it:
    `AEROFORGE_STORAGE_URL`; put S3-compatible credentials and any provider
    endpoint/region in that Secret. Put the reviewed JWKS document in the
    `aeroforge-oidc-jwks` Secret and mount it at
-   `/var/run/aeroforge/oidc/jwks.json`. Provide the OIDC issuer, audience, KMS/HSM
-   key reference, and solver image digest in the reviewed ConfigMap. Plan JWKS
-   rotation and Secret refresh. Set `AEROFORGE_ENABLE_PRODUCTION_API=true` for the
-   API and `AEROFORGE_ENABLE_WORKER=true` for the worker only after migration,
-   Secrets, and project rows are complete. Do not route production traffic to
-   `server.py`; that file is the SQLite local harness.
+   `/var/run/aeroforge/oidc/jwks.json`. Validate the JWKS with
+   `python3 scripts/check-oidc-jwks.py <jwks.json>`. Provide the OIDC issuer,
+   audience, KMS/HSM key reference, and solver image digest in the reviewed
+   ConfigMap. Plan JWKS rotation and Secret refresh with
+   [`docs/oidc-key-rotation.md`](oidc-key-rotation.md); the API reloads JWKS on
+   file change, unknown `kid`, and a 300-second TTL. If Prometheus scraping is
+   enabled, put a strong `AEROFORGE_METRICS_TOKEN` in the Secret. Set
+   `AEROFORGE_ENABLE_PRODUCTION_API=true` for the API and
+   `AEROFORGE_ENABLE_WORKER=true` for the worker only after migration, Secrets,
+   and project rows are complete. Do not route production traffic to `server.py`;
+   that file is the SQLite local harness.
 4. Generate the TypeScript client from the OpenAPI contract or keep the existing
    typed transport contract synchronized by CI.
 5. Run restart, idempotency, retry, cancellation, heartbeat, duplicate-worker,
-   quota, and cross-tenant tests against staging.
+   quota, and cross-tenant tests against staging. Use
+   `scripts/verify-production-staging.sh` and `scripts/load-test-production.py`
+   to retain gateway and load/SSE evidence; they are loopback-stub-tested only.
 6. Wire the browser through the production web image and either
    `/job-service-config.json` (built-in OIDC + PKCE) or a same-origin host OIDC
    adapter as described in [`docs/same-origin-job-service.md`](same-origin-job-service.md).
@@ -360,7 +428,9 @@ Configure:
 - access-token `aud` matching `aeroforge-api` and `tenant_id`/`tid`, `roles`,
   and `project_ids` claims matching `integration/aeroforge_integration/oidc.py`;
 - server-side role and tenant/project authorization;
-- KMS/HSM signing-key reference and rotation procedure;
+- KMS/HSM signing-key reference and rotation procedure; follow
+  [`docs/oidc-key-rotation.md`](oidc-key-rotation.md) for JWKS and Secret
+  rotation, and validate the mounted JWKS with `scripts/check-oidc-jwks.py`;
 - HTTPS ingress with exact origin/CORS/CSRF policy;
 - rate limits, request-size limits, concurrency quotas, and abuse controls;
 - rootless, read-only worker execution with reviewed egress, plus a separate
@@ -368,19 +438,25 @@ Configure:
 - audit event retention and alerting;
 - independent threat-model and penetration review.
 
-`integration/aeroforge_integration/oidc.py` validates RS256/ES256 JWTs and drops
-unknown roles. It does not replace an identity provider, key rotation, ingress,
-or a security review.
+`integration/aeroforge_integration/oidc.py` validates RS256/ES256 JWTs, drops
+unknown roles, and safely reloads the mounted JWKS file. It does not replace an
+identity provider, operator key rotation (see
+[`docs/oidc-key-rotation.md`](oidc-key-rotation.md)), ingress, or a security
+review.
 
 ## Operations gate
 
 Before staged rollout, record:
 
 - queue depth, job latency, CPU, memory, disk, and failure-rate dashboards;
-- alerts and on-call ownership;
+- alerts and on-call ownership, including a live scrape and alert delivery
+  check for the optional manifests in `deploy/k8s/monitoring/production/` (see
+  [`docs/production-observability.md`](production-observability.md));
 - cancellation/timeout and failed-run retention tests;
 - backup/restore and disaster-recovery objectives;
-- staging deployment with the same images and configuration shape;
+- staging deployment with the same images and configuration shape, including
+  saved output from `scripts/verify-production-staging.sh` and
+  `scripts/load-test-production.py`;
 - a measured Kubernetes worker and solver-pod run, including the real-cluster
   smoke test output;
 - a measured Slurm run only if Slurm is part of the supported product;

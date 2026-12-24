@@ -225,6 +225,9 @@ reviewed rows so:
   on TCP 443 only.
 - `aeroforge-worker-egress` has no ingress and allows only DNS, the Kubernetes
   API server on TCP 443, PostgreSQL on TCP 5432, and the object store on TCP 443.
+- `aeroforge-migration-egress` selects the migration Job and allows only DNS
+  and PostgreSQL on TCP 5432. It has no ingress rules; the default deny covers
+  ingress.
 - `aeroforge-solver-sandbox` selects `solver-sandbox` and denies all ingress and
   egress.
 - `aeroforge-web-ingress` accepts TCP 8080 only from the reviewed ingress
@@ -238,6 +241,34 @@ NetworkPolicy enforcement depends on the cluster CNI. The web/API/worker split
 above is not a claim that policy is enforced until the staging smoke test
 verifies it.
 
+## Disposable CI smoke test
+
+`.github/workflows/production-k8s-smoke.yml` runs `scripts/ci-k8s-smoke.sh` on
+pull requests and pushes to `main`. The job creates a disposable kind cluster
+with pinned node and Calico images, renders a temporary test-only overlay from
+this directory, and runs strict `scripts/check-production-manifests.py` on it.
+It then checks:
+
+- Pod Security `restricted` admits the production workloads and rejects a root
+  test pod;
+- Calico enforces the production NetworkPolicies: default-deny blocks a
+  default-namespace pod, solver-sandbox pods cannot reach any peer, and web pods
+  can reach API pods only on the allowed port;
+- worker RBAC manages only `batch/jobs` in `aeroforge`;
+- the production `migration-job.yaml` applies `001..004` against in-cluster
+  PostgreSQL, records 4 checksummed rows, and is idempotent on rerun.
+
+The job builds a minimal CI-only migration test image from
+`deploy/k8s/ci/migrate.Dockerfile`. It is not the production runner image and
+does not publish it. The test overlay uses test-only hostnames, a test UUID,
+and test-only CI image digests; it is never committed or deployed. The smoke
+test fails closed if the production NetworkPolicies do not permit the migration
+Job's egress to DNS (TCP/UDP 53) and PostgreSQL (TCP 5432); it does not add a
+CI-only allow rule to hide a production policy gap.
+
+This job does not replace staging verification: it does not run real OIDC
+sign-in, ingress/TLS, object storage, the real runner image, or a solver Job.
+
 ## Validation limits
 
 - No `kubectl`, container runtime, registry, cluster, or OIDC provider exists
@@ -247,6 +278,9 @@ verifies it.
 - The manifest policy script and YAML schema validation run locally (see
   `docs/production-operator-handoff.md`). They do not prove cluster admission,
   CNI policy, or runtime behavior.
+- The disposable CI smoke job in `.github/workflows/production-k8s-smoke.yml`
+  is defined for GitHub Actions runners with Docker; it must run in CI or on a
+  Docker/kind host before its checks count as evidence.
 - `docs/same-origin-job-service.md`, `docs/production-operator-handoff.md`, and
   `docs/release-checklist.md` list the staging checks and evidence required
   before claiming end-to-end production readiness.

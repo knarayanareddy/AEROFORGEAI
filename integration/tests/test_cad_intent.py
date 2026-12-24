@@ -206,6 +206,134 @@ class CadIntentParserTests(unittest.TestCase):
         self.assertEqual(flange["request"]["parameters"]["bolt_hole_count"], 6)
         self.assertIn("6x 8mm bolt holes", flange["evidence"]["bolt_hole_count"])
 
+    def test_flange_od_suffix_metric_thread_count_and_assumption(self):
+        prompt = (
+            "flange 150 mm OD, 12 mm thick, 40 mm bore, 110 mm bolt circle, "
+            "8 M10 holes on 110 mm bolt circle"
+        )
+        result = parse_cad_prompt(prompt)
+        self.assertEqual(result["request"]["template"], "flange-3d")
+        self.assertEqual(
+            result["request"]["parameters"],
+            {
+                "outer_diameter_m": 0.15,
+                "thickness_m": 0.012,
+                "bore_diameter_m": 0.04,
+                "bolt_circle_diameter_m": 0.11,
+                "bolt_hole_diameter_m": 0.011,
+                "bolt_hole_count": 8,
+            },
+        )
+        self.assertEqual(result["evidence"]["outer_diameter_m"], "150 mm OD")
+        self.assertEqual(result["evidence"]["bolt_hole_diameter_m"], "M10")
+        self.assertEqual(result["evidence"]["bolt_hole_count"], "8 M10 holes")
+        assumption = result["defaults"]["bolt_hole_diameter_m"]
+        self.assertIn("ISO 273", assumption)
+        self.assertIn("11 mm", assumption)
+        self.assertIn("clearance", assumption)
+        self.assertEqual(set(result["defaults"]), {"bolt_hole_diameter_m"})
+
+        for variant in (
+            "flange 150 mm OD, 12 mm thick, 40 mm bore, 110 mm bolt circle, 8 holes M10",
+            "flange 150 mm OD, 12 mm thick, 40 mm bore, 110 mm bolt circle, 8x M10 clearance bolt holes",
+        ):
+            with self.subTest(variant=variant):
+                parsed = parse_cad_prompt(variant)
+                self.assertEqual(parsed["request"]["parameters"]["bolt_hole_count"], 8)
+                self.assertAlmostEqual(
+                    parsed["request"]["parameters"]["bolt_hole_diameter_m"], 0.011
+                )
+                self.assertIn("ISO 273", parsed["defaults"]["bolt_hole_diameter_m"])
+
+        with self.assertRaisesRegex(ValueError, "unsupported metric thread size M99"):
+            parse_cad_prompt(
+                "flange 150 mm OD, 12 mm thick, 40 mm bore, 110 mm bolt circle, 8 M99 holes"
+            )
+        with self.assertRaisesRegex(ValueError, "conflicting values for bolt_hole_diameter_m"):
+            parse_cad_prompt(
+                "flange 150 mm OD, 12 mm thick, 40 mm bore, 110 mm bolt circle, "
+                "8 mm bolt hole diameter, 8 M10 holes"
+            )
+
+    def test_bracket_counts_and_metric_clearance(self):
+        prompt = (
+            "bracket 120 mm long, 80 mm wide, 6 mm thick, "
+            "add 4 holes 6mm at the corners"
+        )
+        result = parse_cad_prompt(prompt)
+        self.assertEqual(result["request"]["template"], "mounting-bracket-3d")
+        self.assertAlmostEqual(result["request"]["parameters"]["hole_diameter_m"], 0.006)
+        self.assertEqual(result["evidence"]["hole_diameter_m"], "holes 6mm")
+        self.assertNotIn("hole_diameter_m", result["defaults"])
+
+        metric = parse_cad_prompt(
+            "bracket 120 mm long, 80 mm wide, 6 mm thick, 4 M6 holes at the corners"
+        )
+        self.assertAlmostEqual(metric["request"]["parameters"]["hole_diameter_m"], 0.0066)
+        self.assertEqual(metric["evidence"]["hole_diameter_m"], "M6")
+        self.assertIn("ISO 273", metric["defaults"]["hole_diameter_m"])
+
+        for bad in (
+            "bracket 120 mm long, 80 mm wide, 6 mm thick, 8 M6 holes at the corners",
+            "bracket 120 mm long, 80 mm wide, 6 mm thick, 8 holes at the corners",
+            "mounting bracket 120 mm long 80 mm wide 6 mm thick add 8 M6 holes at the corners",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, "exactly 4 corner holes"):
+                    parse_cad_prompt(bad)
+
+        # The current grammar has no edit context: a standalone add request must
+        # fail closed and must never fall back to four default holes.
+        for standalone in (
+            "add 4 holes 6mm at the corners",
+            "add 8 M6 holes at the corners",
+        ):
+            with self.subTest(standalone=standalone):
+                with self.assertRaisesRegex(ValueError, "unsupported CAD prompt"):
+                    parse_cad_prompt(standalone)
+
+    def test_negations_shapes_modifiers_material_and_edits_fail_closed(self):
+        cases = (
+            (
+                "mounting bracket 120 mm long 80 mm wide 6 mm thick with no 4mm holes",
+                "negated hole request",
+            ),
+            (
+                "mounting bracket 120 mm long 80 mm wide 6 mm thick without holes",
+                "negated hole request",
+            ),
+            (
+                "flange 150 mm OD, 12 mm thick, 40 mm bore, 110 mm bolt circle without bolt holes",
+                "negated hole request",
+            ),
+            ("L-shaped bracket 100x50x8", "unsupported shape"),
+            ("bracket 120 mm long 80 mm wide 6 mm thick L bracket", "unsupported shape"),
+            ("bracket 120 mm long 80 mm wide 6 mm thick counterbored", "unsupported feature"),
+            ("bracket 120 mm long 80 mm wide 6 mm thick slot", "unsupported feature"),
+            ("bracket 120 mm long 80 mm wide 6 mm thick chamfer 2mm", "unsupported feature"),
+            (
+                "flange 150 mm OD, 12 mm thick, 40 mm bore, 110 mm bolt circle, 8 M10 tapped holes",
+                "tapped or threaded",
+            ),
+            (
+                "flange 150 mm OD, 12 mm thick, 40 mm bore, 110 mm bolt circle, 8 M10 threaded holes",
+                "tapped or threaded",
+            ),
+            ("bracket 120 mm long 80 mm wide 6 mm thick 304", "unmatched or unsupported number '304'"),
+            ("wedge theta 10 deg 304", "unmatched or unsupported number '304'"),
+            ("bracket 120 mm long 80 mm wide 6 mm thick stainless", "material selection"),
+            ("bracket 120 mm long 80 mm wide 6 mm thick with 99 mm extra", "unmatched or unsupported number '99'"),
+            ("remove hole 3", "edit or removal directives"),
+            ("make the plate 120x80x8", "edit directives"),
+            ("delete last feature", "edit or removal directives"),
+            ("bracket 120 mm long 80 mm wide 6 mm thick update hole diameter 8mm", "edit or removal directives"),
+            ("bracket 120 mm long 80 mm wide 6 mm thick remove hole 3", "edit or removal directives"),
+        )
+        for prompt, expected in cases:
+            with self.subTest(prompt=prompt):
+                with self.assertRaisesRegex(ValueError, expected):
+                    parse_cad_prompt(prompt)
+
     def test_cross_pattern_conflicts_and_unsupported_angle_units_fail_closed(self):
         cases = (
             (

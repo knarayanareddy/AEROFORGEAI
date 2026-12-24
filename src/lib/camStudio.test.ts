@@ -9,6 +9,7 @@ import {
   CAM_STUDIO_PLAN_SCHEMA,
   CAM_STUDIO_SCHEMA,
   CAM_STUDIO_STORAGE_KEY,
+  MATERIALS,
   POSTS,
   addCamOperation,
   createDefaultCamProject,
@@ -27,6 +28,7 @@ import {
   updateCamOperation,
   validateCamStudioProject,
   type CamOperation,
+  type CamStudioPlan,
   type CamStudioProject,
 } from './camStudio';
 
@@ -101,28 +103,51 @@ describe('CAM studio project model', () => {
     expect(project.tools[0]).toMatchObject({ type: 'end_mill', diameterMm: 6, flutes: 2, feedMmMin: 600, plungeMmMin: 180, spindleRpm: 12000 });
     expect(project.tools[2]).toMatchObject({ type: 'drill', diameterMm: 8, feedMmMin: 80, plungeMmMin: 80, spindleRpm: 3000 });
     expect(project.operations).toEqual([]);
-    expect(project.postId).toBe('grbl');
+    expect(project.postId).toBe('linuxcnc');
     expect(project.safeZMm).toBe(10);
     expect(project.workOffset).toBe('G54');
     expect(project.machine).toEqual({
       name: 'Generic 3-axis mill', axes: 3, travelXMm: 300, travelYMm: 200, travelZMm: 120,
       maxFeedMmMin: 5000, maxSpindleRpm: 24000, supportsToolChange: true, clearanceMm: 1,
     });
+    expect(project.material).toBeUndefined();
     expect(createDefaultMachineProfile()).toEqual(project.machine);
     expect(POSTS.map((post) => post.id)).toEqual(['grbl', 'linuxcnc', 'fanuc']);
+    expect(POSTS.map((post) => [post.id, post.supportsToolLengthOffset])).toEqual([
+      ['grbl', false], ['linuxcnc', true], ['fanuc', true],
+    ]);
+    expect(MATERIALS.map((material) => material.id)).toEqual([
+      'aluminum_6061', 'mild_steel_1018', 'brass_360',
+    ]);
     expect(validateCamStudioProject(project)).toEqual({ ok: true, project });
     const json = serializeCamStudioProject(project);
     expect(json.endsWith('\n')).toBe(true);
     expect(parseCamStudioProject(json)).toEqual(project);
   });
 
-  it('loads legacy projects without a machine profile with defaults', () => {
+  it('loads legacy projects without a machine profile or material with defaults', () => {
     const project = createDefaultCamProject();
     const legacy = JSON.parse(JSON.stringify(project)) as Record<string, unknown>;
     delete legacy.machine;
+    delete legacy.material;
     const parsed = parseCamStudioProject(JSON.stringify(legacy));
     expect(parsed.machine).toEqual(createDefaultMachineProfile());
+    expect(parsed.material).toBeUndefined();
     expect(parsed).toEqual(project);
+  });
+
+  it('validates explicit material profiles and rejects unknown material', () => {
+    const base = createDefaultCamProject();
+    for (const material of MATERIALS) {
+      const parsed = parseCamStudioProject(JSON.stringify({ ...base, material: material.id }));
+      expect(parsed.material).toBe(material.id);
+      const plan = planCamOperations({ ...parsed, operations: [] });
+      expect(plan.material).toEqual({ id: material.id, label: material.label, assumed: false });
+    }
+    for (const material of ['titanium', 'aluminum', '', null, 42]) {
+      expect(validateCamStudioProject({ ...base, material }).ok, String(material)).toBe(false);
+    }
+    expect(() => parseCamStudioProject(JSON.stringify({ ...base, material: 'unknown' }))).toThrow(/material must be one of/i);
   });
 
   it('validates machine profile fields fail-closed', () => {
@@ -679,28 +704,33 @@ describe('CAM G-code posts', () => {
     return { ...project, postId };
   }
 
-  it('renders distinct GRBL, LinuxCNC, and Fanuc-style output with safe retracts', () => {
-    const grblSingle = addCamOperation(projectWithSketch(rectangleSketch()), 'profile');
-    const grbl = renderCamGcode(grblSingle);
+  it('renders LinuxCNC and Fanuc-style output with offsets, coolant, and safe retracts', () => {
     const linuxcnc = renderCamGcode(richProject('linuxcnc'));
     const fanuc = renderCamGcode(richProject('fanuc'));
-    for (const gcode of [grbl, linuxcnc, fanuc]) {
+    for (const gcode of [linuxcnc, fanuc]) {
       for (const token of ['G21', 'G90', 'G94', 'G17', 'G40', 'G49', 'G54', 'G0 Z10.000', 'G1 Z', 'M30', '(STARTING PLAN - DECLARED MACHINE LIMITS ONLY, NOT CERTIFIED)']) {
         expect(gcode).toContain(token);
       }
       expect(gcode).not.toMatch(/\b(?:NaN|Infinity)\b/);
       expect(gcode.endsWith('\n')).toBe(true);
+      expect(gcode).toContain('M8');
+      expect(gcode).toContain('M9');
+      expect(gcode).toContain('G43 H1');
+      expect(gcode).toContain('G43 H2');
+      expect(gcode).toContain('G43 H3');
+      const lines = gcode.trimEnd().split('\n');
+      const bodyLines = lines.filter((line) => line !== '%');
+      const programEnd = bodyLines.slice(-4).join('\n');
+      expect(programEnd).toMatch(/M9[\s\S]*M0?5[\s\S]*G49[\s\S]*M30/);
+      for (const tool of [1, 2, 3]) {
+        const toolLine = lines.findIndex((line) => line.includes(`T${tool} M`));
+        expect(toolLine).toBeGreaterThan(0);
+        expect(lines.slice(0, toolLine).some((line) => line.includes('G0 Z10.000'))).toBe(true);
+        expect(lines[toolLine + 1]).toContain(`G43 H${tool}`);
+        const spindleLine = lines.findIndex((line, index) => index > toolLine && /M0?3 S/.test(line));
+        expect(lines[spindleLine + 1].endsWith('M8')).toBe(true);
+      }
     }
-    expect(grbl.startsWith('%')).toBe(false);
-    expect(grbl).toContain('(CHANGE TOOL T2 3 mm end mill D3.000)');
-    expect(grbl).not.toContain('\nT2 M6');
-
-    const grblMulti = planCamOperations(richProject('grbl'));
-    expect(grblMulti.passed).toBe(false);
-    expect(grblMulti.errors.join(' ')).toMatch(/grbl cannot execute automatic tool changes/i);
-    expect(() => renderCamGcode(richProject('grbl'))).toThrow(/CAM plan has errors/);
-    expect(() => renderCamGcode(richProject('grbl'), { ...grblMulti, errors: [], passed: true })).toThrow(/GRBL post cannot execute automatic tool changes/i);
-
     expect(linuxcnc.startsWith('%\n')).toBe(true);
     expect(linuxcnc).toContain('\nT1 M6\n');
     expect(linuxcnc).toContain('\nT2 M6\n');
@@ -715,26 +745,102 @@ describe('CAM G-code posts', () => {
     expect(fanuc).toContain('M03 S12000');
     expect(fanuc).toContain('M05');
     expect(fanuc.trimEnd().endsWith('%')).toBe(true);
-    expect(grbl).not.toBe(linuxcnc);
     expect(linuxcnc).not.toBe(fanuc);
   });
 
-  it('uses per-operation overrides and throws when the plan has errors', () => {
-    let project = projectWithSketch(rectangleSketch());
-    project = addCamOperation(project, 'profile');
-    project = updateCamOperation(project, 'op-1', {
-      feedMmMin: 450, plungeMmMin: 150, spindleRpm: 9000, depthMm: 3, stepdownMm: 3,
-    });
-    const gcode = renderCamGcode(project);
-    expect(gcode).toContain('M3 S9000');
-    expect(gcode).toContain('F150.000');
-    expect(gcode).toContain('F450.000');
+  it('fails closed for GRBL posts that cannot safely emit G43 H/G49 tool length offsets', () => {
+    const grblSingle = { ...addCamOperation(projectWithSketch(rectangleSketch()), 'profile'), postId: 'grbl' as const };
+    expect(planCamOperations(grblSingle).passed).toBe(true);
+    expect(() => renderCamGcode(grblSingle)).toThrow(/cannot safely emit G43 H tool length offsets/i);
+    expect(() => renderCamGcode(grblSingle)).toThrow(/choose linuxcnc or fanuc/i);
 
+    const grblMulti = planCamOperations(richProject('grbl'));
+    expect(grblMulti.passed).toBe(false);
+    expect(grblMulti.errors.join(' ')).toMatch(/grbl cannot execute automatic tool changes/i);
+    expect(() => renderCamGcode(richProject('grbl'))).toThrow(/CAM plan has errors/);
+    const bypassed = {
+      ...grblMulti,
+      errors: [],
+      passed: true,
+      machineValidation: { ...grblMulti.machineValidation, errors: [], passed: true },
+    };
+    expect(() => renderCamGcode(richProject('grbl'), bypassed)).toThrow(/cannot safely emit G43 H/i);
+  });
+
+  it('uses explicit material profiles and records a default material assumption', () => {
+    const assumed = renderCamGcode(richProject('linuxcnc'));
+    const assumedPlan = planCamOperations(richProject('linuxcnc'));
+    expect(assumedPlan.material).toEqual({ id: 'aluminum_6061', label: 'Aluminum 6061', assumed: true });
+    expect(assumedPlan.warnings).toContain('Material not specified; using aluminum_6061 feeds/speeds as a recorded default assumption. Select a material profile before machining.');
+    expect(assumed).toContain('(MATERIAL: ALUMINUM_6061 - NOT SPECIFIED; DEFAULT ASSUMPTION)');
+    expect(renderSetupSheet(richProject('linuxcnc'), assumedPlan)).toContain('Material: Aluminum 6061 (NOT SPECIFIED — default assumption)');
+
+    const mildSteel = renderCamGcode({ ...richProject('linuxcnc'), material: 'mild_steel_1018' });
+    expect(mildSteel).not.toContain('NOT SPECIFIED; DEFAULT ASSUMPTION');
+    expect(mildSteel).toContain('(MATERIAL: MILD_STEEL_1018 - SPECIFIED)');
+    expect(mildSteel).toContain('M3 S6000');
+    expect(mildSteel).toContain('M3 S1500');
+    expect(mildSteel).toContain('F72.000');
+    expect(mildSteel).toContain('F240.000');
+    expect(mildSteel).toContain('F40.000');
+    expect(mildSteel).toContain('F120.000');
+    expect(mildSteel).toContain('F32.000');
+    expect(renderSetupSheet({ ...richProject('linuxcnc'), material: 'mild_steel_1018' })).toContain('Material: Mild steel 1018 (specified)');
+
+    const brass = planCamOperations({ ...richProject('linuxcnc'), material: 'brass_360' });
+    expect(brass.material).toEqual({ id: 'brass_360', label: 'Brass 360', assumed: false });
+    const brassGcode = renderCamGcode({ ...richProject('linuxcnc'), material: 'brass_360' }, brass);
+    expect(brassGcode).toContain('M3 S10800');
+    expect(brassGcode).toContain('F135.000');
+    expect(brassGcode).toContain('F480.000');
+    expect(brass.warnings.some((warning) => warning.includes('Material not specified'))).toBe(false);
+
+    const overridden = renderCamGcode({ ...richProject('linuxcnc'), material: 'mild_steel_1018' });
+    expect(overridden).not.toContain('M3 S9000');
+    const explicit = renderCamGcode(updateCamOperation({ ...richProject('linuxcnc'), material: 'mild_steel_1018' }, 'op-1', {
+      feedMmMin: 450, plungeMmMin: 150, spindleRpm: 9000,
+    }));
+    expect(explicit).toContain('M3 S9000');
+    expect(explicit).toContain('F150.000');
+    expect(explicit).toContain('F450.000');
+  });
+
+  it('blocks invalid, empty, and out-of-stock plans from all exports', () => {
     const emptyProfile = addCamOperation(createDefaultCamProject(), 'profile');
     const badPlan = planCamOperations(emptyProfile);
     expect(() => renderCamGcode(emptyProfile, badPlan)).toThrow(/CAM plan has errors/);
-    expect(() => renderCamGcode({ ...emptyProfile, postId: 'grbl' }, { ...planCamOperations(updateCamOperation(emptyProfile, 'op-1', { enabled: false })), schema: CAM_STUDIO_PLAN_SCHEMA })).not.toThrow();
-    expect(() => renderCamGcode({ ...emptyProfile, postId: 'bad' as CamStudioProject['postId'] })).toThrow();
+
+    const disabled = { ...updateCamOperation(emptyProfile, 'op-1', { enabled: false }), postId: 'linuxcnc' as const };
+    const disabledPlan = { ...planCamOperations(disabled), schema: CAM_STUDIO_PLAN_SCHEMA };
+    expect(disabledPlan.operations).toEqual([]);
+    expect(() => renderCamGcode(disabled, disabledPlan)).toThrow(/no toolpaths/i);
+    expect(() => exportCamToolpathSvg(disabled, disabledPlan)).toThrow(/no toolpaths/i);
+    expect(() => exportCamToolpathDxf(disabled, disabledPlan)).toThrow(/no toolpaths/i);
+    expect(() => renderCamGcode({ ...emptyProfile, postId: 'bad' as CamStudioProject['postId'] })).toThrow(/Invalid CAM studio project/i);
+
+    const valid = { ...addCamOperation(projectWithSketch(rectangleSketch()), 'profile'), postId: 'linuxcnc' as const };
+    const validPlan = planCamOperations(valid);
+    expect(validPlan.passed).toBe(true);
+    const fabricatedStockPlan: CamStudioPlan = {
+      ...validPlan,
+      operations: validPlan.operations.map((operation) => ({
+        ...operation,
+        passes: operation.passes.map((pass) => ({
+          ...pass,
+          points: pass.points.map((point) => ({ x: point.x + 500, y: point.y })),
+        })),
+      })),
+    };
+    expect(() => renderCamGcode(valid, fabricatedStockPlan)).toThrow(/leaves stock XY bounds/i);
+    expect(() => exportCamToolpathSvg(valid, fabricatedStockPlan)).toThrow(/leaves stock XY bounds/i);
+    expect(() => exportCamToolpathDxf(valid, fabricatedStockPlan)).toThrow(/leaves stock XY bounds/i);
+
+    const deepProject = { ...updateCamOperation(valid, 'op-1', { depthMm: 10, stepdownMm: 10 }) };
+    const failedSimulation = simulateStockRemoval(deepProject, undefined, 20);
+    expect(failedSimulation.gougeCount).toBeGreaterThan(0);
+    expect(() => renderCamGcode(deepProject)).toThrow(/cuts below stock bottom/i);
+    expect(() => exportCamToolpathSvg(deepProject)).toThrow(/cuts below stock bottom/i);
+    expect(() => exportCamToolpathDxf(deepProject)).toThrow(/cuts below stock bottom/i);
   });
 });
 

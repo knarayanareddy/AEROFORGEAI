@@ -1,0 +1,45 @@
+# Build and runtime-test the production web image on pull requests and main.
+# The local development sandbox has no Docker runtime; this workflow is the
+# reproducible Docker check for deploy/production/web.Dockerfile.
+
+name: Production web image
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  production-web-image:
+    name: Build and runtime-test the production web image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Immutable multi-arch index digests resolved from Docker Hub on 2026-12-24.
+      NODE_BASE_DIGEST: sha256:51eff88af6dff26f59316b6e356188ffa2c422bd3c3b76f2556a2e7e89d080bd
+      NGINX_BASE_DIGEST: sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0
+      WEB_IMAGE: aeroforge-web:ci
+      STUB_IMAGE: node:22.12.0-alpine@sha256:51eff88af6dff26f59316b6e356188ffa2c422bd3c3b76f2556a2e7e89d080bd
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Build the production web image with Docker
+        run: |
+          docker build --pull \
+            --build-arg NODE_BASE_DIGEST="$NODE_BASE_DIGEST" \
+            --build-arg NGINX_BASE_DIGEST="$NGINX_BASE_DIGEST" \
+            -f deploy/production/web.Dockerfile \
+            -t "$WEB_IMAGE" .
+          test "$(docker image inspect --format '{{.Config.User}}' "$WEB_IMAGE")" = "101:101"
+
+      - name: Verify nginx config, routes, headers, and fail-closed startup
+        env:
+          IMAGE: ${{ env.WEB_IMAGE }}
+        run: scripts/verify-production-web-image.sh

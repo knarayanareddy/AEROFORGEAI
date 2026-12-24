@@ -27,6 +27,22 @@ export type MillingToolType = 'end_mill' | 'ball_end_mill' | 'bull_end_mill';
 export type ToolType = MillingToolType | 'drill';
 export type CamOperationType = 'facing' | 'profile' | 'pocket' | 'drill';
 export type MachineGateCheckId = 'axes' | 'travel' | 'feed' | 'spindle' | 'tool_change' | 'clearance';
+export type CamMaterialId = 'aluminum_6061' | 'mild_steel_1018' | 'brass_360';
+
+export interface CamMaterialProfile {
+  id: CamMaterialId;
+  label: string;
+  /** Multipliers applied to the tool feed, plunge, and spindle defaults. */
+  feedScale: number;
+  plungeScale: number;
+  spindleScale: number;
+}
+
+export interface CamMaterialSelection {
+  id: CamMaterialId;
+  label: string;
+  assumed: boolean;
+}
 
 export interface CamMachineProfile {
   name: string;
@@ -104,6 +120,7 @@ export interface CamStudioProject {
   safeZMm: number;
   workOffset: string;
   machine: CamMachineProfile;
+  material?: CamMaterialId;
 }
 
 export interface ToolpathPass {
@@ -140,6 +157,7 @@ export interface CamStudioPlan {
   estimatedCutLengthMm: number;
   estimatedTimeSec: number;
   machineValidation: MachineValidationResult;
+  material: CamMaterialSelection;
 }
 
 export interface StockSimulation {
@@ -154,13 +172,27 @@ export interface StockSimulation {
   toolTypes: ToolType[];
 }
 
-export const POSTS: ReadonlyArray<{ id: PostId; name: string; description: string; automaticToolChange: boolean }> = [
-  { id: 'grbl', name: 'GRBL', description: 'GRBL-style mill output. Tool changes are comments only; multi-tool plans fail validation.', automaticToolChange: false },
-  { id: 'linuxcnc', name: 'LinuxCNC', description: 'LinuxCNC-style output with % program markers and T/M6 tool changes.', automaticToolChange: true },
-  { id: 'fanuc', name: 'Fanuc-style', description: 'Fanuc-style output with N line numbers, M06 tool changes, and M03/M05 spindle codes.', automaticToolChange: true },
+export const POSTS: ReadonlyArray<{
+  id: PostId;
+  name: string;
+  description: string;
+  automaticToolChange: boolean;
+  supportsToolLengthOffset: boolean;
+}> = [
+  { id: 'grbl', name: 'GRBL', description: 'GRBL-style mill output. Tool changes are comments only and G43 H is not supported; rendering fails closed until you choose LinuxCNC or Fanuc-style.', automaticToolChange: false, supportsToolLengthOffset: false },
+  { id: 'linuxcnc', name: 'LinuxCNC', description: 'LinuxCNC-style output with % program markers, G43 H tool length offsets, coolant, and T/M6 tool changes.', automaticToolChange: true, supportsToolLengthOffset: true },
+  { id: 'fanuc', name: 'Fanuc-style', description: 'Fanuc-style output with N line numbers, G43 H offsets, coolant, M06 tool changes, and M03/M05 spindle codes.', automaticToolChange: true, supportsToolLengthOffset: true },
 ];
 
-const PROJECT_KEYS = ['schema', 'name', 'units', 'sketch', 'stock', 'tools', 'operations', 'postId', 'safeZMm', 'workOffset', 'machine'] as const;
+export const MATERIALS: ReadonlyArray<CamMaterialProfile> = [
+  { id: 'aluminum_6061', label: 'Aluminum 6061', feedScale: 1, plungeScale: 1, spindleScale: 1 },
+  { id: 'mild_steel_1018', label: 'Mild steel 1018', feedScale: 0.4, plungeScale: 0.4, spindleScale: 0.5 },
+  { id: 'brass_360', label: 'Brass 360', feedScale: 0.8, plungeScale: 0.75, spindleScale: 0.9 },
+];
+export const DEFAULT_MATERIAL_ID: CamMaterialId = 'aluminum_6061';
+
+const MATERIAL_IDS: readonly CamMaterialId[] = MATERIALS.map((material) => material.id);
+const PROJECT_KEYS = ['schema', 'name', 'units', 'sketch', 'stock', 'tools', 'operations', 'postId', 'safeZMm', 'workOffset', 'machine', 'material'] as const;
 const STOCK_KEYS = ['originXMm', 'originYMm', 'widthMm', 'heightMm', 'thicknessMm'] as const;
 const MACHINE_KEYS = [
   'name', 'axes', 'travelXMm', 'travelYMm', 'travelZMm',
@@ -286,11 +318,36 @@ export function createDefaultCamProject(sketch?: CadSketchDocument): CamStudioPr
     stock: { originXMm: -5, originYMm: -5, widthMm: 130, heightMm: 90, thicknessMm: 6 },
     tools: clone(DEFAULT_TOOLS),
     operations: [],
-    postId: 'grbl',
+    postId: 'linuxcnc',
     safeZMm: 10,
     workOffset: 'G54',
     machine: createDefaultMachineProfile(),
   };
+}
+
+function materialProfileFor(id: CamMaterialId | undefined): CamMaterialProfile {
+  const resolved = id ?? DEFAULT_MATERIAL_ID;
+  const profile = MATERIALS.find((material) => material.id === resolved);
+  if (!profile) throw new Error(`Unknown CAM material "${String(id)}".`);
+  return profile;
+}
+
+function materialSelectionFor(project: Pick<CamStudioProject, 'material'>): CamMaterialSelection {
+  const profile = materialProfileFor(project.material);
+  return { id: profile.id, label: profile.label, assumed: project.material === undefined };
+}
+
+function materialSelectionForInvalidProject(value: unknown): CamMaterialSelection {
+  if (isRecord(value) && typeof value.material === 'string' && MATERIAL_IDS.includes(value.material as CamMaterialId)) {
+    return materialSelectionFor({ material: value.material as CamMaterialId });
+  }
+  return materialSelectionFor({ material: undefined });
+}
+
+function roundRate(value: number): number {
+  if (!Number.isFinite(value)) throw new Error('Non-finite feed or spindle rate in CAM calculation.');
+  const rounded = Number(value.toFixed(3));
+  return Object.is(rounded, -0) ? 0 : rounded;
 }
 
 function validateMachineProfile(raw: unknown): CamMachineProfile {
@@ -415,6 +472,13 @@ export function validateCamStudioProject(value: unknown): { ok: true; project: C
     if (typeof value.postId !== 'string' || !POST_IDS.includes(value.postId as PostId)) {
       throw new Error('postId must be grbl, linuxcnc, or fanuc.');
     }
+    let material: CamMaterialId | undefined;
+    if (value.material !== undefined) {
+      if (typeof value.material !== 'string' || !MATERIAL_IDS.includes(value.material as CamMaterialId)) {
+        throw new Error(`material must be one of: ${MATERIAL_IDS.join(', ')}.`);
+      }
+      material = value.material as CamMaterialId;
+    }
     const safeZMm = requireFinite(value.safeZMm, 'safeZMm');
     if (safeZMm < 0) throw new Error('safeZMm must be zero or greater.');
     const workOffset = requireNonEmptyString(value.workOffset, 'workOffset', 16);
@@ -438,6 +502,7 @@ export function validateCamStudioProject(value: unknown): { ok: true; project: C
         safeZMm,
         workOffset,
         machine,
+        ...(material === undefined ? {} : { material }),
       },
     };
   } catch (error) {
@@ -1054,15 +1119,21 @@ function operationCost(passes: ToolpathPass[], holes: ToolpathHole[], feedMmMin:
   return { cutLengthMm: roundMm(cutLength, 6), estimatedTimeSec: roundMm(time, 6) };
 }
 
-function effectiveRates(operation: CamOperation, tool: ToolDefinition): { feedMmMin: number; plungeMmMin: number; spindleRpm: number } {
+function effectiveRates(
+  operation: CamOperation,
+  tool: ToolDefinition,
+  material: CamMaterialProfile,
+): { feedMmMin: number; plungeMmMin: number; spindleRpm: number } {
+  // Operation-level values are explicit absolute overrides. When they are
+  // absent, scale the tool's declared default rates by the selected material.
   return {
-    feedMmMin: operation.feedMmMin ?? tool.feedMmMin,
-    plungeMmMin: operation.plungeMmMin ?? tool.plungeMmMin,
-    spindleRpm: operation.spindleRpm ?? tool.spindleRpm,
+    feedMmMin: operation.feedMmMin ?? roundRate(tool.feedMmMin * material.feedScale),
+    plungeMmMin: operation.plungeMmMin ?? roundRate(tool.plungeMmMin * material.plungeScale),
+    spindleRpm: operation.spindleRpm ?? roundRate(tool.spindleRpm * material.spindleScale),
   };
 }
 
-function planFacing(project: CamStudioProject, operation: CamOperation, tool: ToolDefinition): ToolpathOperation {
+function planFacing(project: CamStudioProject, operation: CamOperation, tool: ToolDefinition, material: CamMaterialProfile): ToolpathOperation {
   if (!isMillingToolType(tool.type)) {
     throw new Error('Facing operation requires an end_mill tool type (end_mill, ball_end_mill, or bull_end_mill); drill is not supported.');
   }
@@ -1105,12 +1176,12 @@ function planFacing(project: CamStudioProject, operation: CamOperation, tool: To
   const points = rasterPoints(minX, maxX, minY, maxY, stepover);
   const depths = depthPasses(operation.depthMm, operation.stepdownMm);
   const passes: ToolpathPass[] = depths.map((zMm) => ({ zMm, points: clone(points), closed: false }));
-  const rates = effectiveRates(operation, tool);
+  const rates = effectiveRates(operation, tool, material);
   const cost = operationCost(passes, [], rates.feedMmMin, rates.plungeMmMin);
   return { operationId: operation.id, name: operation.name, type: operation.type, toolId: tool.id, passes, holes: [], ...cost, warnings };
 }
 
-function planProfile(project: CamStudioProject, operation: CamOperation, tool: ToolDefinition): ToolpathOperation {
+function planProfile(project: CamStudioProject, operation: CamOperation, tool: ToolDefinition, material: CamMaterialProfile): ToolpathOperation {
   if (tool.type !== 'end_mill') {
     throw new Error('Profile operation requires an end_mill tool type; this 2.5-D vertical-wall planner rejects ball_end_mill and bull_end_mill tools.');
   }
@@ -1138,12 +1209,12 @@ function planProfile(project: CamStudioProject, operation: CamOperation, tool: T
   }
   const depths = depthPasses(operation.depthMm, operation.stepdownMm);
   const passes: ToolpathPass[] = depths.map((zMm) => ({ zMm, points: clone(points), closed: true }));
-  const rates = effectiveRates(operation, tool);
+  const rates = effectiveRates(operation, tool, material);
   const cost = operationCost(passes, [], rates.feedMmMin, rates.plungeMmMin);
   return { operationId: operation.id, name: operation.name, type: operation.type, toolId: tool.id, passes, holes: [], ...cost, warnings: [] };
 }
 
-function planPocket(project: CamStudioProject, operation: CamOperation, tool: ToolDefinition): ToolpathOperation {
+function planPocket(project: CamStudioProject, operation: CamOperation, tool: ToolDefinition, material: CamMaterialProfile): ToolpathOperation {
   if (tool.type !== 'end_mill') {
     throw new Error('Pocket operation requires an end_mill tool type; this 2.5-D planner rejects ball_end_mill and bull_end_mill tools for pockets.');
   }
@@ -1180,7 +1251,7 @@ function planPocket(project: CamStudioProject, operation: CamOperation, tool: To
   if (!target) throw new Error('Pocket operation requires a closed rectangle, circle, or closed polyline target entity inside the part.');
   const stepover = Math.max(0.01, tool.diameterMm * (operation.stepoverPercent / 100));
   const depths = depthPasses(operation.depthMm, operation.stepdownMm);
-  const rates = effectiveRates(operation, tool);
+  const rates = effectiveRates(operation, tool, material);
   const passes: ToolpathPass[] = [];
   const warnings: string[] = [];
   if (target.kind === 'rectangle') {
@@ -1232,7 +1303,7 @@ function planPocket(project: CamStudioProject, operation: CamOperation, tool: To
   return { operationId: operation.id, name: operation.name, type: operation.type, toolId: tool.id, passes, holes: [], ...cost, warnings };
 }
 
-function planDrill(project: CamStudioProject, operation: CamOperation, tool: ToolDefinition): ToolpathOperation {
+function planDrill(project: CamStudioProject, operation: CamOperation, tool: ToolDefinition, material: CamMaterialProfile): ToolpathOperation {
   if (tool.type !== 'drill') throw new Error('Drill operation requires a drill tool.');
   let circles: CircleEntity[];
   if (operation.targetEntityId) {
@@ -1258,7 +1329,7 @@ function planDrill(project: CamStudioProject, operation: CamOperation, tool: Too
       holes.push({ x: roundMm(circle.center.x, 6), y: roundMm(circle.center.y, 6), depthMm: depth });
     }
   }
-  const rates = effectiveRates(operation, tool);
+  const rates = effectiveRates(operation, tool, material);
   const cost = operationCost([], holes, rates.feedMmMin, rates.plungeMmMin);
   return { operationId: operation.id, name: operation.name, type: operation.type, toolId: tool.id, passes: [], holes, ...cost, warnings };
 }
@@ -1277,6 +1348,7 @@ function failedMachineValidation(error?: string): MachineValidationResult {
 
 function validateMachineGate(project: CamStudioProject, planned: ToolpathOperation[]): MachineValidationResult {
   const machine = project.machine;
+  const material = materialProfileFor(project.material);
   const toolsById = new Map(project.tools.map((tool) => [tool.id, tool]));
   const checks: MachineGateCheck[] = [];
   const errors: string[] = [];
@@ -1338,7 +1410,7 @@ function validateMachineGate(project: CamStudioProject, planned: ToolpathOperati
     const source = project.operations.find((item) => item.id === operation.operationId);
     const tool = toolsById.get(operation.toolId);
     if (!source || !tool) continue;
-    const rates = effectiveRates(source, tool);
+    const rates = effectiveRates(source, tool, material);
     maxCuttingFeedMmMin = Math.max(maxCuttingFeedMmMin ?? 0, rates.feedMmMin);
     maxPlungeMmMin = Math.max(maxPlungeMmMin ?? 0, rates.plungeMmMin);
     maxSpindleRpm = Math.max(maxSpindleRpm ?? 0, rates.spindleRpm);
@@ -1447,9 +1519,12 @@ export function planCamOperations(project: CamStudioProject): CamStudioPlan {
       estimatedCutLengthMm: 0,
       estimatedTimeSec: 0,
       machineValidation: failedMachineValidation(validation.error),
+      material: materialSelectionForInvalidProject(project),
     };
   }
   const clean = validation.project;
+  const material = materialSelectionFor(clean);
+  const materialProfile = materialProfileFor(clean.material);
   const errors: string[] = [];
   const warnings: string[] = [];
   const planned: ToolpathOperation[] = [];
@@ -1466,16 +1541,16 @@ export function planCamOperations(project: CamStudioProject): CamStudioPlan {
       let result: ToolpathOperation;
       switch (operation.type) {
         case 'facing':
-          result = planFacing(clean, operation, tool);
+          result = planFacing(clean, operation, tool, materialProfile);
           break;
         case 'profile':
-          result = planProfile(clean, operation, tool);
+          result = planProfile(clean, operation, tool, materialProfile);
           break;
         case 'pocket':
-          result = planPocket(clean, operation, tool);
+          result = planPocket(clean, operation, tool, materialProfile);
           break;
         case 'drill':
-          result = planDrill(clean, operation, tool);
+          result = planDrill(clean, operation, tool, materialProfile);
           break;
       }
       planned.push(result);
@@ -1487,15 +1562,71 @@ export function planCamOperations(project: CamStudioProject): CamStudioPlan {
     }
   }
 
-  const stock = clean.stock;
+  for (const error of stockBoundaryErrors(clean, planned)) {
+    if (!errors.includes(error)) errors.push(error);
+  }
+  const machineValidation = validateMachineGate(clean, planned);
+  for (const error of machineValidation.errors) {
+    if (!errors.includes(error)) errors.push(error);
+  }
+  if (material.assumed) {
+    warnings.push('Material not specified; using aluminum_6061 feeds/speeds as a recorded default assumption. Select a material profile before machining.');
+  }
+
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (const operation of planned) {
+    for (const pass of operation.passes) {
+      for (const point of pass.points) {
+        minX = Math.min(minX, point.x);
+        maxX = Math.max(maxX, point.x);
+        minY = Math.min(minY, point.y);
+        maxY = Math.max(maxY, point.y);
+      }
+    }
+    for (const hole of operation.holes) {
+      minX = Math.min(minX, hole.x);
+      maxX = Math.max(maxX, hole.x);
+      minY = Math.min(minY, hole.y);
+      maxY = Math.max(maxY, hole.y);
+    }
+  }
+  const bounds = Number.isFinite(minX) && Number.isFinite(minY) && Number.isFinite(maxX) && Number.isFinite(maxY)
+    ? { minX: roundMm(minX, 6), minY: roundMm(minY, 6), maxX: roundMm(maxX, 6), maxY: roundMm(maxY, 6) }
+    : null;
+  const estimatedCutLengthMm = roundMm(planned.reduce((total, operation) => total + operation.cutLengthMm, 0), 6);
+  const estimatedTimeSec = roundMm(planned.reduce((total, operation) => total + operation.estimatedTimeSec, 0), 6);
+  return {
+    schema: CAM_STUDIO_PLAN_SCHEMA,
+    passed: errors.length === 0,
+    errors,
+    warnings,
+    operations: planned,
+    bounds,
+    estimatedCutLengthMm,
+    estimatedTimeSec,
+    machineValidation,
+    material,
+  };
+}
+
+function stockBoundaryErrors(project: CamStudioProject, planned: ToolpathOperation[]): string[] {
+  const errors: string[] = [];
+  const stock = project.stock;
   const stockTolerance = 1e-6;
   const stockMinX = stock.originXMm;
   const stockMinY = stock.originYMm;
   const stockMaxX = stockMinX + stock.widthMm;
   const stockMaxY = stockMinY + stock.heightMm;
+  const toolsById = new Map(project.tools.map((tool) => [tool.id, tool]));
   for (const operation of planned) {
     const tool = toolsById.get(operation.toolId);
-    if (!tool) continue;
+    if (!tool) {
+      errors.push(`${operation.operationId}: references unknown tool "${operation.toolId}".`);
+      continue;
+    }
     const radius = tool.diameterMm / 2;
     let leavesStock = false;
     let belowStock = false;
@@ -1537,67 +1668,37 @@ export function planCamOperations(project: CamStudioProject): CamStudioPlan {
       errors.push(`${operation.operationId}: cutting depth ${formatMm(lowestZMm)} mm cuts below stock bottom ${formatMm(-stock.thicknessMm)} mm.`);
     }
   }
-  const machineValidation = validateMachineGate(clean, planned);
-  for (const error of machineValidation.errors) {
-    if (!errors.includes(error)) errors.push(error);
-  }
-
-  let minX = Number.POSITIVE_INFINITY;
-  let minY = Number.POSITIVE_INFINITY;
-  let maxX = Number.NEGATIVE_INFINITY;
-  let maxY = Number.NEGATIVE_INFINITY;
-  for (const operation of planned) {
-    for (const pass of operation.passes) {
-      for (const point of pass.points) {
-        minX = Math.min(minX, point.x);
-        maxX = Math.max(maxX, point.x);
-        minY = Math.min(minY, point.y);
-        maxY = Math.max(maxY, point.y);
-      }
-    }
-    for (const hole of operation.holes) {
-      minX = Math.min(minX, hole.x);
-      maxX = Math.max(maxX, hole.x);
-      minY = Math.min(minY, hole.y);
-      maxY = Math.max(maxY, hole.y);
-    }
-  }
-  const bounds = Number.isFinite(minX) && Number.isFinite(minY) && Number.isFinite(maxX) && Number.isFinite(maxY)
-    ? { minX: roundMm(minX, 6), minY: roundMm(minY, 6), maxX: roundMm(maxX, 6), maxY: roundMm(maxY, 6) }
-    : null;
-  const estimatedCutLengthMm = roundMm(planned.reduce((total, operation) => total + operation.cutLengthMm, 0), 6);
-  const estimatedTimeSec = roundMm(planned.reduce((total, operation) => total + operation.estimatedTimeSec, 0), 6);
-  return {
-    schema: CAM_STUDIO_PLAN_SCHEMA,
-    passed: errors.length === 0,
-    errors,
-    warnings,
-    operations: planned,
-    bounds,
-    estimatedCutLengthMm,
-    estimatedTimeSec,
-    machineValidation,
-  };
+  return errors;
 }
 
 export function renderCamGcode(project: CamStudioProject, plan?: CamStudioPlan): string {
-  const computedPlan = plan ?? planCamOperations(project);
+  const validation = validateCamStudioProject(project);
+  if (!validation.ok) throw new Error(`Invalid CAM studio project: ${validation.error}`);
+  const clean = validation.project;
+  const computedPlan = plan ?? planCamOperations(clean);
+  if (computedPlan.schema !== CAM_STUDIO_PLAN_SCHEMA) throw new Error('CAM plan schema is invalid.');
   if (computedPlan.errors.length > 0 || !computedPlan.passed) {
     throw new Error(`CAM plan has errors: ${computedPlan.errors.join('; ') || 'plan did not pass'}`);
   }
-  if (computedPlan.schema !== CAM_STUDIO_PLAN_SCHEMA) throw new Error('CAM plan schema is invalid.');
-  const postId = project.postId;
-  if (!POST_IDS.includes(postId)) throw new Error(`Unknown CAM post "${String(postId)}".`);
-  if (postId === 'grbl' && new Set(computedPlan.operations.map((operation) => operation.toolId)).size > 1) {
-    throw new Error('GRBL post cannot execute automatic tool changes for a multi-tool plan.');
-  }
-  if (computedPlan.machineValidation && !computedPlan.machineValidation.passed) {
-    const failure = computedPlan.machineValidation.errors.join('; ') || 'declared machine limits failed';
+  if (!computedPlan.machineValidation || !computedPlan.machineValidation.passed) {
+    const failure = computedPlan.machineValidation?.errors.join('; ') || 'declared machine limits failed';
     throw new Error(`CAM machine limit gate failed: ${failure}`);
   }
-  const safeZ = project.safeZMm;
+  const postId = clean.postId;
+  const post = POSTS.find((item) => item.id === postId);
+  if (!post) throw new Error(`Unknown CAM post "${String(postId)}".`);
+  if (!post.supportsToolLengthOffset) {
+    throw new Error(`Post ${postId} cannot safely emit G43 H tool length offsets and G49 cancel; choose linuxcnc or fanuc.`);
+  }
+  if (computedPlan.operations.length === 0) throw new Error('CAM plan has no toolpaths to export.');
+  const boundaryErrors = stockBoundaryErrors(clean, computedPlan.operations);
+  if (boundaryErrors.length > 0) {
+    throw new Error(`CAM plan has errors: ${boundaryErrors.join('; ')}`);
+  }
+  const safeZ = clean.safeZMm;
+  const material = materialSelectionFor(clean);
+  const materialProfile = materialProfileFor(clean.material);
   const isFanuc = postId === 'fanuc';
-  const usesPercent = postId !== 'grbl';
   const lines: string[] = [];
   let lineNumber = 10;
 
@@ -1615,10 +1716,11 @@ export function renderCamGcode(project: CamStudioProject, plan?: CamStudioPlan):
   const stopSpindle = isFanuc ? 'M05' : 'M5';
   const spindleOn = (rpm: number): string => `${isFanuc ? 'M03' : 'M3'} S${Math.round(rpm)}`;
 
-  if (usesPercent) raw('%');
+  raw('%');
   comment('AEROFORGE CAM STUDIO 1');
   comment(`POST: ${postId.toUpperCase()}`);
-  comment(`PROJECT: ${project.name}`);
+  comment(`PROJECT: ${clean.name}`);
+  comment(`MATERIAL: ${material.id.toUpperCase()} - ${material.assumed ? 'NOT SPECIFIED; DEFAULT ASSUMPTION' : 'SPECIFIED'}`);
   comment('UNITS: MM');
   comment('STARTING PLAN - DECLARED MACHINE LIMITS ONLY, NOT CERTIFIED');
   emit('G21');
@@ -1627,35 +1729,32 @@ export function renderCamGcode(project: CamStudioProject, plan?: CamStudioPlan):
   emit('G17');
   emit('G40');
   emit('G49');
-  emit(project.workOffset);
+  emit(clean.workOffset);
   emit(`G0 Z${formatMm(safeZ)}`);
 
-  const toolNumbers = new Map(project.tools.map((tool, index) => [tool.id, index + 1]));
+  const toolNumbers = new Map(clean.tools.map((tool, index) => [tool.id, index + 1]));
   let currentToolId: string | null = null;
 
   for (const planOperation of computedPlan.operations) {
-    const source = project.operations.find((operation) => operation.id === planOperation.operationId);
+    const source = clean.operations.find((operation) => operation.id === planOperation.operationId);
     if (!source) throw new Error(`Plan operation "${planOperation.operationId}" is not in the project.`);
-    const tool = project.tools.find((item) => item.id === planOperation.toolId);
+    const tool = clean.tools.find((item) => item.id === planOperation.toolId);
     if (!tool) throw new Error(`Plan operation "${planOperation.operationId}" references unknown tool "${planOperation.toolId}".`);
     const toolNumber = toolNumbers.get(tool.id);
     if (!toolNumber) throw new Error(`Tool "${tool.id}" has no tool number.`);
-    const rates = effectiveRates(source, tool);
+    const rates = effectiveRates(source, tool, materialProfile);
     if (![rates.feedMmMin, rates.plungeMmMin, rates.spindleRpm].every((value) => Number.isFinite(value) && value > 0)) {
       throw new Error(`Operation "${source.id}" has invalid feed or spindle values.`);
     }
     comment(`OP: ${source.id} ${source.type}`);
     emit(`G0 Z${formatMm(safeZ)}`);
     if (currentToolId !== tool.id) {
-      emit(stopSpindle);
-      if (postId === 'grbl') {
-        comment(`CHANGE TOOL T${toolNumber} ${tool.name} D${formatMm(tool.diameterMm)}`);
-      } else {
-        emit(isFanuc ? `T${toolNumber} M06` : `T${toolNumber} M6`);
-      }
+      emit(isFanuc ? `T${toolNumber} M06` : `T${toolNumber} M6`);
+      emit(`G43 H${toolNumber}`);
       currentToolId = tool.id;
     }
     emit(spindleOn(rates.spindleRpm));
+    emit('M8');
 
     for (const pass of planOperation.passes) {
       if (pass.points.length === 0) continue;
@@ -1678,12 +1777,12 @@ export function renderCamGcode(project: CamStudioProject, plan?: CamStudioPlan):
       emit(`G1 Z${formatMm(hole.depthMm)} F${formatMm(rates.plungeMmMin)}`);
       emit(`G0 Z${formatMm(safeZ)}`);
     }
+    emit('M9');
     emit(stopSpindle);
   }
-  emit(`G0 Z${formatMm(safeZ)}`);
-  emit(stopSpindle);
+  emit('G49');
   emit('M30');
-  if (usesPercent) raw('%');
+  raw('%');
   return `${lines.join('\n')}\n`;
 }
 
@@ -1691,6 +1790,8 @@ export function renderSetupSheet(project: CamStudioProject, plan?: CamStudioPlan
   const computedPlan = plan ?? planCamOperations(project);
   const machine = project.machine ?? createDefaultMachineProfile();
   const gate = computedPlan.machineValidation ?? failedMachineValidation();
+  const material = computedPlan.material;
+  const post = POSTS.find((item) => item.id === project.postId);
   const lines: string[] = [
     `# CAM Setup Sheet — ${project.name}`,
     '',
@@ -1700,6 +1801,7 @@ export function renderSetupSheet(project: CamStudioProject, plan?: CamStudioPlan
     `- Size: ${formatMm(project.stock.widthMm)} × ${formatMm(project.stock.heightMm)} × ${formatMm(project.stock.thicknessMm)} mm`,
     `- Origin: X ${formatMm(project.stock.originXMm)}, Y ${formatMm(project.stock.originYMm)} mm`,
     '- Top surface: Z = 0 mm; cutting depths are negative.',
+    `- Material: ${material.label} (${material.assumed ? 'NOT SPECIFIED — default assumption' : 'specified'})`,
     '',
     '## Machine / Post',
     `- Machine: ${machine.name} (${machine.axes} declared axes)`,
@@ -1708,7 +1810,8 @@ export function renderSetupSheet(project: CamStudioProject, plan?: CamStudioPlan
     `- Declared clearance: ${formatMm(machine.clearanceMm)} mm; safe Z: ${formatMm(project.safeZMm)} mm`,
     `- Machine automatic tool change: ${machine.supportsToolChange ? 'declared supported' : 'not supported'}`,
     `- Post: ${project.postId}`,
-    `- Post automatic tool change: ${POSTS.find((post) => post.id === project.postId)?.automaticToolChange ? 'supported by post' : 'not supported; multi-tool plans fail validation'}`,
+    `- Post automatic tool change: ${post?.automaticToolChange ? 'supported by post' : 'not supported by post'}`,
+    `- Post tool length offset: ${post?.supportsToolLengthOffset ? 'G43 H / G49 supported' : 'not supported; G-code export fails closed'}`,
     `- Work offset: ${project.workOffset}`,
     '',
     '## Machine limit gate',
@@ -1908,13 +2011,18 @@ function validatedExportPlan(
   if (!validation.ok) throw new Error(`Invalid CAM studio project: ${validation.error}`);
   const clean = validation.project;
   const computedPlan = plan ?? planCamOperations(clean);
+  if (computedPlan.schema !== CAM_STUDIO_PLAN_SCHEMA) throw new Error('CAM plan schema is invalid.');
   if (!computedPlan.passed || computedPlan.errors.length > 0) {
     throw new Error(`CAM plan has errors: ${computedPlan.errors.join('; ') || 'plan did not pass'}`);
   }
-  if (computedPlan.machineValidation && !computedPlan.machineValidation.passed) {
-    throw new Error(`CAM machine limit gate failed: ${computedPlan.machineValidation.errors.join('; ') || 'declared machine limits failed'}`);
+  if (!computedPlan.machineValidation || !computedPlan.machineValidation.passed) {
+    throw new Error(`CAM machine limit gate failed: ${computedPlan.machineValidation?.errors.join('; ') || 'declared machine limits failed'}`);
   }
   if (computedPlan.operations.length === 0) throw new Error('CAM plan has no toolpaths to export.');
+  const boundaryErrors = stockBoundaryErrors(clean, computedPlan.operations);
+  if (boundaryErrors.length > 0) {
+    throw new Error(`CAM plan has errors: ${boundaryErrors.join('; ')}`);
+  }
   return { clean, computedPlan };
 }
 

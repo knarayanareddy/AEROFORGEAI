@@ -1,0 +1,29 @@
+# Optional NetworkPolicy addition that lets the reviewed monitoring namespace
+# scrape the API Service on TCP 8000. NetworkPolicies are additive: this policy
+# does not relax aeroforge-default-deny or aeroforge-api-ingress.
+#
+# NetworkPolicy cannot filter by URL path, so this allows TCP 8000 from the
+# monitoring namespace to all API pods. Replace the namespace selector with a
+# pod selector for the Prometheus pods if your cluster supports it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aeroforge-api-metrics-ingress
+  namespace: aeroforge
+  labels:
+    app.kubernetes.io/name: aeroforge
+    app.kubernetes.io/component: monitoring
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: api
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 8000

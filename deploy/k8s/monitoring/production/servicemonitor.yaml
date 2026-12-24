@@ -1,0 +1,35 @@
+# Optional Prometheus Operator scrape configuration for the production API.
+# This file is intentionally outside deploy/k8s/production and is not part of
+# the production kustomization. Apply it only after Prometheus Operator CRDs
+# exist and AEROFORGE_METRICS_TOKEN is configured on the API.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: aeroforge-api
+  namespace: aeroforge
+  labels:
+    app.kubernetes.io/name: aeroforge
+    app.kubernetes.io/component: monitoring
+spec:
+  # The API Service lives in aeroforge. The Prometheus instance must also
+  # select ServiceMonitors from this namespace.
+  namespaceSelector:
+    matchNames:
+      - aeroforge
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aeroforge
+      app.kubernetes.io/component: api
+  endpoints:
+    - port: http
+      path: /metrics
+      scheme: http
+      interval: 30s
+      scrapeTimeout: 10s
+      # Prometheus Operator reads this Secret in the Prometheus namespace, not
+      # the Service namespace. Create a mirrored read-only Secret named
+      # aeroforge-metrics-token in the Prometheus namespace with key "token".
+      # Never commit the token value.
+      bearerTokenSecret:
+        name: aeroforge-metrics-token
+        key: token

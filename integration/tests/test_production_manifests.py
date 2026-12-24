@@ -56,6 +56,29 @@ class ProductionManifestPolicyTests(unittest.TestCase):
         self.assertEqual(ip_ports["198.51.100.0/24"], {("TCP", 443)})
         self.assertEqual(ip_ports["203.0.113.0/24"], {("TCP", 443)})
 
+    def test_migration_job_has_scoped_dns_and_postgres_egress(self):
+        spec = self.policies["aeroforge-migration-egress"]["spec"]
+        self.assertEqual(
+            spec["podSelector"]["matchLabels"],
+            {"app.kubernetes.io/component": "migration"},
+        )
+        self.assertEqual(spec["policyTypes"], ["Egress"])
+        ip_ports = {}
+        ports = set()
+        for rule in spec["egress"]:
+            for port in rule.get("ports", []):
+                ports.add((port["protocol"], port["port"]))
+            for peer in rule.get("to", []):
+                if "ipBlock" in peer:
+                    ip_ports[peer["ipBlock"]["cidr"]] = {
+                        (port["protocol"], port["port"]) for port in rule.get("ports", [])
+                    }
+        self.assertIn(("UDP", 53), ports)
+        self.assertIn(("TCP", 53), ports)
+        self.assertEqual(ip_ports["192.0.2.0/24"], {("TCP", 5432)})
+        self.assertNotIn("198.51.100.0/24", ip_ports)
+        self.assertNotIn("203.0.113.0/24", ip_ports)
+
     def test_api_keeps_scoped_egress_and_ingress_only_on_http_port(self):
         egress = self.policies["aeroforge-api-egress"]["spec"]
         ip_ports = {}

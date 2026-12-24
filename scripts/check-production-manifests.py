@@ -52,6 +52,7 @@ TEXT_REQUIRED_MARKERS = [
     "aeroforge-solver-sandbox",
     "aeroforge-api-egress",
     "aeroforge-worker-egress",
+    "aeroforge-migration-egress",
     "aeroforge-web-ingress",
     "aeroforge-web-egress",
     "runAsNonRoot: true",
@@ -126,6 +127,7 @@ def _check_network_policies(docs: list[tuple[Path, dict[str, Any]]], hard: list[
         "aeroforge-api-ingress",
         "aeroforge-api-egress",
         "aeroforge-worker-egress",
+        "aeroforge-migration-egress",
         "aeroforge-web-ingress",
         "aeroforge-web-egress",
     ):
@@ -187,6 +189,26 @@ def _check_network_policies(docs: list[tuple[Path, dict[str, Any]]], hard: list[
                 hard.append(f"aeroforge-web-egress must allow {needed[0]} {needed[1]}")
         if ("TCP", 8000) not in api_ports:
             hard.append("aeroforge-web-egress must allow TCP 8000 to API pods")
+
+    migration_egress = policies.get("aeroforge-migration-egress")
+    if migration_egress is not None:
+        selector = (migration_egress.get("podSelector") or {}).get("matchLabels") or {}
+        if selector != {"app.kubernetes.io/component": "migration"}:
+            hard.append("aeroforge-migration-egress must select the migration component")
+        if set(migration_egress.get("policyTypes") or []) != {"Egress"}:
+            hard.append("aeroforge-migration-egress must apply to egress only")
+        ports: set[tuple[str, int]] = set()
+        for rule in migration_egress.get("egress") or []:
+            for port in rule.get("ports") or []:
+                if isinstance(port.get("port"), int):
+                    ports.add((str(port.get("protocol")), int(port["port"])))
+        expected = {("UDP", 53), ("TCP", 53), ("TCP", 5432)}
+        missing = sorted(expected - ports)
+        if missing:
+            hard.append(f"aeroforge-migration-egress must allow {missing}")
+        extra = sorted(ports - expected)
+        if extra:
+            hard.append(f"aeroforge-migration-egress allows unexpected ports: {extra}")
 
 
 def _check_config_maps(docs: list[tuple[Path, dict[str, Any]]], hard: list[str]) -> None:
