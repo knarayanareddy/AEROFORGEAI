@@ -308,8 +308,10 @@ if kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
 fi
 printf 'ci-k8s-smoke: creating kind cluster %s (Kubernetes node pinned by digest)\n' "$CLUSTER"
 CLUSTER_CREATED=1
+# Do not wait for node Ready here: the default CNI is disabled and the node
+# stays NotReady until Calico is installed below.
 kind create cluster --name "$CLUSTER" --image "$KIND_NODE_IMAGE" \
-  --config "$ROOT/deploy/k8s/ci/kind-config.yaml" --wait 180s
+  --config "$ROOT/deploy/k8s/ci/kind-config.yaml" --wait 0s
 kubectl taint nodes --all node-role.kubernetes.io/control-plane:NoSchedule- >/dev/null 2>&1 || true
 
 NODE="$(kind get nodes --name "$CLUSTER" | head -1)"
@@ -326,7 +328,8 @@ for node_name in $(kind get nodes --name "$CLUSTER"); do
 done
 
 printf 'ci-k8s-smoke: installing pinned Calico manifest\n'
-curl -fsSL "$CALICO_MANIFEST_URL" -o "$WORK/calico.yaml"
+curl -fsSL --retry 8 --retry-delay 3 --retry-all-errors \
+  "$CALICO_MANIFEST_URL" -o "$WORK/calico.yaml"
 printf '%s  %s\n' "$CALICO_MANIFEST_SHA256" "$WORK/calico.yaml" | sha256sum -c -
 kubectl apply -f "$WORK/calico.yaml" >/dev/null
 if ! kubectl -n kube-system rollout status daemonset/calico-node --timeout=300s; then
