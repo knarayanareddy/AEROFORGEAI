@@ -329,13 +329,18 @@ class CadRunnerTests(unittest.TestCase):
             converter = bindir / "ODAFileConverter"
             converter.write_text(
                 f"#!{sys.executable}\n"
+                "import os\n"
                 "import sys\n"
                 "from pathlib import Path\n"
                 "args = sys.argv[1:]\n"
-                "if len(args) >= 7 and args[3] == 'DWG':\n"
-                "    out = Path(args[1]) / 'drawing.dwg'\n"
+                "if len(args) >= 7 and args[2].upper().startswith('ACAD') and args[3] in {'DWG', 'DXF'}:\n"
+                "    out = Path(args[1]) / f'drawing.{args[3].lower()}'\n"
                 "    out.parent.mkdir(parents=True, exist_ok=True)\n"
-                "    out.write_bytes(b'AC1032' + b'0' * 120)\n"
+                "    if args[3] == 'DWG':\n"
+                "        out.write_bytes(b'AC1032' + b'0' * 120)\n"
+                "    else:\n"
+                "        source = Path(os.environ['AEROFORGE_FAKE_DWG_SOURCE_DXF'])\n"
+                "        out.write_text(source.read_text(encoding='utf-8'), encoding='utf-8')\n"
                 "else:\n"
                 "    sys.exit(2)\n",
                 encoding="utf-8",
@@ -347,6 +352,7 @@ class CadRunnerTests(unittest.TestCase):
             env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
             env["DISPLAY"] = ":99"
             env["AEROFORGE_DWG_CONVERTER"] = "oda"
+            env["AEROFORGE_FAKE_DWG_SOURCE_DXF"] = str(workdir / "drawing.dxf")
             with mock.patch.dict(os.environ, env, clear=True):
                 outcome = run_cad_engine(make_context(workdir, BRACKET_REQUEST))
             self.assertEqual(outcome.status, "succeeded", outcome.error_detail)
