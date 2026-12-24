@@ -8,7 +8,7 @@
 // without AeroForge's single-file CSP because the upstream index.html carries
 // its own Content-Security-Policy meta tag.
 import { readFile, realpath, stat } from 'node:fs/promises';
-import { extname, resolve, sep } from 'node:path';
+import { basename, extname, resolve, sep } from 'node:path';
 
 export const OCS_MISSING_MESSAGE =
   'OpenCADStudio web build is not installed; run npm run fetch:opencadstudio-web';
@@ -35,6 +35,7 @@ const CONTENT_TYPES = {
   '.ttf': 'font/ttf',
   '.otf': 'font/otf',
   '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
   '.map': 'application/json; charset=utf-8',
   '.xml': 'application/xml; charset=utf-8',
 };
@@ -60,6 +61,7 @@ export function ocsRequestRelativePath(pathname) {
 }
 
 export function ocsContentType(file) {
+  if (basename(file).toLowerCase() === 'license') return 'text/plain; charset=utf-8';
   return CONTENT_TYPES[extname(file).toLowerCase()] ?? 'application/octet-stream';
 }
 

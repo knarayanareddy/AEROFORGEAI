@@ -15,6 +15,10 @@ import {
   type JobStateV1,
   type SubmitReceiptV1,
 } from './jobContract';
+import {
+  builtInJobServiceFailureReason,
+  initializeBuiltInOidcJobService,
+} from './oidcJobService';
 import { SseTransport, type ArtifactResult, type JobTransport } from './jobTransports';
 
 export const JOB_SERVICE_HOST_GLOBAL = 'aeroforgeJobService' as const;
@@ -56,14 +60,32 @@ function hostConfig(): unknown {
   return window.aeroforgeJobService;
 }
 
+/**
+ * Prepare the production job adapter before React renders. Demo builds do
+ * nothing. A host-provided `window.aeroforgeJobService` (valid or malformed)
+ * always takes precedence and is never replaced. Otherwise the built-in
+ * same-origin OIDC + PKCE adapter reads `/job-service-config.json`.
+ */
+export async function initializeJobService(
+  options: { readonly production?: boolean } = {},
+): Promise<void> {
+  const production = options.production ?? isProductionProfile;
+  if (!production) return;
+  const raw = hostConfig();
+  if (raw !== undefined && raw !== null) return;
+  await initializeBuiltInOidcJobService();
+}
+
 export function resolveJobService(
   production: boolean = isProductionProfile,
 ): JobServiceResolution {
   const raw = hostConfig();
   if (raw === undefined || raw === null) {
     if (production) {
+      const builtInFailure = builtInJobServiceFailureReason();
+      if (builtInFailure) return unavailable(builtInFailure);
       return unavailable(
-        'Job service is not configured. The host must provide a same-origin sign-in adapter.',
+        'Job service is not configured. Provide /job-service-config.json or a same-origin host adapter.',
       );
     }
     return { mode: 'local-proxy', configured: false };

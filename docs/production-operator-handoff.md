@@ -4,6 +4,54 @@ This document records what the repository now provides and what an operator must
 supply before enabling protected or customer workloads. It is intentionally a
 checklist, not a production approval.
 
+## Production web gateway and Kubernetes path
+
+The repository provides the deployment wiring for the browser app, built-in
+OIDC sign-in, OpenCADStudio web build, and same-origin API on one HTTPS origin:
+
+- `deploy/production/web.Dockerfile` builds the production web image from
+  `dist-production` and the pinned OpenCADStudio `v2026.52` web release. It uses
+  an unprivileged nginx runtime (UID/GID 101), requires operator-supplied base
+  image digests for both build stages, renders the build-specific CSP hashes
+  from `_headers`, and fails closed on missing or unsafe runtime upstreams.
+- `deploy/production/nginx-server.conf.template` serves `/` with the app CSP,
+  `/app/` and `/opencadstudio/` without the app CSP (OpenCADStudio keeps its
+  own CSP meta tag), `/job-service-config.json`, `/healthz`, and proxies `/v1/`,
+  `/health/`, and `/oidc/` same-origin. SSE buffering is off; the OIDC proxy
+  requires an HTTPS upstream and keeps the `/oidc/` prefix.
+- `deploy/k8s/production/` adds the `aeroforge-web` Deployment/Service, a TLS
+  Ingress routing the whole origin to the web Service, the
+  `aeroforge-web-config` ConfigMap with the public OIDC/PKCE runtime config, the
+  `aeroforge-migrate` Job, and web NetworkPolicies. The existing API, worker,
+  solver-sandbox, RBAC, and shared-PVC controls are preserved.
+- `scripts/run-production-migrations.py` (in the immutable API/runner image)
+  applies `integration/migrations/` in order, records SHA-256 checksums in
+  `schema_migrations`, and is idempotent. The Kubernetes migration Job runs it
+  before the API/worker enable gates are turned on.
+
+The browser built-in auth contract is `/job-service-config.json` with schema
+`aeroforge.job-service.v1`: `projectId`, HTTPS `issuer`, `clientId`,
+`audience`, `scopes`, same-origin `authorizationEndpoint`/`tokenEndpoint`
+paths, and an app-origin `redirectUri`. The public client uses Authorization
+Code + PKCE (S256), holds the access token in memory only, and keeps the CSP at
+`connect-src 'self'` and `frame-src 'self'`. A host-supplied
+`window.aeroforgeJobService` still takes precedence. See
+[`deploy/production/README.md`](../deploy/production/README.md) for Dex and
+Keycloak path examples and [`docs/same-origin-job-service.md`](same-origin-job-service.md)
+for the full browser/API contract.
+
+Required operator values, secret creation, OIDC claim mapping, the migration
+sequence, and the verification steps are in
+[`deploy/k8s/production/README.md`](../deploy/k8s/production/README.md). In
+short: build and push the immutable API/worker and web images; replace all
+manifest placeholders in a reviewed overlay; create
+`aeroforge-production-secrets` and `aeroforge-oidc-jwks` out of band; configure
+PostgreSQL, S3-compatible storage, the OIDC provider, DNS, TLS, and reviewed
+NetworkPolicy CIDRs; apply with `AEROFORGE_ENABLE_PRODUCTION_API=false` and
+`AEROFORGE_ENABLE_WORKER=false`; wait for `aeroforge-migrate`; provision the
+project/tenant/membership rows; then enable both gates and run the staging
+checks.
+
 ## Current release profile
 
 The current browser release is `cad-studio-v2` (CAD Studio, geometry, export, and wedge verification). Build it with:
@@ -17,12 +65,12 @@ CAD Studio sketching, deterministic prompt/JSON agent control, and DXF/SVG/JSON
 exports run locally in the browser. The static release does not execute external
 CAD/CFD/FEA engines; the CAD job panel downloads artifacts only when a
 same-origin job service is connected and the SHA-256 matches the manifest. The
-browser wiring, OIDC host adapter, authenticated `/v1/cad/intent` route, and
-deployment gates are documented in
+browser wiring, built-in OIDC/PKCE config, host adapter, authenticated
+`/v1/cad/intent` route, and deployment gates are documented in
 [`docs/same-origin-job-service.md`](same-origin-job-service.md). Without a host
-adapter the production panel shows `Job service unavailable` and disables job
-actions. It does not expose retrieval, optimization, or multi-tenant job
-panels.
+adapter or a valid `/job-service-config.json` the production panel shows `Job
+service unavailable` and disables job actions. It does not expose retrieval,
+optimization, or multi-tenant job panels.
 
 ## Engine runner last mile
 
@@ -178,6 +226,35 @@ Do not treat local tests or CI as evidence that the solver pod boundary is
 enforced on a cluster. Record the smoke-test output and the cluster/CNI version
 with the staging deployment evidence.
 
+## Web gateway, OIDC, and Kubernetes verification limits
+
+The production web image, Ingress, web ConfigMap, migration Job, and web
+NetworkPolicies exist and pass local static checks, but the following were not
+run in this sandbox because it has no container runtime, registry, cluster, or
+OIDC provider:
+
+- building or starting `deploy/production/web.Dockerfile`, or running `nginx -t`
+  against the rendered server block;
+- verifying TLS termination, HTTP-to-HTTPS redirect, SSE non-buffering through
+  the real ingress, and same-origin `/v1/`, `/health/`, `/oidc/`, and `/app/`
+  routing;
+- real OIDC sign-in, PKCE token exchange, issuer/audience/claims mapping,
+  JWKS rotation, and project membership authorization;
+- applying the kustomization, admission under Pod Security `restricted`,
+  NetworkPolicy enforcement by the CNI, migration Job execution on PostgreSQL,
+  and secret mounting;
+- browser OpenCADStudio handoff and a real `cad-parametric` job end to end via
+  the production web gateway.
+
+Local checks that did run: manifest policy validation in skeleton mode
+(`python3 scripts/check-production-manifests.py --allow-placeholders`), strict
+validation of a placeholder-resolved fixture copy, YAML schema validation of
+the production objects (excluding `kustomization.yaml`), shell/Node/Python
+syntax checks for the web entrypoint and header renderer, and header-renderer
+checks against the CSP fixture. These checks do not substitute for the staging
+checks in [`docs/same-origin-job-service.md`](same-origin-job-service.md) and
+[`deploy/k8s/production/README.md`](../deploy/k8s/production/README.md).
+
 ## CFD evidence last mile
 
 Run:
@@ -216,6 +293,11 @@ The repository provides:
   users, projects, memberships, jobs, events, idempotency, artifacts, audit
   records, queue claim, stale-worker recovery, registry-backed engine IDs,
   `cad-parametric` acceptance, and safe artifact names;
+- `scripts/run-production-migrations.py` and the `aeroforge-migrate` Job for
+  ordered, checksum-verified, idempotent schema application;
+- `deploy/production/` for the web image, same-origin gateway, built-in OIDC
+  configuration, and OpenCADStudio serving, plus the completed web/Ingress
+  manifests in `deploy/k8s/production/`;
 - `integration/aeroforge_integration/postgres_store.py` for tenant/project-scoped
   PostgreSQL operations;
 - `integration/aeroforge_integration/engines.py` for the server-side engine
@@ -236,22 +318,32 @@ The repository provides:
 
 Before enabling it:
 
-1. Provision PostgreSQL with encryption, migrations, backups, and a tested
-   restore procedure.
+1. Provision PostgreSQL with encryption, backups, and a tested restore
+   procedure. Run `scripts/run-production-migrations.py` (or wait for the
+   `aeroforge-migrate` Job in `deploy/k8s/production/migration-job.yaml`) and
+   retain its output. The migrations create the schema only; provision the
+   tenant, user, project, and engineer/admin membership rows your pilot uses.
 2. Provision encrypted object storage with tenant-scoped access, retention,
    deletion/legal-hold rules, and lifecycle logging.
-3. Provide the PostgreSQL DSN, S3-compatible store credentials, OIDC issuer,
-   audience, and JWKS file to the API and worker. Set
-   `AEROFORGE_ENABLE_PRODUCTION_API=true` for the API and
-   `AEROFORGE_ENABLE_WORKER=true` for the worker only after the other steps are
-   complete. Do not route production traffic to `server.py`; that file is the
-   SQLite local harness.
+3. Put the PostgreSQL DSN in the `aeroforge-production-secrets` Secret as
+   `AEROFORGE_STORAGE_URL`; put S3-compatible credentials and any provider
+   endpoint/region in that Secret. Put the reviewed JWKS document in the
+   `aeroforge-oidc-jwks` Secret and mount it at
+   `/var/run/aeroforge/oidc/jwks.json`. Provide the OIDC issuer, audience, KMS/HSM
+   key reference, and solver image digest in the reviewed ConfigMap. Plan JWKS
+   rotation and Secret refresh. Set `AEROFORGE_ENABLE_PRODUCTION_API=true` for the
+   API and `AEROFORGE_ENABLE_WORKER=true` for the worker only after migration,
+   Secrets, and project rows are complete. Do not route production traffic to
+   `server.py`; that file is the SQLite local harness.
 4. Generate the TypeScript client from the OpenAPI contract or keep the existing
    typed transport contract synchronized by CI.
 5. Run restart, idempotency, retry, cancellation, heartbeat, duplicate-worker,
    quota, and cross-tenant tests against staging.
-6. Wire the browser panels through the same-origin route and host OIDC adapter
-   in [`docs/same-origin-job-service.md`](same-origin-job-service.md); confirm
+6. Wire the browser through the production web image and either
+   `/job-service-config.json` (built-in OIDC + PKCE) or a same-origin host OIDC
+   adapter as described in [`docs/same-origin-job-service.md`](same-origin-job-service.md).
+   The `projectId` must exist in PostgreSQL and the user's access token must
+   carry the tenant, project, and engineer/admin role claims. Confirm
    `/v1/cad/intent` and `/v1/jobs` enforce OIDC, project scope, and membership
    before enabling the panels for pilot users.
 
@@ -259,7 +351,14 @@ Before enabling it:
 
 Configure:
 
-- OIDC issuer, audience, and a deployment-supplied JWKS file/reference;
+- OIDC issuer, audience, and a deployment-supplied JWKS file/reference, with
+  the issuer matching `/job-service-config.json` and `AEROFORGE_OIDC_ISSUER`;
+- a public OIDC client using Authorization Code + PKCE (S256), no client
+  secret, and the exact redirect URI `https://<public-origin>/`; serve it under
+  `/oidc` (Dex issuer path or Keycloak `KC_HTTP_RELATIVE_PATH=/oidc`) so the web
+  `/oidc/` proxy keeps the CSP at `connect-src 'self'`;
+- access-token `aud` matching `aeroforge-api` and `tenant_id`/`tid`, `roles`,
+  and `project_ids` claims matching `integration/aeroforge_integration/oidc.py`;
 - server-side role and tenant/project authorization;
 - KMS/HSM signing-key reference and rotation procedure;
 - HTTPS ingress with exact origin/CORS/CSRF policy;
@@ -288,4 +387,7 @@ Before staged rollout, record:
 - internal pilot, design-partner pilot, and general-availability approvals.
 
 Until these records exist, production configuration must remain fail-closed and
-the system must not process protected or customer data.
+the system must not process protected or customer data. This includes keeping
+`AEROFORGE_ENABLE_PRODUCTION_API` and `AEROFORGE_ENABLE_WORKER` at `false`
+until the migration, Secrets, database rows, OIDC configuration, and staging
+verification are complete.

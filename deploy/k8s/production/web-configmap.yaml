@@ -1,0 +1,36 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aeroforge-web-config
+  namespace: aeroforge
+  labels:
+    app.kubernetes.io/name: aeroforge
+    app.kubernetes.io/component: web
+data:
+  # Public HTTPS origin of the single AeroForge deployment. The web container
+  # refuses non-HTTPS or unresolved values at startup.
+  AEROFORGE_PUBLIC_ORIGIN: "https://REPLACE_WITH_REVIEWED_ORIGIN"
+  # In-cluster API Service. The web proxy forwards /v1/ and /health/ here.
+  AEROFORGE_API_UPSTREAM: "http://aeroforge-api:8000"
+  # HTTPS OIDC provider endpoint. The /oidc/ path prefix is forwarded intact, so
+  # configure Dex with issuer https://<origin>/oidc or Keycloak with
+  # KC_HTTP_RELATIVE_PATH=/oidc. Replace with the reviewed provider host only
+  # (scheme://host[:port], no path).
+  AEROFORGE_OIDC_UPSTREAM: "https://REPLACE_WITH_OIDC_UPSTREAM"
+  # Built-in browser OIDC/PKCE configuration served at
+  # /job-service-config.json. Keep the issuer identical to the API setting
+  # AEROFORGE_OIDC_ISSUER and the provider's public issuer. Dex endpoints are
+  # shown; Keycloak uses /oidc/realms/<realm>/protocol/openid-connect/{auth,token}
+  # and issuer https://<origin>/oidc/realms/<realm>.
+  job-service-config.json: |
+    {
+      "schemaVersion": "aeroforge.job-service.v1",
+      "projectId": "REPLACE_WITH_PROJECT_UUID",
+      "issuer": "https://REPLACE_WITH_REVIEWED_ORIGIN/oidc",
+      "clientId": "aeroforge-web",
+      "audience": "aeroforge-api",
+      "scopes": ["openid", "profile", "email"],
+      "authorizationEndpoint": "/oidc/auth",
+      "tokenEndpoint": "/oidc/token",
+      "redirectUri": "https://REPLACE_WITH_REVIEWED_ORIGIN/"
+    }

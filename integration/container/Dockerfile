@@ -1,4 +1,5 @@
-# CAD/mesh/solver adapter image for the AeroForge external WP0/WP1 gates.
+# Shared production image for the AeroForge API, durable worker, migration
+# Job, and isolated CAD/mesh/solver Jobs.
 #
 # The base-image digest is intentionally a required build argument. A mutable
 # tag is not acceptable for a production runner, and this sandbox cannot query
@@ -22,7 +23,7 @@ ARG SU2_SHA256=b306dcb7e76caec54e376542916aae14a32abd6c2f6fa8b871ec10ffe80b41ac
 
 LABEL org.opencontainers.image.title="aeroforge-cad-mesh-runner" \
       org.opencontainers.image.source="https://github.com/knarayanareddy/AEROFORGEAI" \
-      org.opencontainers.image.description="Pinned CadQuery 2.5.2 + Gmsh 4.13.1 + SU2 v8.6.0 (OpenMP) runner for the AeroForge CAD/CFD gates. Base digest is supplied by the release image lock." \
+      org.opencontainers.image.description="Pinned CadQuery 2.5.2 + Gmsh 4.13.1 + SU2 v8.6.0 (OpenMP) runtime image for the AeroForge API, worker, migrations, and solver Jobs. Base digest is supplied by the release image lock." \
       org.opencontainers.image.version="1"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -69,9 +70,12 @@ PY
 RUN chmod +x /opt/su2/bin/SU2_* /opt/su2/bin/FADO/*.py 2>/dev/null || true
 
 COPY integration/aeroforge_integration /opt/aeroforge/aeroforge_integration
+COPY integration/migrations /opt/aeroforge/integration/migrations
 COPY integration/run_wedge_pipeline.sh /opt/aeroforge/integration/run_wedge_pipeline.sh
 COPY scripts/build-su2-wedge.py /opt/aeroforge/scripts/build-su2-wedge.py
+COPY scripts/run-production-migrations.py /opt/aeroforge/scripts/run-production-migrations.py
 RUN chmod 0755 /opt/aeroforge/integration/run_wedge_pipeline.sh \
+ && chmod 0755 /opt/aeroforge/scripts/run-production-migrations.py \
  && chmod 0644 /opt/aeroforge/scripts/build-su2-wedge.py \
  && mkdir -p /work /tmp/aeroforge-home \
  && chown -R 10001:10001 /work /tmp/aeroforge-home

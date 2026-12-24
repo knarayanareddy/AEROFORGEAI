@@ -14,7 +14,7 @@ The extended demo build keeps additional panels and the local integration harnes
 | Durable service | PostgreSQL schema/repository (migrations through 004), content-addressed store contract and S3 adapter, OpenAPI, OIDC/RBAC, durable route layer, worker loop with isolated solver Job executor, deterministic CAD engine, and manifest-driven artifact publication | `production_app.py` mounts the durable OIDC job API only with `AEROFORGE_ENABLE_PRODUCTION_API=true` and complete production configuration; otherwise it stays fail-closed. The worker still needs `AEROFORGE_ENABLE_WORKER=true`. A real-cluster smoke run is still required. Registered engines: `su2-wedge` and `cad-parametric` |
 | Compliance / policy | Deterministic policy, audit, signature, and readiness checks are available for development | Thresholds and labels are illustrative; there is no legal, export-control, standards, or security certification |
 | Knowledge / optimization / LLM | Demo-only panels are excluded from the production build | No connected graph/retrieval service, optimizer, Ollama, or remote LLM gateway |
-| Deployment | Production build scope check, image-lock/SBOM/scan contract, evidence matrix, and hardened Kubernetes skeleton | No immutable runner, registry, cluster, Slurm host, object store, identity provider, or production deployment is available in this sandbox |
+| Deployment | Production build scope check, image-lock/SBOM/scan contract, evidence matrix, production web image and same-origin gateway definitions, migration Job, TLS Ingress, and hardened Kubernetes overlay | No immutable runner, registry, cluster, Slurm host, object store, identity provider, or production deployment is available in this sandbox; the web image, OIDC sign-in, ingress, migration Job, and solver cluster path are unverified until run on staging |
 
 The durable integration boundary uses a server-side engine registry (`integration/aeroforge_integration/engines.py`): jobs use the envelope `{engine, request}`, and unknown engines fail closed before storage. The artifact contract (`artifact_contract.py`) requires `manifest.json` schema `aeroforge.run-bundle.v2` with a `published_artifacts` list; every descriptor must declare `bytes` and `sha256`, or a `checksum_sidecar`. The worker validates declared names, media types, sizes, hashes, paths, symlinks, and sidecar digests before publishing only `manifest.json`, declared artifacts, and any named checksum sidecar companion. Unlisted files are never published. Current registered engines: `su2-wedge` and `cad-parametric` (deterministic constrained CAD artifacts).
 
@@ -55,9 +55,21 @@ data storage, or external engine execution; CAD job artifact downloads require a
 connected same-origin job service. Read
 [`docs/adr-002-cad-studio-v2.md`](docs/adr-002-cad-studio-v2.md) for the full
 boundary. A deployed host can connect the CAD Job, Geometry, and Export panels
-through the host OIDC adapter and same-origin `/v1` route documented in
+through the built-in `/job-service-config.json` OIDC/PKCE config or a host
+adapter and the same-origin `/v1` route documented in
 [`docs/same-origin-job-service.md`](docs/same-origin-job-service.md); without
-that host wiring the production panels fail closed.
+that wiring the production panels fail closed.
+
+For the durable service, `deploy/production/` supplies a production web image
+that serves the app, the pinned OpenCADStudio web build, `/job-service-config.json`,
+and same-origin `/v1`, `/health`, and `/oidc` proxies through one HTTPS origin.
+`deploy/k8s/production/` adds the web Deployment/Service, TLS Ingress,
+migration Job, web ConfigMap, and web NetworkPolicies. Operator inputs (image
+digests, Secrets, JWKS, OIDC provider, reviewed CIDRs, project rows) and the
+staging verification checklist are in
+[`deploy/production/README.md`](deploy/production/README.md) and
+[`deploy/k8s/production/README.md`](deploy/k8s/production/README.md). These
+definitions were not built or deployed in this sandbox.
 
 Stage the release artifact and checksums:
 
@@ -101,7 +113,7 @@ python3 -m venv .venv
 
 CI runs typechecking, lint, the default tests, both build profiles, dependency audits for the Node and Python locks, browser worker/fallback tests, physics goldens, CEP bundle verification, SU2 input/schema and synthetic-parser checks, integration contract tests, and policy/signature/Kubernetes checks. Synthetic SU2 fixtures are explicitly labeled and are not treated as evidence of a real run. The integration job installs Ubuntu GL/X11 libraries and runs real CadQuery/Gmsh CAD contract and mesh tests; the full SU2 solver image/run remains a separate gated gate, not a physics-validation claim.
 
-Production promotion is intentionally fail-closed until an operator supplies the immutable image lock, signed provenance, SBOM, vulnerability scan, Kubernetes substitutions, approved KMS/HSM reference, tenant identity/storage configuration, a real-cluster solver-pod smoke run, and a real two-grid calibrated evidence matrix. Local checks report those missing inputs as `INCOMPLETE` rather than silently passing.
+Production promotion is intentionally fail-closed until an operator supplies the immutable image lock, signed provenance, SBOM, vulnerability scan, Kubernetes substitutions, approved KMS/HSM reference, tenant identity/storage configuration, a real-cluster solver-pod smoke run, and a real two-grid calibrated evidence matrix. Local checks report those missing inputs as `INCOMPLETE` rather than silently passing. The production web image and OIDC/ingress/migration path additionally require a real image build, staging deployment, browser sign-in, and real CAD job before they can be called end-to-end verified.
 
 ## Repository map
 

@@ -189,6 +189,8 @@ class KubernetesSolverExecutorTests(unittest.TestCase):
             self.assertEqual(container["securityContext"]["capabilities"]["drop"], ["ALL"])
             env = {entry["name"]: entry["value"] for entry in container["env"]}
             workdir = context.workdir.resolve()
+            self.assertEqual(env["HOME"], str(workdir))
+            self.assertEqual(env["AEROFORGE_IMAGE_DIGEST"], IMAGE.rsplit("@", 1)[-1])
             self.assertEqual(env["AEROFORGE_SOLVER_WORKDIR"], str(workdir))
             self.assertEqual(env["AEROFORGE_ENGINE_ID"], "su2-wedge")
             self.assertEqual(env["AEROFORGE_ENGINE_VERSION"], "1")
@@ -218,6 +220,14 @@ class KubernetesSolverExecutorTests(unittest.TestCase):
             self.assertEqual(len(deletes), 1)
             self.assertEqual(deletes[0]["path"], f"/apis/batch/v1/namespaces/aeroforge/jobs/{name}")
             self.assertEqual(deletes[0]["query"], "propagationPolicy=Background")
+
+    def test_kubernetes_api_brackets_ipv6_service_host(self):
+        api = KubernetesJobApi(
+            api_url="https://[::1]:6443",
+            namespace="aeroforge",
+            token="test-service-account-token",
+        )
+        self.assertEqual(api._host, "[::1]:6443")
 
     def test_executor_dispatches_registered_engine_image_command_resources_and_env(self):
         def validate_cad(request):

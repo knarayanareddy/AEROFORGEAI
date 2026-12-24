@@ -6,8 +6,13 @@ resources:
   - serviceaccount.yaml
   - rbac.yaml
   - work-volume.yaml
+  - configmap.yaml
+  - web-configmap.yaml
+  - migration-job.yaml
   - api-deployment.yaml
   - api-service.yaml
   - worker-deployment.yaml
+  - web-deployment.yaml
+  - web-service.yaml
+  - ingress.yaml
   - networkpolicy.yaml
-  - configmap.yaml

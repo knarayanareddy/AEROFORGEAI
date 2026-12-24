@@ -1,0 +1,35 @@
+# Build-context filter for deploy/production/web.Dockerfile (BuildKit uses
+# web.Dockerfile.dockerignore next to the Dockerfile). Keep generated assets,
+# local test data, and secrets out of the image build context.
+.git
+.github
+node_modules
+dist
+dist-production
+release
+coverage
+build
+playwright-report
+test-results
+artifacts-live
+vendor
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/*.pyd
+**/*.log
+**/.env
+**/.env.*
+!**/.env.example
+integration
+completedesigndoc.md
+signed_bundle.zip
+signed_bundle.sig.json
+fixtures
+e2e
+oracle
+policy
+openapi
+deploy/k8s
+deploy/slurm
+deploy/production/README.md

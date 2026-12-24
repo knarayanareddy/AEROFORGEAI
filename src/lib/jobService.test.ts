@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { JOB_AUTH_HEADER, PROJECT_SCOPE_HEADER } from './jobContract';
 import {
   createJobServiceTransport,
+  initializeJobService,
   jobServiceAuthHeaders,
   resolveJobService,
 } from './jobService';
@@ -18,6 +19,32 @@ describe('job service wiring', () => {
     const resolution = resolveJobService(false);
     expect(resolution.mode).toBe('local-proxy');
     await expect(jobServiceAuthHeaders(resolution)).resolves.toEqual({});
+  });
+
+  it('initializes without fetching or storage in the demo build', async () => {
+    vi.stubGlobal('window', {});
+    const fetchStub = vi.fn(async () => {
+      throw new Error('demo mode must not fetch job service config');
+    });
+    vi.stubGlobal('fetch', fetchStub);
+    await initializeJobService({ production: false });
+    expect(fetchStub).not.toHaveBeenCalled();
+    expect(resolveJobService(false).mode).toBe('local-proxy');
+  });
+
+  it('lets a host adapter take precedence over built-in runtime config startup', async () => {
+    const getAccessToken = vi.fn(async () => 'host.token');
+    vi.stubGlobal('window', { aeroforgeJobService: { projectId, getAccessToken } });
+    const fetchStub = vi.fn(async () => {
+      throw new Error('host adapter must prevent runtime config fetch');
+    });
+    vi.stubGlobal('fetch', fetchStub);
+    await initializeJobService({ production: true });
+    expect(fetchStub).not.toHaveBeenCalled();
+    await expect(jobServiceAuthHeaders(resolveJobService(true))).resolves.toEqual({
+      [JOB_AUTH_HEADER]: 'Bearer host.token',
+      [PROJECT_SCOPE_HEADER]: projectId,
+    });
   });
 
   it('fails closed in production when the host adapter is missing', async () => {

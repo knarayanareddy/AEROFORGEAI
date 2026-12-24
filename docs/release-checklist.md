@@ -1,9 +1,10 @@
 # Static release checklist (`cad-studio-v2`)
 
-This checklist ships the static browser release only. It is not a release step
-for the durable service, external engines, or customer data. The scope boundary
-is in [`docs/adr-002-cad-studio-v2.md`](adr-002-cad-studio-v2.md); the original
-wedge-only scope in ADR-001 is kept for history.
+This checklist covers the static browser release. The separate section
+[Production web and Kubernetes deployment](#production-web-and-kubernetes-deployment-optional)
+covers the durable job service, external engines, and operator-managed data.
+The scope boundary is in [`docs/adr-002-cad-studio-v2.md`](adr-002-cad-studio-v2.md);
+the original wedge-only scope in ADR-001 is kept for history.
 
 ## Before you start
 
@@ -49,20 +50,106 @@ curl -sI http://127.0.0.1:4174/ | grep -i content-security-policy
    - CAD Studio draws a rectangle from the prompt box, saves the sketch, and
      Geometry/Export show the real sketch;
    - CAD Studio DXF, SVG, and JSON downloads work in the browser;
-   - without host job-service wiring, CAD Job shows `Job service unavailable`
-     and its job actions are disabled (expected fail-closed behavior);
+   - without host job-service wiring or `/job-service-config.json`, CAD Job
+     shows `Job service unavailable` and its job actions are disabled (expected
+     fail-closed behavior);
    - Wedge Verification runs and reaches the exit-criterion message, with no
      worker fallback warning;
    - the browser console has no CSP errors.
 
-   To enable external CadQuery/Gmsh jobs in a deployed environment, follow
-   [`docs/same-origin-job-service.md`](same-origin-job-service.md) for the host
-   OIDC adapter, same-origin `/v1` route, and required authorization/isolation
-   gates before claiming job execution works.
+   To enable external CadQuery/Gmsh jobs in a deployed environment, use the
+   production web gateway and Kubernetes overlay below, and follow
+   [`docs/same-origin-job-service.md`](same-origin-job-service.md) for the
+   built-in OIDC config or host adapter, same-origin `/v1` route, and required
+   authorization/isolation gates before claiming job execution works.
 4. State the scope boundary from `docs/adr-002-cad-studio-v2.md` on the download
    page or in the release notes: browser-local CAD sketch workspace and wedge
    benchmark; no external engine execution in the static release, no certified
    CAD kernel, no accounts or stored server data, no certification.
+
+## Production web and Kubernetes deployment (optional)
+
+Use this section only when enabling the durable job service. It was not
+executed in the source sandbox: there is no container runtime, registry,
+Kubernetes cluster, or OIDC provider there. Read
+[`deploy/production/README.md`](../deploy/production/README.md),
+[`deploy/k8s/production/README.md`](../deploy/k8s/production/README.md), and
+[`docs/same-origin-job-service.md`](same-origin-job-service.md) first.
+
+- [ ] Confirm PostgreSQL (with backup/restore), encrypted S3-compatible object
+      storage, a KMS/HSM signing-key reference, an OIDC provider, DNS, and a TLS
+      ingress controller are available for the target environment.
+- [ ] Resolve and record approved base digests; build and push the immutable
+      API/worker/solver image from `integration/container/Dockerfile` and the
+      web image from `deploy/production/web.Dockerfile`. Capture image digests,
+      SBOM, vulnerability scan, provenance, and signed attestation evidence.
+- [ ] Register the public OIDC client `aeroforge-web` with PKCE S256, no client
+      secret, redirect URI `https://<origin>/`, audience `aeroforge-api`, and
+      access-token claims `tenant_id`/`tid`, `roles`, and `project_ids`. Configure
+      the provider under `/oidc`: Dex issuer `https://<origin>/oidc`, or
+      Keycloak `KC_HTTP_RELATIVE_PATH=/oidc` with issuer
+      `https://<origin>/oidc/realms/<realm>`. Download the JWKS for the API.
+- [ ] Create a reviewed overlay copy of `deploy/k8s/production/` with every
+      placeholder replaced: image digests, hostnames, ingress class/TLS issuer,
+      storage class, reviewed CIDRs, web upstreams, and
+      `aeroforge-web-config`'s `job-service-config.json` (`schemaVersion`
+      `aeroforge.job-service.v1`, project UUID, HTTPS issuer, same-origin
+      `/oidc/...` endpoints, and app-origin `redirectUri`). Keep both enable
+      gates `"false"` for the first apply.
+- [ ] Run strict manifest validation; it must report `PASS`:
+
+      ```sh
+      python3 scripts/check-production-manifests.py <reviewed-overlay-dir>
+      ```
+
+- [ ] Create the `aeroforge-production-secrets` Secret with
+      `AEROFORGE_STORAGE_URL`, `AEROFORGE_S3_ACCESS_KEY`,
+      `AEROFORGE_S3_SECRET_KEY`, and any required `AEROFORGE_S3_ENDPOINT`,
+      `AEROFORGE_S3_REGION`, or `AEROFORGE_S3_SESSION_TOKEN`, and the
+      `aeroforge-oidc-jwks` Secret with key `jwks.json`. Never put the database
+      DSN or credentials in a ConfigMap or command argument.
+- [ ] Apply the reviewed overlay with the API and worker gates `"false"`; wait
+      for the migration Job to complete and retain its logs:
+
+      ```sh
+      kubectl -n aeroforge wait --for=condition=complete job/aeroforge-migrate --timeout=10m
+      kubectl -n aeroforge logs job/aeroforge-migrate
+      ```
+
+- [ ] Provision the reviewed tenant, user, project, and engineer/admin project
+      membership rows. The `projectId` in `job-service-config.json` must match
+      an existing project.
+- [ ] Set `AEROFORGE_ENABLE_PRODUCTION_API=true` and
+      `AEROFORGE_ENABLE_WORKER=true` in the reviewed overlay, apply, and confirm
+      that API `/health/ready` is 200 with `ready: true` and the worker durable
+      loop is running.
+- [ ] Confirm the live same-origin gateway and headers:
+
+      ```sh
+      curl -fsSI https://<origin>/ | grep -iE 'content-security-policy|strict-transport-security|x-content-type-options|x-frame-options|referrer-policy'
+      curl -fsS https://<origin>/app/VERSION.json
+      curl -fsS https://<origin>/job-service-config.json
+      curl -sS -o /dev/null -w '%{http_code}\n' -X POST https://<origin>/v1/cad/intent
+      ```
+
+      Expect CSP with `sha256-` hashes (on `/` only), OpenCADStudio tag
+      `v2026.52`, the public config with no secrets, and 401 for the
+      unauthenticated intent request. Confirm `/app/` is served without the app
+      CSP and its own `LICENSE` is reachable.
+- [ ] In a browser, sign in at the live HTTPS origin through `/oidc/`, verify
+      the CAD Job panel shows the signed-in same-origin service, submit a real
+      `cad-parametric` job, confirm queued/succeeded SSE events, verify artifact
+      SHA-256 downloads, and load/hand off a sketch in OpenCADStudio. Confirm no
+      CORS preflight, no remote scripts, and no CSP errors.
+- [ ] Run the real-cluster smoke test and retain the output:
+
+      ```sh
+      python3 scripts/smoke-solver-pod.py --namespace aeroforge
+      ```
+
+- [ ] Confirm NetworkPolicy enforcement, solver-pod isolation, migration Job
+      behavior, JWKS rotation, and backup/restore on the staging cluster. Do not
+      claim end-to-end production readiness until this evidence is recorded.
 
 ## Publish
 

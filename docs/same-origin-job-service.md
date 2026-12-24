@@ -1,14 +1,16 @@
 # Same-origin job service wiring for the production CAD panels
 
-**Status date:** 2026-12-22
+**Status date:** 2026-12-24
 **Applies to:** `cad-studio-v2` production browser build; production API and
 worker in `integration/aeroforge_integration/`.
 
 This document defines the reviewed path to connect the production CAD Job,
 Geometry, and Export panels to a separately deployed CadQuery/Gmsh job service.
-The static release still does not bundle an engine service or browser sign-in.
-The deployment host supplies an OIDC sign-in adapter and a same-origin `/v1`
-route. Without that adapter, the production panels fail closed.
+The static release does not bundle an engine service. For sign-in, the
+production browser has a built-in same-origin OIDC Authorization Code + PKCE
+adapter driven by `/job-service-config.json`; a deployment host can still
+provide `window.aeroforgeJobService`, which takes precedence. Without runtime
+config or a host adapter, the production panels fail closed.
 
 ## What is implemented
 
@@ -27,6 +29,12 @@ route. Without that adapter, the production panels fail closed.
   `X-Project-ID` project scope. Job submission also requires an engineer/admin
   project member, the registered `cad-parametric` engine, and a valid typed
   request. Artifact downloads require a succeeded job and manifest integrity.
+- **Built-in OIDC sign-in:** `src/lib/oidcJobService.ts` reads
+  `/job-service-config.json` at startup in the production build and runs an
+  Authorization Code + PKCE (S256) public-client flow against same-origin
+  authorization and token endpoints. On success it installs a
+  `window.aeroforgeJobService` adapter so the rest of the app keeps the same
+  host contract. See [Built-in OIDC runtime config](#built-in-oidc-runtime-config).
 - **Browser host adapter:** `src/lib/jobService.ts` reads a host-supplied
   `window.aeroforgeJobService` object with:
   ```js
@@ -46,17 +54,104 @@ route. Without that adapter, the production panels fail closed.
   request is sent. The demo build keeps its local Vite proxy behavior when no
   adapter is present.
 - **Tests:** `src/lib/jobService.test.ts` checks the adapter, token refresh and
-  failure paths, header injection, and fail-closed transport. Production API
-  tests cover missing auth, missing/mismatched project scope, viewer role,
-  viewer membership, multiple projects, success, invalid prompts, extra fields,
-  and audit events.
+  failure paths, header injection, and fail-closed transport.
+  `src/lib/oidcJobService.test.ts` checks config validation, the RFC 7636 S256
+  PKCE vector, authorization URL parameters, callback exchange, state mismatch,
+  token exchange failure, host precedence, missing config, and that tokens are
+  not persisted. Production API tests cover missing auth, missing/mismatched
+  project scope, viewer role, viewer membership, multiple projects, success,
+  invalid prompts, extra fields, and audit events.
+
+## Built-in OIDC runtime config
+
+The production build calls `initializeJobService()` in `src/main.tsx` before
+React renders. If `window.aeroforgeJobService` is already present (valid or
+malformed), initialization does nothing and the host contract applies.
+Otherwise, in the production profile only, the app fetches same-origin
+`/job-service-config.json` with `cache: 'no-store'`.
+
+Required JSON schema:
+
+```json
+{
+  "schemaVersion": "aeroforge.job-service.v1",
+  "projectId": "11111111-1111-4111-8111-111111111111",
+  "issuer": "https://id.example.com/realms/aeroforge",
+  "clientId": "aeroforge-web",
+  "audience": "aeroforge-api",
+  "scopes": ["openid", "profile", "email"],
+  "authorizationEndpoint": "/oidc/auth",
+  "tokenEndpoint": "/oidc/token",
+  "redirectUri": "https://app.example.com/"
+}
+```
+
+Validation rules:
+
+- `schemaVersion` must be `aeroforge.job-service.v1`.
+- `projectId` must be a UUID. It must match the token's single project and the
+  provisioned project membership.
+- `issuer` must be an `https://` URL without credentials. The browser does not
+  fetch issuer discovery; the API uses `AEROFORGE_OIDC_ISSUER` and the mounted
+  JWKS file, and both must use the same issuer.
+- `clientId` and `audience` are required non-whitespace strings. `scopes` is a
+  non-empty array of valid scope tokens and must include `openid`.
+- `authorizationEndpoint` and `tokenEndpoint` must be same-origin absolute
+  paths that start with `/` (not `//`), contain no `#` or backslash, and resolve
+  to the app origin. Cross-origin endpoints are rejected so the production CSP
+  keeps `connect-src 'self'`.
+- `redirectUri` is required. It must use the app origin, start with `/`, and may
+  not contain credentials, a query, or a hash. Do not omit it or rely on an
+  implicit default. Register this exact URI for the public client. A callback
+  on a different path is rejected and cleaned without a token exchange.
+- The config file is public runtime configuration. Never put a client secret,
+  access token, or other secret in it. Public browser clients use PKCE without a
+  client secret.
+
+Flow and storage behavior:
+
+1. On a normal page load with no `code`, `error`, or pending `state` callback,
+   the app generates a 43-character URL-safe PKCE verifier, random `state` and
+   `nonce`, and the S256 `code_challenge`. It stores only `verifier`, `state`,
+   and `redirectUri` in `sessionStorage` under
+   `aeroforge.job-service.oidc.v1`, then redirects the top-level browser to the
+   authorization endpoint with `response_type=code`, `client_id`,
+   `redirect_uri`, `scope`, `state`, `nonce`, `code_challenge`, and
+   `code_challenge_method=S256`.
+2. On the callback path, the app checks that saved pending state exists, that
+   the callback `state` matches, and that the saved redirect URI matches the
+   current config. It consumes the one-time pending record, removes OIDC callback
+   query parameters with `history.replaceState` (keeping unrelated query
+   parameters), and posts `grant_type=authorization_code`, `code`,
+   `redirect_uri`, `client_id`, and `code_verifier` as
+   `application/x-www-form-urlencoded` to the token endpoint.
+3. On a valid token response (`access_token` with Bearer type and a positive
+   `expires_in`), the app installs `window.aeroforgeJobService` with the
+   configured `projectId` and an in-memory `getAccessToken` closure. The access
+   token is held only in memory and is never written to `localStorage` or
+   `sessionStorage`. When `expires_in` has elapsed, token access fails closed and
+   asks for a page reload.
+4. If config fetch returns 404, the app keeps the default `Job service unavailable:
+   Job service is not configured...` state and does not redirect. For HTTP
+   failures, invalid JSON, schema failures, provider errors, state/config
+   mismatches, or token exchange failures, the app shows a clear unavailable
+   reason, cleans callback query parameters, and stays on the page. A failed
+   callback consumes pending state and does **not** redirect again in a loop.
+   After a failure, reload the page to start a new authorization attempt.
+5. Reload after sign-in starts a new authorization request because the token is
+   in memory only. With an active identity-provider session this normally
+   completes without user interaction. There is no silent refresh token flow,
+   and the browser does not validate the ID token; the API validates the access
+   token issuer, audience, signature, roles, tenant, and project scope.
 
 ## Host adapter contract
 
-The deployment host must set `window.aeroforgeJobService` before the release
-app script runs. It must be a real object, not a Promise or a getter that
-fetches late. `getAccessToken` may be async and must return a current OIDC
-access token with no whitespace.
+The deployment host may instead set `window.aeroforgeJobService` before the
+release app script runs. A host adapter always takes precedence over the
+built-in runtime config; a malformed host adapter stays fail-closed and is not
+replaced by `/job-service-config.json`. It must be a real object, not a Promise
+or a getter that fetches late. `getAccessToken` may be async and must return a
+current OIDC access token with no whitespace.
 
 Recommended host pattern:
 
@@ -98,7 +193,8 @@ Recommended host pattern:
 
 The app never writes the access token to `localStorage` or `sessionStorage`.
 The host owns OIDC session handling and should follow its own token lifetime,
-refresh, logout, and browser-storage policy.
+refresh, logout, and browser-storage policy. Host adapter setup is optional
+when the built-in runtime config is deployed.
 
 ## Same-origin routing
 
@@ -109,11 +205,23 @@ the same origin. Do not enable cross-origin browser access for the job service.
 Example NGINX location rules for the same origin:
 
 ```nginx
-# Static release: serve the built index.html, _headers equivalent, and the
-# host-owned /job-service-bootstrap.js. Apply CSP and security headers.
+# Static release: serve index.html, _headers equivalent, the public
+# /job-service-config.json, and optional host /job-service-bootstrap.js.
+# Apply CSP and security headers to AeroForge HTML only.
 location / {
     root /srv/aeroforge/release;
     try_files $uri /index.html;
+}
+
+# Built-in OIDC public-client endpoints, reverse-proxied to the identity
+# provider. The trailing slash rewrites /oidc/auth to <provider>/auth (Dex);
+# adjust the proxy_pass path for Keycloak or another provider. Keep the public
+# issuer equal to AEROFORGE_OIDC_ISSUER.
+location /oidc/ {
+    proxy_pass https://id.example.com/;
+    proxy_http_version 1.1;
+    proxy_set_header Host id.example.com;
+    proxy_set_header X-Forwarded-Proto https;
 }
 
 # Same-origin job API. Keep the /v1 prefix; do not buffer SSE.
@@ -129,6 +237,14 @@ location /v1/ {
     proxy_set_header Last-Event-ID $http_last_event_id;
 }
 ```
+
+When using the built-in flow, the static host must serve
+`/job-service-config.json` as `application/json` with `Cache-Control: no-store`
+and must not let the SPA fallback return `index.html` for that path. The
+config's `authorizationEndpoint` and `tokenEndpoint` paths must match the
+reverse-proxy locations on the app origin. The callback is a normal same-origin
+navigation to `redirectUri`; no CORS relaxation or `connect-src` expansion is
+needed.
 
 The API Service is `aeroforge-api:80` in the `aeroforge` namespace; it forwards
 to container port 8000. Keep the API's `AEROFORGE_PUBLIC_ORIGIN` equal to the
@@ -158,7 +274,13 @@ Complete these before sending protected or customer CAD jobs:
    the mounted `AEROFORGE_OIDC_JWKS_FILE`. Provision tenant, user, project, and
    engineer/admin membership rows. Do not trust a token role without the
    matching project membership gate. Use the same issuer/audience as the
-   browser sign-in.
+   browser sign-in. For the built-in flow, serve the reviewed public
+   `/job-service-config.json`, register the exact `redirectUri` on a public
+   PKCE client (no client secret), and proxy the configured same-origin
+   authorization and token paths to the provider. Set the client's audience
+   mapper/claim so issued access tokens carry `aud` equal to
+   `AEROFORGE_OIDC_AUDIENCE`, plus `tenant_id`, `roles`, and one `project_ids`
+   UUID.
 4. **API enable gate:** set `AEROFORGE_ENABLE_PRODUCTION_API=true` only after
    every readiness check passes. `production_app.py` stays fail-closed and
    returns 503 for `/v1/...` when disabled or when configuration is incomplete.
@@ -204,17 +326,26 @@ After deploying the same-origin route, run these checks and keep the outputs:
    `/v1/...`, carries `Authorization: Bearer ...` and `X-Project-ID`, and
    returns without CORS preflight. Confirm the CAD Job panel shows
    `Job service: signed-in same-origin service`.
-6. Run `python3 scripts/smoke-solver-pod.py --namespace aeroforge` on the
+6. For built-in sign-in, confirm `/job-service-config.json` returns 200 JSON
+   with `Cache-Control: no-store`, the browser redirects to the same-origin
+   `/oidc/...` authorization endpoint, the provider returns to the registered
+   `redirectUri`, and the CAD Job panel becomes enabled. Confirm `code` and
+   `state` are gone from the address bar and that `localStorage` and
+   `sessionStorage` hold no access token. Confirm a bad callback state or
+   failed token exchange leaves the panel unavailable without a redirect loop.
+7. Run `python3 scripts/smoke-solver-pod.py --namespace aeroforge` on the
    staging/review cluster and retain its output. Confirm solver Jobs have the
    sandbox label, no service-account token, and no network access.
-7. Record the deployed origin, commit, image digests, API/worker enable flags,
-   OIDC issuer/audience, cluster/CNI version, and smoke-test output.
+8. Record the deployed origin, commit, image digests, API/worker enable flags,
+   OIDC issuer/audience/client ID, redirect URI, cluster/CNI version, and
+   smoke-test output.
 
 ## Not verified here
 
 This sandbox has no OIDC identity provider, production cluster, container
 runtime, or registry. The backend route, adapter, header forwarding, fail-closed
-behavior, and unit/API tests are verified locally; real IdP sign-in, ingress
-routing, cluster NetworkPolicy enforcement, and a deployed CadQuery/Gmsh job have
-not been run. Do not describe the service as production-ready until the staging
+behavior, unit/API tests, and the built-in OIDC/PKCE flow with mocked config and
+token responses are verified locally; real IdP sign-in, ingress routing,
+cluster NetworkPolicy enforcement, and a deployed CadQuery/Gmsh job have not
+been run. Do not describe the service as production-ready until the staging
 checklist and the operator handoff gates are complete.

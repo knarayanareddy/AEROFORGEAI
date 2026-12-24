@@ -13,6 +13,7 @@ bearer token. The worker is still a separate process with its own explicit
 """
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 
@@ -28,6 +29,7 @@ from .http_security import (
     SecurityHeadersMiddleware,
 )
 
+logger = logging.getLogger(__name__)
 PRODUCTION_API_ENABLE_ENV = "AEROFORGE_ENABLE_PRODUCTION_API"
 FAIL_CLOSED_FINDING = (
     "durable API adapter is not enabled; local harness cannot serve production traffic"
@@ -163,10 +165,13 @@ def create_production_app(
             registry=registry,
         )
     except Exception as exc:  # noqa: BLE001 - keep the service fail-closed on any setup failure
+        # Keep detailed setup errors in server logs. The unauthenticated
+        # readiness response must not expose DSNs, paths, or credential values.
+        logger.exception("durable API adapter failed to initialize")
         return _create_fail_closed_app(
             settings,
             extra_findings=[
-                f"durable API adapter failed to initialize: {type(exc).__name__}: {exc}"
+                f"durable API adapter failed to initialize: {type(exc).__name__}"
             ],
         )
 

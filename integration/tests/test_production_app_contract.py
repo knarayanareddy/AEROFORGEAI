@@ -768,9 +768,12 @@ class ProductionAppContractTests(unittest.TestCase):
         client = TestClient(app)
         ready = client.get("/health/ready")
         self.assertEqual(ready.status_code, 503)
+        findings = ready.json()["findings"]
         self.assertTrue(
-            any("durable API adapter failed to initialize" in item for item in ready.json()["findings"])
+            any("durable API adapter failed to initialize" in item for item in findings)
         )
+        self.assertNotIn(str(bad_jwks), " ".join(findings))
+        self.assertNotIn("not-json", " ".join(findings))
         response = client.post(
             "/v1/jobs",
             json=PAYLOAD,

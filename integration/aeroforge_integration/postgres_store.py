@@ -133,7 +133,9 @@ class PostgresJobStore:
         self._connect = connect or psycopg.connect  # type: ignore[union-attr]
 
     def connection(self):
-        kwargs = {"row_factory": dict_row} if dict_row is not None else {}
+        kwargs: dict[str, Any] = {"connect_timeout": 10}
+        if dict_row is not None:
+            kwargs["row_factory"] = dict_row
         return self._connect(self.dsn, **kwargs)
 
     def migrate(self, migration_file: Path) -> None:

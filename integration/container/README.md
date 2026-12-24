@@ -4,6 +4,33 @@ The runner Dockerfile is intentionally fail-closed for production builds:
 `PYTHON_BASE_DIGEST` is a required build argument. Do not replace it with a
 mutable tag or guess a digest.
 
+## API, worker, and migration commands
+
+The same immutable runner image contains the production API, durable worker,
+migration runner, and solver environment. Start each process with its explicit
+enable gate after the migration Job and deployment review are complete:
+
+```sh
+# One-shot migration Job. Export AEROFORGE_STORAGE_URL in the operator shell
+# or inject it from the deployment secret; the value is not placed in argv.
+docker run --rm --entrypoint python -e AEROFORGE_STORAGE_URL \
+  "$IMAGE_REF" /opt/aeroforge/scripts/run-production-migrations.py
+
+# API (requires AEROFORGE_ENABLE_PRODUCTION_API=true and all readiness checks)
+docker run --rm --entrypoint python "$IMAGE_REF" -m aeroforge_integration.production_app
+
+# Durable worker (requires AEROFORGE_ENABLE_WORKER=true and a Kubernetes
+# service-account token plus the solver PVC/work-root settings)
+docker run --rm --entrypoint python "$IMAGE_REF" -m aeroforge_integration.worker
+```
+
+The migrations are copied to `/opt/aeroforge/integration/migrations`. The
+runner applies each pending file in order inside its own transaction, records
+the filename and SHA-256 checksum in `schema_migrations`, refuses edited
+historical migrations, and is idempotent on rerun. It never prints the DSN.
+Never put credentials in command arguments; use the deployment Secret or
+environment injection.
+
 ## Operator procedure
 
 1. Resolve `python:3.11.11-slim-bookworm` through the approved registry mirror.
