@@ -106,6 +106,9 @@ function validateRedirectUri(value: unknown, origin: string): string {
   if (parsed.origin !== origin) {
     configError('redirectUri must use the app origin');
   }
+  if (parsed.protocol !== 'https:') {
+    configError('redirectUri must use HTTPS');
+  }
   if (parsed.username || parsed.password || parsed.hash || parsed.search) {
     configError('redirectUri must not contain credentials, a query, or a hash');
   }

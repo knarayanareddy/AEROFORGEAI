@@ -19,6 +19,7 @@ from .cam_advanced import (
 )
 
 CAD_REQUEST_SCHEMA_ID = "aeroforge.cad-request.v1"
+CAM_MATERIALS = ("aluminum_6061", "mild_steel_1018", "brass_360")
 CAD_TEMPLATES = (
     "wedge-2d",
     "mounting-bracket-3d",
@@ -60,6 +61,16 @@ CAD_REQUEST_SCHEMA: dict[str, Any] = {
                 "feed_mm_min": {"type": "number", "minimum": 10.0, "maximum": 5000.0},
                 "plunge_mm_min": {"type": "number", "minimum": 5.0, "maximum": 2000.0},
                 "spindle_rpm": {"type": "number", "minimum": 1000, "maximum": 30000},
+                "material": {"type": "string", "enum": list(CAM_MATERIALS)},
+                "tabs": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "count": {"type": "integer", "minimum": 2, "maximum": 8},
+                        "width_mm": {"type": "number", "minimum": 1.0, "maximum": 50.0},
+                        "height_mm": {"type": "number", "minimum": 0.1, "maximum": 50.0},
+                    },
+                },
             },
         },
         "drawing": {
@@ -107,6 +118,8 @@ _CAM_KEYS = {
     "feed_mm_min",
     "plunge_mm_min",
     "spindle_rpm",
+    "material",
+    "tabs",
     "process",
     "process_parameters",
     "machine",
@@ -119,6 +132,8 @@ _MILLING_CAM_KEYS = {
     "feed_mm_min",
     "plunge_mm_min",
     "spindle_rpm",
+    "material",
+    "tabs",
 }
 _EXPECTED_PARAMETERS = {
     "wedge-2d": {"theta_deg"},
@@ -439,6 +454,37 @@ def validate_cad_request(request: Any) -> dict[str, Any]:
                 if not spindle_rpm.is_integer():
                     raise ValueError("spindle_rpm must be a whole number")
                 normalized_cam["spindle_rpm"] = int(spindle_rpm)
+            if "material" in raw_cam:
+                material = raw_cam["material"]
+                if not isinstance(material, str) or material not in CAM_MATERIALS:
+                    raise ValueError(
+                        "cam.material must be one of: " + ", ".join(CAM_MATERIALS)
+                    )
+                normalized_cam["material"] = material
+            if "tabs" in raw_cam:
+                raw_tabs = raw_cam["tabs"]
+                if not isinstance(raw_tabs, dict):
+                    raise ValueError("cam.tabs must be a JSON object")
+                extra_tabs = set(raw_tabs) - {"count", "width_mm", "height_mm"}
+                if extra_tabs:
+                    raise ValueError(
+                        "unexpected cam.tabs fields: "
+                        + ", ".join(sorted(extra_tabs))
+                    )
+                normalized_tabs: dict[str, Any] = {}
+                if "count" in raw_tabs:
+                    normalized_tabs["count"] = _whole_number(
+                        raw_tabs, "count", low=2, high=8
+                    )
+                if "width_mm" in raw_tabs:
+                    normalized_tabs["width_mm"] = _number(
+                        raw_tabs, "width_mm", low=1.0, high=50.0
+                    )
+                if "height_mm" in raw_tabs:
+                    normalized_tabs["height_mm"] = _number(
+                        raw_tabs, "height_mm", low=0.1, high=50.0
+                    )
+                normalized_cam["tabs"] = normalized_tabs
 
     result = {
         "schema": CAD_REQUEST_SCHEMA_ID,

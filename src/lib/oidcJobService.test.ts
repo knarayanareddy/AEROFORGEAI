@@ -161,6 +161,14 @@ describe('built-in OIDC job service config and PKCE primitives', () => {
     }
   });
 
+  it('rejects a plaintext HTTP redirect URI even on an HTTP origin', () => {
+    const httpOrigin = 'http://app.example.com';
+    expect(() => parseRuntimeJobServiceConfig(
+      { ...validConfig, redirectUri: `${httpOrigin}/` },
+      httpOrigin,
+    )).toThrow(JobServiceConfigError);
+  });
+
   it('builds a same-origin authorization URL with PKCE S256 parameters', async () => {
     const config = parseRuntimeJobServiceConfig(validConfig, origin);
     const challenge = await pkceS256Challenge('b'.repeat(43));

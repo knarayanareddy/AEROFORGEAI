@@ -68,8 +68,8 @@ _TOKEN_RE = re.compile(
     r"([A-Za-z])([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
 )
 _COMMENT_RE = re.compile(r"\([^()]*\)")
-_ALLOWED_G_CODES = {0, 1, 2, 3, 17, 18, 19, 21, 40, 49, 54, 80, 90, 94, 95}
-_ALLOWED_M_CODES = {3, 5, 6, 30}
+_ALLOWED_G_CODES = {0, 1, 2, 3, 17, 18, 19, 21, 40, 43, 49, 54, 80, 90, 94, 95}
+_ALLOWED_M_CODES = {3, 5, 6, 8, 9, 30}
 
 
 def _is_number(value: Any) -> bool:
@@ -494,6 +494,7 @@ def validate_gcode_against_machine(gcode: Any, machine: Any) -> dict[str, Any]:
         line_arc_words: dict[str, float] = {}
         line_arc_words_duplicate = False
         line_feed: float | None = None
+        line_has_tool_offset_register = False
         for letter, value in tokens:
             if letter == "G":
                 if not value.is_integer():
@@ -568,6 +569,13 @@ def validate_gcode_against_machine(gcode: Any, machine: Any) -> dict[str, Any]:
                     violations.append(
                         f"line {line_number}: {letter}{_format(value)} exceeds rotary limit +/-{_format(normalized[limit_key])} deg"
                     )
+            elif letter == "H":
+                if not value.is_integer() or value < 0 or value > 999:
+                    violations.append(
+                        f"line {line_number}: tool length offset register H must be a whole number from 0 to 999"
+                    )
+                else:
+                    line_has_tool_offset_register = True
             elif letter == "F":
                 if value <= 0.0:
                     violations.append(
@@ -606,6 +614,11 @@ def validate_gcode_against_machine(gcode: Any, machine: Any) -> dict[str, Any]:
                     )
             else:
                 violations.append(f"line {line_number}: unsupported axis or token {letter}")
+
+        if 43 in line_g_codes and not line_has_tool_offset_register:
+            violations.append(
+                f"line {line_number}: G43 requires a tool length offset register H"
+            )
 
         if line_feed is not None:
             max_feed = normalized["max_feed_mm_min"]

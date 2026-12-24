@@ -1,0 +1,18 @@
+# Disposable kind cluster for the production Kubernetes smoke test.
+# Kubernetes 1.34.0 node digest is from the kind v0.30.0 release notes.
+# The default kind CNI is disabled so Calico enforces NetworkPolicy; the
+# containerd registry config directory lets kind nodes pull the CI-only test
+# image from the local registry container.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    image: kindest/node:v1.34.0@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a
+networking:
+  disableDefaultCNI: true
+  podSubnet: "192.168.0.0/16"
+  serviceSubnet: "10.96.0.0/12"
+containerdConfigPatches:
+  - |-
+    [plugins."io.containerd.grpc.v1.cri".registry]
+      config_path = "/etc/containerd/certs.d"

@@ -5,6 +5,11 @@ invokes a shell. It recognises a small, documented grammar for the three
 supported CAD templates and fails closed on unsupported, ambiguous, or unsafe
 prompts. ``cad_contract.validate_cad_request`` performs the final schema and
 range validation after parsing.
+
+Metric thread tokens (for example ``M10 holes``) are clearance holes only.
+The parser uses the documented ISO 273 medium clearance-hole table below and
+records that assumption in ``defaults``. Tapped or threaded holes are not
+supported and are rejected.
 """
 from __future__ import annotations
 
@@ -124,11 +129,11 @@ def _bracket_field_patterns(field: str) -> tuple[str, ...]:
     }
     patterns = [
         rf"\b{labels[field]}\s*(?:=|:|is|of)?\s*{_NUM_GROUP}\s*{_UNIT_GROUP}\b",
-        rf"{_NUM_GROUP}\s*{_UNIT_GROUP}\s+{suffixes[field]}\b(?!\s*(?:=|:))",
+        rf"(?<![A-Za-z0-9.]){_NUM_GROUP}\s*{_UNIT_GROUP}\s+{suffixes[field]}\b(?!\s*(?:=|:))",
     ]
     if field == "hole_diameter_m":
         patterns.append(
-            rf"{_NUM_GROUP}\s*{_UNIT_GROUP}\s+(?:hole\s+)?diameter(?:\s+holes?)?\b(?!\s*(?:=|:))"
+            rf"(?<![A-Za-z0-9.]){_NUM_GROUP}\s*{_UNIT_GROUP}\s+(?:hole\s+)?diameter(?:\s+holes?)?\b(?!\s*(?:=|:))"
         )
     return tuple(patterns)
 
@@ -160,16 +165,21 @@ def _flange_field_patterns(field: str) -> tuple[str, ...]:
         "bolt_hole_diameter_m": r"(?:bolt\s+hole\s+diameter|bolt\s+holes?\s+diameter|bolt\s+hole\s+dia|bolt\s+holes?|hole\s+diameter)",
     }
     suffixes = {
-        "outer_diameter_m": r"(?:outer\s+diameter|flange\s+diameter|diameter)",
+        "outer_diameter_m": r"(?:outer\s+diameter|outside\s+diameter|flange\s+diameter|diameter|od)",
         "thickness_m": r"(?:thick|thickness)",
         "bore_diameter_m": r"(?:center\s+bore|centre\s+bore|bore)",
         "bolt_circle_diameter_m": r"(?:bolt\s+circle(?:\s+diameter)?|pcd)",
         "bolt_hole_diameter_m": r"(?:bolt\s+hole(?:\s+diameter)?|bolt\s+holes?)",
     }
-    return (
+    patterns = [
         rf"\b{labels[field]}\s*(?:=|:|is|of)?\s*{_NUM_GROUP}\s*{_UNIT_GROUP}\b",
-        rf"{_NUM_GROUP}\s*{_UNIT_GROUP}\s+{suffixes[field]}\b(?!\s*(?:=|:))",
-    )
+        rf"(?<![A-Za-z0-9.]){_NUM_GROUP}\s*{_UNIT_GROUP}\s+{suffixes[field]}\b(?!\s*(?:=|:))",
+    ]
+    if field == "outer_diameter_m":
+        patterns.append(
+            rf"(?<![A-Za-z0-9.]){_NUM_GROUP}\s*{_UNIT_GROUP}\s+(?:od|o\.d\.?)(?![\w])"
+        )
+    return tuple(patterns)
 
 
 _FLANGE_FIELDS = (
@@ -184,13 +194,71 @@ _FLANGE_PATTERNS = {
 }
 _FLANGE_COUNT_PATTERNS = (
     rf"\b(?:bolt\s+hole\s+count|number\s+of\s+bolt\s+holes?|hole\s+count|bolt\s+holes?)\s*(?:=|:|is|of)?\s*(?P<value>\d+(?:\.\d+)?)(?![\d.])(?!\s*(?:mm|cm|m|millimet(?:er|re)s?|inch(?:es)?|in)\b)",
-    r"(?<![\d.])(?P<value>\d+(?:\.\d+)?)\s*(?:x\s+)?(?:bolt\s+holes?|holes?\s+(?:on|around)\s+(?:the\s+)?bolt\s+circle)\b",
-    r"(?<![\d.])(?P<value>\d+(?:\.\d+)?)\s*[x×]\s*(?:M?\d+(?:\.\d+)?\s*(?:(?:mm|cm|m|inch(?:es)?|in)\s*)?)?bolt\s+holes?\b",
+    r"(?<![A-Za-z0-9.])(?P<value>\d+(?:\.\d+)?)\s*(?:x\s+)?(?:bolt\s+holes?|holes?\s+(?:on|around)\s+(?:the\s+)?bolt\s+circle)\b",
+    r"(?<![A-Za-z0-9.])(?P<value>\d+(?:\.\d+)?)\s*[x×]\s*(?:M?\d+(?:\.\d+)?\s*(?:(?:mm|cm|m|inch(?:es)?|in)\s*)?)?bolt\s+holes?\b",
+    r"(?<![A-Za-z0-9.])(?P<value>\d+(?:\.\d+)?)\s*(?:x\s*)?[Mm]\s*\d+(?:\.\d+)?\s*(?:clearance\s+|mounting\s+|corner\s+|bolt\s+)*holes?\b",
+    r"(?<![A-Za-z0-9.])(?P<value>\d+(?:\.\d+)?)\s*(?:x\s*)?(?:clearance\s+|mounting\s+|corner\s+|bolt\s+)*holes?\s*(?:[Mm]\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:mm|cm|m)\b)",
 )
 _FLANGE_PROPORTIONAL_DEFAULTS = (
     ("bore_diameter_m", 0.4, "bore diameter"),
     ("bolt_circle_diameter_m", 0.75, "bolt circle diameter"),
     ("bolt_hole_diameter_m", 0.08, "bolt hole diameter"),
+)
+# ISO 273 medium clearance-hole diameters in millimetres. Tapped holes are
+# intentionally not supported by this parser.
+_METRIC_CLEARANCE_MM = {
+    2.0: 2.4,
+    2.5: 2.9,
+    3.0: 3.4,
+    4.0: 4.5,
+    5.0: 5.5,
+    6.0: 6.6,
+    8.0: 9.0,
+    10.0: 11.0,
+    12.0: 13.5,
+    16.0: 17.5,
+    20.0: 22.0,
+}
+_METRIC_THREAD_PATTERN = re.compile(
+    r"\b[Mm]\s*(?P<size>\d+(?:\.\d+)?)(?![\d.])"
+)
+_BRACKET_COUNT_PATTERNS = (
+    r"(?<![A-Za-z0-9.])(?P<value>\d+(?:\.\d+)?)\s*(?:x\s*)?[Mm]\s*\d+(?:\.\d+)?\s*(?:clearance\s+|mounting\s+|corner\s+|bolt\s+)*holes?\b",
+    r"(?<![A-Za-z0-9.])(?P<value>\d+(?:\.\d+)?)\s*[x×]\s*(?:[Mm]\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:mm|cm|m)\b)\s*(?:clearance\s+|mounting\s+|corner\s+|bolt\s+)*holes?\b",
+    r"(?<![A-Za-z0-9.])(?P<value>\d+(?:\.\d+)?)\s*(?:x\s*)?(?:clearance\s+|mounting\s+|corner\s+|bolt\s+)*holes?\s*(?:[Mm]\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:mm|cm|m)\b)",
+    r"(?<![A-Za-z0-9.])(?P<value>\d+(?:\.\d+)?)\s*(?:x\s*)?(?:clearance\s+|mounting\s+|corner\s+|bolt\s+)*holes?\b",
+    r"\b(?:number\s+of\s+)?holes?\s*(?:=|:|is|of)?\s*(?P<value>\d+(?:\.\d+)?)\b",
+)
+_SUPPORTED_METRIC_SIZES = ", ".join(f"M{size:g}" for size in _METRIC_CLEARANCE_MM)
+_UNSUPPORTED_PROMPT_PATTERNS = (
+    (
+        r"\b(?:no|without|zero|not|never|exclude|excluding|omit|omitting)\b[^,.;\n]{0,40}\b(?:bolt\s+)?holes?\b",
+        "negated hole request is not supported; the parser never adds holes when holes are refused",
+    ),
+    (
+        r"\b(?:remove|delete|update|resize|move|edit|undo|modify|change|set|erase|relocate)\b",
+        "edit or removal directives are not supported; provide a complete new part prompt",
+    ),
+    (
+        r"\bmake\s+the\s+(?:plate|part|block|holes?|bore|pocket|slot|thickness|diameter|wall)\b",
+        "edit directives are not supported; provide a complete new part prompt",
+    ),
+    (
+        r"\b[LlUuTtZz](?:[- ]?shaped|[- ]?bracket)\b",
+        "unsupported shape modifier; only a rectangular mounting bracket, round flange, or wedge is supported",
+    ),
+    (
+        r"\b(?:counter\s?bore[ds]?|counter\s?sink|countersunk|c'?sink|c'?bore[ds]?|slots?|slotted|chamfers?|chamfered|bevels?|beveled|keyways?|grooves?|pockets?|boss(?:es)?|recess(?:es)?|cutouts?)\b",
+        "unsupported feature modifier; only simple holes and the fixed template shapes are supported",
+    ),
+    (
+        r"\b(?:tap|taps|tapped|tapping|threaded|threads?)\b",
+        "tapped or threaded holes are not supported; use a metric clearance hole token such as M6",
+    ),
+    (
+        r"\b(?:stainless(?:\s+steel)?|steel|mild\s+steel|alumin(?:i)?um|alu|brass|copper|bronze|titanium|ti6al4v|inconel|monel|plastic|delrin|acetal|pom|nylon|abs|pla|petg|hdpe|ptfe|pvc|wood|oak|pine|mdf|ceramic|glass|fiberglass|rubber|foam|ss304)\b",
+        "material selection is not supported in this prompt grammar; remove material tokens",
+    ),
 )
 
 
@@ -223,8 +291,8 @@ def _collect_field(
     *,
     is_angle: bool = False,
     field_label: str = "",
-) -> tuple[float | None, str]:
-    """Return the one consistent value and its widest matching evidence text.
+) -> tuple[float | None, str, list[tuple[int, int]]]:
+    """Return the consistent value, evidence text, and consumed source spans.
 
     Every pattern is scanned so a value stated with a trailing word (for
     example ``120 mm long``) still conflicts with an explicit label value
@@ -247,14 +315,20 @@ def _collect_field(
             accepted_spans.append((start, end))
             found.append((value, match.group(0).strip()))
     if not found:
-        return None, ""
+        return None, "", []
     distinct = {round(value, 12) for value, _ in found}
     if len(distinct) > 1:
         values = ", ".join(f"{value:g}" for value, _ in found)
         raise ValueError(f"conflicting values for {field_label or 'parameter'}: {values}")
     # Prefer the longest matched phrase as evidence (e.g. "theta 8 deg" over "8 deg").
     evidence = max((text for _, text in found), key=len)
-    return found[0][0], evidence
+    return found[0][0], evidence, accepted_spans
+
+
+def _reject_unsupported_prompt(prompt: str) -> None:
+    for pattern, reason in _UNSUPPORTED_PROMPT_PATTERNS:
+        if re.search(pattern, prompt, re.IGNORECASE):
+            raise ValueError(reason)
 
 
 def _validate_prompt(prompt: Any) -> str:
@@ -272,7 +346,109 @@ def _validate_prompt(prompt: Any) -> str:
     for pattern in _DISALLOWED_PATTERNS:
         if re.search(pattern, prompt, re.IGNORECASE):
             raise ValueError("prompt contains disallowed control text")
+    _reject_unsupported_prompt(prompt)
     return prompt
+
+
+def _metric_clearance_hole(size: float) -> float:
+    for nominal, clearance in _METRIC_CLEARANCE_MM.items():
+        if abs(size - nominal) < 1e-9:
+            return clearance
+    raise ValueError(
+        f"unsupported metric thread size M{size:g}; supported clearance sizes: "
+        f"{_SUPPORTED_METRIC_SIZES}"
+    )
+
+
+def _collect_metric_thread(
+    prompt: str, field_label: str = "hole_diameter_m"
+) -> tuple[float | None, str, list[tuple[int, int]], list[str]]:
+    """Convert one consistent metric thread token to an ISO 273 clearance hole."""
+    found: list[tuple[float, str, tuple[int, int], float]] = []
+    for match in _METRIC_THREAD_PATTERN.finditer(prompt):
+        size = _number(match.group("size"))
+        clearance_mm = _metric_clearance_hole(size)
+        found.append(
+            (
+                clearance_mm / 1000.0,
+                match.group(0).strip(),
+                match.span(),
+                size,
+            )
+        )
+    if not found:
+        return None, "", [], []
+    distinct = {round(value, 12) for value, _, _, _ in found}
+    if len(distinct) > 1:
+        values = ", ".join(f"M{size:g}" for _, _, _, size in found)
+        raise ValueError(f"conflicting values for {field_label}: {values}")
+    evidence = max((text for _, text, _, _ in found), key=len)
+    spans = [span for _, _, span, _ in found]
+    assumption = "; ".join(
+        dict.fromkeys(
+            f"metric thread M{size:g} uses {value * 1000:g} mm clearance hole "
+            "from the ISO 273 medium clearance table (clearance assumed; tapped holes are not supported)"
+            for value, _, _, size in found
+        )
+    )
+    return found[0][0], evidence, spans, [assumption]
+
+
+def _merge_hole_diameter(
+    values: dict[str, float | None],
+    evidence: dict[str, str],
+    defaults: dict[str, str],
+    spans: list[tuple[int, int]],
+    prompt: str,
+    field_label: str,
+) -> None:
+    """Merge a metric thread token with an explicitly stated hole diameter."""
+    thread_value, thread_evidence, thread_spans, thread_assumptions = _collect_metric_thread(
+        prompt, field_label
+    )
+    if thread_value is None:
+        return
+    spans.extend(thread_spans)
+    existing = values.get(field_label)
+    if existing is not None and round(existing, 12) != round(thread_value, 12):
+        raise ValueError(
+            f"conflicting values for {field_label}: {existing:g} and {thread_value:g}"
+        )
+    if existing is None:
+        values[field_label] = thread_value
+        evidence[field_label] = thread_evidence
+    else:
+        evidence[field_label] = max(evidence[field_label], thread_evidence, key=len)
+    defaults[field_label] = thread_assumptions[0]
+
+
+def _reject_unmatched_dimension_tokens(
+    prompt: str,
+    spans: list[tuple[int, int]],
+    *,
+    template_is_wedge: bool = False,
+) -> None:
+    """Reject leftover numeric tokens such as a bare material ``304``.
+
+    Spans cover every dimension, count, positional group, and metric thread
+    consumed by the active template parser. Any other digit is ambiguous and
+    must not be silently ignored.
+    """
+    mask = [False] * len(prompt)
+    for start, end in spans:
+        for index in range(max(0, start), min(len(prompt), end)):
+            mask[index] = True
+    residual = "".join(" " if mask[index] else char for index, char in enumerate(prompt))
+    if template_is_wedge:
+        residual = re.sub(r"\b2d\b", " ", residual, flags=re.IGNORECASE)
+    else:
+        residual = re.sub(r"\b3d\b", " ", residual, flags=re.IGNORECASE)
+    match = re.search(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)", residual)
+    if match is not None:
+        raise ValueError(
+            f"prompt contains an unmatched or unsupported number {match.group(0)!r}; "
+            "use only documented dimensions"
+        )
 
 
 def _parse_wedge(prompt: str) -> dict[str, Any]:
@@ -282,7 +458,7 @@ def _parse_wedge(prompt: str) -> dict[str, Any]:
         raise ValueError("angle must be in degrees (use deg or °, not percentages or radians)")
     if _BARE_WEDGE_ANGLE.search(prompt):
         raise ValueError("angle must include degrees, deg, or °")
-    theta, theta_evidence = _collect_field(
+    theta, theta_evidence, spans = _collect_field(
         _WEDGE_FIELD_PATTERNS,
         prompt,
         is_angle=True,
@@ -294,6 +470,7 @@ def _parse_wedge(prompt: str) -> dict[str, Any]:
         theta = 10.0
         evidence["theta_deg"] = ""
         defaults["theta_deg"] = "default 10 degree wedge ramp for a wedge prompt with no angle"
+    _reject_unmatched_dimension_tokens(prompt, spans, template_is_wedge=True)
     request = {
         "schema": "aeroforge.cad-request.v1",
         "template": "wedge-2d",
@@ -310,17 +487,41 @@ def _parse_wedge(prompt: str) -> dict[str, Any]:
     }
 
 
+def _collect_bracket_count(prompt: str) -> tuple[int | None, str, list[tuple[int, int]]]:
+    found: list[tuple[float, str, tuple[int, int]]] = []
+    for pattern in _BRACKET_COUNT_PATTERNS:
+        for match in re.finditer(pattern, prompt, re.IGNORECASE):
+            found.append(
+                (float(match.group("value")), match.group(0).strip(), match.span())
+            )
+    if not found:
+        return None, "", []
+    for value, _, _ in found:
+        if not value.is_integer():
+            raise ValueError("hole count must be a whole number")
+    distinct = {int(value) for value, _, _ in found}
+    if len(distinct) > 1:
+        values = ", ".join(str(int(value)) for value, _, _ in found)
+        raise ValueError(f"conflicting values for hole count: {values}")
+    evidence = max((text for _, text, _ in found), key=len)
+    return int(found[0][0]), evidence, [span for _, _, span in found]
+
+
 def _parse_bracket(prompt: str) -> dict[str, Any]:
     if _BRACKET_WEDGE_PARAMETER.search(prompt):
         raise ValueError("bracket prompt contains wedge-only fields; use the wedge template")
     values: dict[str, float | None] = {}
     evidence: dict[str, str] = {}
+    spans: list[tuple[int, int]] = []
+    defaults: dict[str, str] = {}
     for field in _BRACKET_FIELDS:
-        value, matched = _collect_field(
+        value, matched, field_spans = _collect_field(
             _BRACKET_PATTERNS[field], prompt, field_label=field
         )
         values[field] = value
         evidence[field] = matched
+        spans.extend(field_spans)
+    _merge_hole_diameter(values, evidence, defaults, spans, prompt, "hole_diameter_m")
 
     # Positional dimensions: "bracket 12cm x 8cm x 6mm", "bracket 120 by 80 by 6 mm".
     positional = list(_POSITIONAL_DIMENSIONS.finditer(prompt))
@@ -328,6 +529,7 @@ def _parse_bracket(prompt: str) -> dict[str, Any]:
         if len(positional) > 1:
             raise ValueError("multiple positional dimension groups are ambiguous")
         match = positional[0]
+        spans.append(match.span())
         positional_values = (
             ("length_m", match.group("v1"), match.group("u1")),
             ("width_m", match.group("v2"), match.group("u2")),
@@ -341,6 +543,7 @@ def _parse_bracket(prompt: str) -> dict[str, Any]:
         match = shared[0] if shared else None
         positional_values = ()
         if match is not None:
+            spans.append(match.span())
             positional_values = (
                 ("length_m", match.group("v1"), match.group("unit")),
                 ("width_m", match.group("v2"), match.group("unit")),
@@ -361,19 +564,27 @@ def _parse_bracket(prompt: str) -> dict[str, Any]:
             else:
                 evidence[field] = max(evidence[field], positional_evidence, key=len)
 
+    count, count_evidence, count_spans = _collect_bracket_count(prompt)
+    spans.extend(count_spans)
+    _ = count_evidence
+    if count is not None and count != 4:
+        raise ValueError(
+            f"mounting bracket template supports exactly 4 corner holes; {count} requested"
+        )
+
     for field in ("length_m", "width_m", "thickness_m"):
         if values[field] is None:
             raise ValueError(
                 f"missing required mounting bracket dimension: {field.removesuffix('_m')}"
             )
 
-    defaults: dict[str, str] = {}
     for field, (default_value, reason) in _BRACKET_DEFAULTS.items():
         if values[field] is None:
             values[field] = default_value
             evidence[field] = ""
             defaults[field] = reason
 
+    _reject_unmatched_dimension_tokens(prompt, spans)
     parameters = {field: float(values[field]) for field in _BRACKET_FIELDS}
     request = {
         "schema": "aeroforge.cad-request.v1",
@@ -391,25 +602,24 @@ def _parse_bracket(prompt: str) -> dict[str, Any]:
     }
 
 
-def _collect_flange_count(prompt: str) -> tuple[int | None, str]:
-    found: list[tuple[int, str]] = []
-    raw_found: list[tuple[float, str]] = []
+def _collect_flange_count(prompt: str) -> tuple[int | None, str, list[tuple[int, int]]]:
+    raw_found: list[tuple[float, str, tuple[int, int]]] = []
     for pattern in _FLANGE_COUNT_PATTERNS:
         for match in re.finditer(pattern, prompt, re.IGNORECASE):
-            raw_found.append((float(match.group("value")), match.group(0).strip()))
-        if raw_found:
-            break
+            raw_found.append(
+                (float(match.group("value")), match.group(0).strip(), match.span())
+            )
     if not raw_found:
-        return None, ""
-    for value, _ in raw_found:
+        return None, "", []
+    for value, _, _ in raw_found:
         if not value.is_integer():
             raise ValueError("bolt_hole_count must be a whole number")
-    distinct = {int(value) for value, _ in raw_found}
+    distinct = {int(value) for value, _, _ in raw_found}
     if len(distinct) > 1:
-        values = ", ".join(str(value) for value, _ in raw_found)
+        values = ", ".join(str(int(value)) for value, _, _ in raw_found)
         raise ValueError(f"conflicting values for bolt_hole_count: {values}")
-    evidence = max((text for _, text in raw_found), key=len)
-    return int(raw_found[0][0]), evidence
+    evidence = max((text for _, text, _ in raw_found), key=len)
+    return int(raw_found[0][0]), evidence, [span for _, _, span in raw_found]
 
 
 def _parse_flange(prompt: str) -> dict[str, Any]:
@@ -417,12 +627,18 @@ def _parse_flange(prompt: str) -> dict[str, Any]:
         raise ValueError("flange prompt contains non-flange fields; use the matching CAD template")
     values: dict[str, float | None] = {}
     evidence: dict[str, str] = {}
+    defaults: dict[str, str] = {}
+    spans: list[tuple[int, int]] = []
     for field in _FLANGE_FIELDS:
-        value, matched = _collect_field(
+        value, matched, field_spans = _collect_field(
             _FLANGE_PATTERNS[field], prompt, field_label=field
         )
         values[field] = value
         evidence[field] = matched
+        spans.extend(field_spans)
+    _merge_hole_diameter(
+        values, evidence, defaults, spans, prompt, "bolt_hole_diameter_m"
+    )
     for field in ("outer_diameter_m", "thickness_m"):
         if values[field] is None:
             raise ValueError(
@@ -430,7 +646,6 @@ def _parse_flange(prompt: str) -> dict[str, Any]:
             )
 
     outer_diameter = float(values["outer_diameter_m"])
-    defaults: dict[str, str] = {}
     for field, fraction, label in _FLANGE_PROPORTIONAL_DEFAULTS:
         if values[field] is None:
             computed = round(outer_diameter * fraction, 12)
@@ -441,12 +656,14 @@ def _parse_flange(prompt: str) -> dict[str, Any]:
                 f"for a flange prompt with no {label}"
             )
 
-    count, count_evidence = _collect_flange_count(prompt)
+    count, count_evidence, count_spans = _collect_flange_count(prompt)
+    spans.extend(count_spans)
     if count is None:
         count = 6
         count_evidence = ""
         defaults["bolt_hole_count"] = "default 6 bolt holes for a flange prompt with no bolt hole count"
     evidence["bolt_hole_count"] = count_evidence
+    _reject_unmatched_dimension_tokens(prompt, spans)
 
     parameters: dict[str, Any] = {
         "outer_diameter_m": float(outer_diameter),

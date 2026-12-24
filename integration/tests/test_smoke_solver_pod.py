@@ -466,6 +466,37 @@ class SmokeSolverPodStubTests(unittest.TestCase):
             container["command"],
             ["python", "-m", "aeroforge_integration.solver_runner"],
         )
+        for role in ("neg_version", "neg_request", "neg_verify", "solver"):
+            entry = next(item for item in state["created"] if item["role"] == role)
+            pod_spec = entry["manifest"]["spec"]["template"]["spec"]
+            job_container = pod_spec["containers"][0]
+            job_env = {item["name"]: item["value"] for item in job_container["env"]}
+            expected_workdir = job_env.get(
+                "AEROFORGE_SOLVER_WORKDIR", job_env.get("AEROFORGE_SMOKE_WORKDIR")
+            )
+            work_mounts = [
+                mount
+                for mount in job_container["volumeMounts"]
+                if mount["name"] == "work"
+            ]
+            self.assertEqual(len(work_mounts), 1, role)
+            work_mount = work_mounts[0]
+            subpath = work_mount["subPath"]
+            self.assertTrue(subpath.startswith("jobs/aeroforge-smoke-"), role)
+            self.assertTrue(subpath.endswith("/work"), role)
+            self.assertNotIn(subpath, {"", "/", ".", ".."})
+            self.assertFalse(subpath.startswith("/"))
+            self.assertNotIn("..", subpath.split("/"))
+            self.assertEqual(work_mount["mountPath"], expected_workdir, role)
+            self.assertEqual("/work/" + subpath, work_mount["mountPath"], role)
+            self.assertNotEqual(work_mount["mountPath"], "/work", role)
+            self.assertEqual(len(job_container["volumeMounts"]), 2, role)
+            volumes = {volume["name"]: volume for volume in pod_spec["volumes"]}
+            self.assertEqual(
+                volumes["work"]["persistentVolumeClaim"]["claimName"],
+                "aeroforge-work",
+            )
+            self.assertNotIn("hostPath", volumes["work"])
 
         self.assertEqual(len(state.get("execs", [])), 1)
         exec_call = state["execs"][0]

@@ -30,6 +30,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 from collections import Counter
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any, Callable
 
@@ -138,7 +139,8 @@ _SHEET_SPECS: dict[str, dict[str, Any]] = {
         },
     },
 }
-DRAWING_DATE = "2026-12-23"
+DRAWING_DATE_ENV = "AEROFORGE_DRAWING_DATE"
+GENERAL_TOLERANCE_NOTE = "ISO 2768-m UNLESS OTHERWISE STATED"
 DEFAULT_PROJECT = "AEROFORGE"
 DEFAULT_APPROVED_BY = "NOT APPROVED"
 DEFAULT_NOTES = "NONE"
@@ -753,6 +755,54 @@ def _sheet_spec(sheet_size: str) -> dict[str, Any]:
         raise DrawingError("sheet_size must be one of 'A0', 'A1', 'A2', 'A3', or 'A4'") from exc
 
 
+def _resolve_drawing_date(value: Any = None) -> str:
+    """Return the drawing date, using an operator/test override when supplied."""
+    if value is None:
+        value = os.getenv(DRAWING_DATE_ENV)
+    if value is None:
+        return date.today().isoformat()
+    if not isinstance(value, str):
+        raise DrawingError("drawing_date must be a YYYY-MM-DD string")
+    if value != value.strip():
+        raise DrawingError("drawing_date must not have leading or trailing whitespace")
+    text = value
+    if not text:
+        return date.today().isoformat()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text) is None:
+        raise DrawingError("drawing_date must use YYYY-MM-DD format")
+    try:
+        return date.fromisoformat(text).isoformat()
+    except ValueError as exc:
+        raise DrawingError("drawing_date must be a valid calendar date") from exc
+
+
+def _normalise_dimension_tolerances(raw: Any) -> dict[str, str]:
+    """Validate per-dimension tolerance overrides keyed by dimension label."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise DrawingError("dimension_tolerances must be a mapping of label to tolerance")
+    normalised: dict[str, str] = {}
+    for label, value in raw.items():
+        if not isinstance(label, str) or not label.strip():
+            raise DrawingError("dimension tolerance labels must be non-empty strings")
+        if not isinstance(value, str):
+            raise DrawingError("dimension tolerance values must be strings")
+        tolerance = value.strip()
+        if not tolerance:
+            raise DrawingError("dimension tolerance values must not be empty")
+        if len(tolerance) > 20:
+            raise DrawingError("dimension tolerance values must be at most 20 characters")
+        if re.fullmatch(r"[A-Za-z0-9+./ -]+", tolerance) is None:
+            raise DrawingError(
+                "dimension tolerance values must use printable ASCII letters, digits, +, -, ., / or spaces"
+            )
+        if label in normalised:
+            raise DrawingError(f"duplicate dimension tolerance label: {label}")
+        normalised[label] = tolerance
+    return normalised
+
+
 def _normalise(vector: tuple[float, float, float]) -> tuple[float, float, float]:
     length = math.sqrt(sum(component * component for component in vector))
     if length <= 1e-15 or not math.isfinite(length):
@@ -968,6 +1018,53 @@ def _view_basis(
     return n, x_ortho, y
 
 
+def _exact_view_bounds(shape: Any) -> dict[str, dict[str, list[float]]]:
+    """Return exact B-rep extents for the orthographic views in shape units.
+
+    HLR polylines are discretised and can undershoot curved silhouettes (for
+    example a 150 mm flange can measure 149.70 mm). Overall dimensions must use
+    the exact B-rep bounding box instead. Isometric extents remain projection
+    based because that view is not used for overall dimensions.
+    """
+    try:
+        from OCP.Bnd import Bnd_Box
+        from OCP.BRepBndLib import BRepBndLib
+
+        box = Bnd_Box()
+        BRepBndLib.AddOptimal_s(shape.wrapped, box, False, False)
+        xmin, ymin, zmin, xmax, ymax, zmax = (float(value) for value in box.Get())
+    except Exception:  # noqa: BLE001 - fall back to CadQuery bounding box
+        try:
+            bbox = shape.BoundingBox()
+            xmin, ymin, zmin = float(bbox.xmin), float(bbox.ymin), float(bbox.zmin)
+            xmax, ymax, zmax = float(bbox.xmax), float(bbox.ymax), float(bbox.zmax)
+        except Exception as exc:  # noqa: BLE001
+            raise DrawingError(f"STEP shape bounding box failed: {exc}") from exc
+    values = (xmin, ymin, zmin, xmax, ymax, zmax)
+    if not all(math.isfinite(value) for value in values):
+        raise DrawingError("STEP shape has a non-finite bounding box")
+    if xmax < xmin or ymax < ymin or zmax < zmin:
+        raise DrawingError("STEP shape has an invalid bounding box")
+    corners = [
+        (x, y, z)
+        for x in (xmin, xmax)
+        for y in (ymin, ymax)
+        for z in (zmin, zmax)
+    ]
+    bounds: dict[str, dict[str, list[float]]] = {}
+    for name, _label, normal, x_direction in _VIEW_DEFS:
+        if name == "isometric":
+            continue
+        _normal, x_axis, y_axis = _view_basis(normal, x_direction)
+        xs = [_dot(corner, x_axis) for corner in corners]
+        ys = [_dot(corner, y_axis) for corner in corners]
+        bounds[name] = {
+            "x": [min(xs), max(xs)],
+            "y": [min(ys), max(ys)],
+        }
+    return bounds
+
+
 def _detect_full_circles(shape: Any) -> list[dict[str, Any]]:
     """Detect unique full circular edges in a CadQuery/OCP STEP shape.
 
@@ -1098,14 +1195,26 @@ def _format_scale(scale: float) -> str:
     return f"1:{reciprocal:g}"
 
 
-def _choose_scale(raw_views: dict[str, dict[str, Any]], factor: float, spec: dict[str, Any]) -> float:
+def _choose_scale(
+    raw_views: dict[str, dict[str, Any]],
+    factor: float,
+    spec: dict[str, Any],
+    exact_model_bounds: dict[str, dict[str, list[float]]] | None = None,
+) -> float:
     max_width = 0.0
     max_height = 0.0
-    for view in raw_views.values():
-        xs = [x for line in [*view["visible"], *view["hidden"]] for x, _ in line]
-        ys = [y for line in [*view["visible"], *view["hidden"]] for _, y in line]
-        max_width = max(max_width, (max(xs) - min(xs)) * factor)
-        max_height = max(max_height, (max(ys) - min(ys)) * factor)
+    for name, view in raw_views.items():
+        if exact_model_bounds is not None and name in exact_model_bounds:
+            exact = exact_model_bounds[name]
+            width = (exact["x"][1] - exact["x"][0]) * factor
+            height = (exact["y"][1] - exact["y"][0]) * factor
+        else:
+            xs = [x for line in [*view["visible"], *view["hidden"]] for x, _ in line]
+            ys = [y for line in [*view["visible"], *view["hidden"]] for _, y in line]
+            width = (max(xs) - min(xs)) * factor
+            height = (max(ys) - min(ys)) * factor
+        max_width = max(max_width, width)
+        max_height = max(max_height, height)
     limit = min(
         float(spec["fit_width"]) / max(max_width, 1e-9),
         float(spec["fit_height"]) / max(max_height, 1e-9),
@@ -1122,6 +1231,7 @@ def _layout_views(
     scale: float,
     spec: dict[str, Any],
     projected_circular_features: dict[str, list[dict[str, Any]]] | None = None,
+    exact_model_bounds: dict[str, dict[str, list[float]]] | None = None,
 ) -> list[dict[str, Any]]:
     views: list[dict[str, Any]] = []
     projected_circular_features = projected_circular_features or {}
@@ -1142,16 +1252,35 @@ def _layout_views(
 
         outline = [transform(line) for line in view["visible"]]
         hidden = [transform(line) for line in view["hidden"]]
-        sheet_x = [x for line in [*outline, *hidden] for x, _ in line]
-        sheet_y = [y for line in [*outline, *hidden] for _, y in line]
-        bounds = {
-            "x": [round(min(sheet_x), 4), round(max(sheet_x), 4)],
-            "y": [round(min(sheet_y), 4), round(max(sheet_y), 4)],
-        }
-        model_bounds = {
-            "x": [round(min(all_x), 4), round(max(all_x), 4)],
-            "y": [round(min(all_y), 4), round(max(all_y), 4)],
-        }
+        if exact_model_bounds is not None and name in exact_model_bounds:
+            exact = exact_model_bounds[name]
+            exact_x = [value * factor for value in exact["x"]]
+            exact_y = [value * factor for value in exact["y"]]
+            bounds = {
+                "x": [
+                    round(center_x + (exact_x[0] - mid_x) * scale, 4),
+                    round(center_x + (exact_x[1] - mid_x) * scale, 4),
+                ],
+                "y": [
+                    round(center_y + (exact_y[0] - mid_y) * scale, 4),
+                    round(center_y + (exact_y[1] - mid_y) * scale, 4),
+                ],
+            }
+            model_bounds = {
+                "x": [round(exact_x[0], 4), round(exact_x[1], 4)],
+                "y": [round(exact_y[0], 4), round(exact_y[1], 4)],
+            }
+        else:
+            sheet_x = [x for line in [*outline, *hidden] for x, _ in line]
+            sheet_y = [y for line in [*outline, *hidden] for _, y in line]
+            bounds = {
+                "x": [round(min(sheet_x), 4), round(max(sheet_x), 4)],
+                "y": [round(min(sheet_y), 4), round(max(sheet_y), 4)],
+            }
+            model_bounds = {
+                "x": [round(min(all_x), 4), round(max(all_x), 4)],
+                "y": [round(min(all_y), 4), round(max(all_y), 4)],
+            }
         circular_groups: list[dict[str, Any]] = []
         for feature in projected_circular_features.get(name, []):
             center_sheet_x = center_x + (feature["center_raw"][0] * factor - mid_x) * scale
@@ -1181,15 +1310,23 @@ def _layout_views(
                     "diameter_mm": round(diameter_mm, 4),
                     "radius_sheet_mm": round(radius_sheet, 6),
                     "centers_sheet": [],
+                    "centers_model_mm": [],
                     "count": 0,
                 }
                 circular_groups.append(group)
             group["centers_sheet"].append(
                 [round(center_sheet_x, 4), round(center_sheet_y, 4)]
             )
+            group["centers_model_mm"].append(
+                [
+                    round(float(feature["center_raw"][0]) * factor, 4),
+                    round(float(feature["center_raw"][1]) * factor, 4),
+                ]
+            )
             group["count"] += 1
         for group in circular_groups:
             group["centers_sheet"].sort()
+            group["centers_model_mm"].sort()
             group["representative_sheet"] = group["centers_sheet"][0]
         circular_groups.sort(key=lambda item: (-item["diameter_mm"], item["representative_sheet"]))
         views.append(
@@ -1218,6 +1355,7 @@ def _title_block_rows(title_block: dict[str, str]) -> list[tuple[str, str]]:
         ("PROJECT", title_block["project"]),
         ("APPROVED BY", title_block["approved_by"]),
         ("NOTES", title_block["notes"]),
+        ("GENERAL TOL", title_block.get("general_tolerance", GENERAL_TOLERANCE_NOTE)),
         ("SHEET", title_block["sheet"]),
         ("SHEET SIZE", title_block["sheet_size"]),
         ("PROJECTION", title_block["projection"]),
@@ -1232,6 +1370,278 @@ def _fit_text_height(text: str, max_width_mm: float, base_height: float = 2.25) 
     # use that conservative width for all three renderers to prevent overflow.
     available = max_width_mm / max(len(text), 1)
     return max(0.9, min(base_height, available))
+
+
+def _callout_display_text(callout: dict[str, Any]) -> str:
+    tolerance = callout.get("tolerance")
+    return f"{callout['label']} {tolerance}" if tolerance else str(callout["label"])
+
+
+def _circle_is_outline(
+    diameter_mm: float, count: int, width_mm: float, height_mm: float
+) -> bool:
+    if count != 1:
+        return False
+    tolerance = max(1e-3, max(width_mm, height_mm) * 1e-5)
+    return (
+        abs(diameter_mm - width_mm) <= tolerance
+        or abs(diameter_mm - height_mm) <= tolerance
+    )
+
+
+def _detect_bolt_circle(
+    centers: list[list[float]], diameter_mm: float
+) -> dict[str, Any] | None:
+    count = len(centers)
+    if count < 3:
+        return None
+    cx = sum(point[0] for point in centers) / count
+    cy = sum(point[1] for point in centers) / count
+    radii = [math.hypot(point[0] - cx, point[1] - cy) for point in centers]
+    mean_radius = sum(radii) / count
+    if mean_radius <= 1e-6:
+        return None
+    radius_tolerance = max(1e-4, mean_radius * 1e-3)
+    if max(abs(radius - mean_radius) for radius in radii) > radius_tolerance:
+        return None
+    angles = sorted(
+        math.atan2(point[1] - cy, point[0] - cx) % (2.0 * math.pi)
+        for point in centers
+    )
+    gaps = [
+        (angles[(index + 1) % count] - angles[index]) % (2.0 * math.pi)
+        for index in range(count)
+    ]
+    expected_gap = 2.0 * math.pi / count
+    gap_tolerance = max(1e-4, expected_gap * 1e-3)
+    if any(abs(gap - expected_gap) > gap_tolerance for gap in gaps):
+        return None
+    return {
+        "pcd_mm": round(2.0 * mean_radius, 4),
+        "count": count,
+        "hole_diameter_mm": round(diameter_mm, 4),
+        "center_model_mm": [round(cx, 4), round(cy, 4)],
+    }
+
+
+def _build_hole_data(
+    views: list[dict[str, Any]],
+) -> tuple[dict[str, Any], list[tuple[dict[str, Any], dict[str, Any] | None]]]:
+    """Build hole-centre data and optional bolt-circle (PCD) metadata."""
+    top = next(view for view in views if view["name"] == "top")
+    top_model = top["model_bounds_mm"]
+    x_min, x_max = float(top_model["x"][0]), float(top_model["x"][1])
+    y_min, y_max = float(top_model["y"][0]), float(top_model["y"][1])
+    width = x_max - x_min
+    height = y_max - y_min
+    hole_data: dict[str, Any] = {
+        "datum": "LOWER-LEFT",
+        "origin_mm": [round(x_min, 4), round(y_min, 4)],
+        "holes": [],
+        "groups": [],
+        "pcd": [],
+    }
+    render_groups: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+    for group in top.get("circular_features", []):
+        diameter = round(float(group["diameter_mm"]), 4)
+        count = int(group["count"])
+        centers_model = [
+            [float(item[0]), float(item[1])]
+            for item in group.get("centers_model_mm", [])
+        ]
+        if len(centers_model) != count:
+            raise DrawingError("circular feature centre data does not match its count")
+        if _circle_is_outline(diameter, count, width, height):
+            continue
+        sorted_centers = sorted(centers_model)
+        pcd = _detect_bolt_circle(sorted_centers, diameter)
+        pcd_entry: dict[str, Any] | None = None
+        if pcd is not None:
+            centers_sheet = [
+                [float(item[0]), float(item[1])]
+                for item in group.get("centers_sheet", [])
+            ]
+            if len(centers_sheet) == count:
+                center_sheet_x = sum(item[0] for item in centers_sheet) / count
+                center_sheet_y = sum(item[1] for item in centers_sheet) / count
+                radius_sheet = (
+                    sum(
+                        math.hypot(item[0] - center_sheet_x, item[1] - center_sheet_y)
+                        for item in centers_sheet
+                    )
+                    / count
+                )
+            else:
+                center_sheet_x = 0.0
+                center_sheet_y = 0.0
+                radius_sheet = 0.0
+            pcd_entry = {
+                **pcd,
+                "label": f"PCD DIA {pcd['pcd_mm']:.2f}",
+                "center_datum_mm": [
+                    round(pcd["center_model_mm"][0] - x_min, 4),
+                    round(pcd["center_model_mm"][1] - y_min, 4),
+                ],
+                "center_sheet": [round(center_sheet_x, 4), round(center_sheet_y, 4)],
+                "radius_sheet_mm": round(radius_sheet, 6),
+            }
+            hole_data["pcd"].append(pcd_entry)
+        group_entry: dict[str, Any] = {
+            "diameter_mm": diameter,
+            "count": count,
+        }
+        if pcd_entry is not None:
+            group_entry["pcd_mm"] = pcd_entry["pcd_mm"]
+        hole_data["groups"].append(group_entry)
+        for point in sorted_centers:
+            hole_data["holes"].append(
+                {
+                    "tag": f"H{len(hole_data['holes']) + 1}",
+                    "x_mm": round(point[0] - x_min, 4),
+                    "y_mm": round(point[1] - y_min, 4),
+                    "diameter_mm": diameter,
+                }
+            )
+        render_groups.append((group, pcd_entry))
+    return hole_data, render_groups
+
+
+def _hole_center_lines(
+    render_groups: list[tuple[dict[str, Any], dict[str, Any] | None]],
+    *,
+    width: float,
+    height: float,
+    border: float,
+) -> list[dict[str, Any]]:
+    lines: list[dict[str, Any]] = []
+    low_x = border + 0.5
+    high_x = width - border - 0.5
+    low_y = border + 0.5
+    high_y = height - border - 0.5
+    for group, pcd_entry in render_groups:
+        radius = float(group["radius_sheet_mm"])
+        half = max(radius + 1.2, 2.2)
+        for center in group.get("centers_sheet", []):
+            cx, cy = float(center[0]), float(center[1])
+            lines.append(
+                {
+                    "layer": "CENTER",
+                    "closed": False,
+                    "points": [
+                        (max(low_x, cx - half), cy),
+                        (min(high_x, cx + half), cy),
+                    ],
+                }
+            )
+            lines.append(
+                {
+                    "layer": "CENTER",
+                    "closed": False,
+                    "points": [
+                        (cx, max(low_y, cy - half)),
+                        (cx, min(high_y, cy + half)),
+                    ],
+                }
+            )
+        if pcd_entry is not None and float(pcd_entry["radius_sheet_mm"]) > 1e-6:
+            cx, cy = (float(value) for value in pcd_entry["center_sheet"])
+            radius_sheet = float(pcd_entry["radius_sheet_mm"])
+            points = [
+                (
+                    cx + radius_sheet * math.cos(2.0 * math.pi * index / 64.0),
+                    cy + radius_sheet * math.sin(2.0 * math.pi * index / 64.0),
+                )
+                for index in range(64)
+            ]
+            lines.append(
+                {
+                    "layer": "CENTER",
+                    "closed": True,
+                    "points": points,
+                }
+            )
+    return lines
+
+
+def _build_hole_table(
+    hole_data: dict[str, Any],
+    views: list[dict[str, Any]],
+    spec: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    holes = hole_data.get("holes", [])
+    if not holes:
+        return [], []
+    border = float(spec["border"])
+    title_x0 = float(spec["title_x0"])
+    x0 = border + 4.0
+    y0 = border + 4.0
+    max_x = title_x0 - 4.0
+    front = next(view for view in views if view["name"] == "front")
+    max_y = float(front["bounds_mm"]["y"][0]) - 4.0
+    available_width = max_x - x0
+    available_height = max_y - y0
+    if available_width < 72.0 or available_height < 10.0:
+        return [], []
+    pcds = hole_data.get("pcd", [])
+    desired_lines = 3 + len(holes) + len(pcds)
+    row_height = min(3.4, max(2.2, available_height / desired_lines))
+    max_rows = max(0, int(available_height / row_height) - 3 - len(pcds))
+    if max_rows <= 0:
+        return [], []
+    visible_holes = holes[:max_rows]
+    overflow = len(holes) - len(visible_holes)
+    total_lines = 2 + len(visible_holes) + (1 if overflow else 0) + len(pcds)
+    if total_lines * row_height > available_height:
+        row_height = available_height / total_lines
+    text_height = round(max(0.9, min(1.9, row_height * 0.62)), 3)
+    lines: list[dict[str, Any]] = []
+    texts: list[dict[str, Any]] = []
+    cursor = max_y
+
+    def add_text(text: str, x: float, y: float, *, anchor: str = "start") -> None:
+        texts.append(
+            {
+                "text": text,
+                "x": round(x, 4),
+                "y": round(y, 4),
+                "height": text_height,
+                "layer": "TABLE",
+                "anchor": anchor,
+            }
+        )
+
+    add_text("HOLE TABLE (MM) - DATUM LOWER-LEFT", x0, cursor - text_height)
+    cursor -= row_height
+    for label, offset in (("TAG", 0.0), ("X", 14.0), ("Y", 38.0), ("DIA", 62.0)):
+        add_text(label, x0 + offset, cursor - text_height)
+    lines.append(
+        {
+            "layer": "TABLE",
+            "closed": False,
+            "points": [
+                (x0, cursor - text_height - 0.45),
+                (min(max_x, x0 + 82.0), cursor - text_height - 0.45),
+            ],
+        }
+    )
+    cursor -= row_height
+    for hole in visible_holes:
+        add_text(str(hole["tag"]), x0, cursor - text_height)
+        add_text(f"{float(hole['x_mm']):.2f}", x0 + 14.0, cursor - text_height)
+        add_text(f"{float(hole['y_mm']):.2f}", x0 + 38.0, cursor - text_height)
+        add_text(f"{float(hole['diameter_mm']):.2f}", x0 + 62.0, cursor - text_height)
+        cursor -= row_height
+    if overflow:
+        add_text(f"+ {overflow} MORE HOLES (SEE MODEL)", x0, cursor - text_height)
+        cursor -= row_height
+    for pcd_entry in pcds:
+        add_text(
+            f"{pcd_entry['label']} ({pcd_entry['count']}X DIA {float(pcd_entry['hole_diameter_mm']):.2f})",
+            x0,
+            cursor - text_height,
+        )
+        cursor -= row_height
+    return lines, texts
 
 
 def _build_callouts(views: list[dict[str, Any]], spec: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1328,12 +1738,14 @@ def _build_sheet(
     sheet_size: str = "A3",
     unit_factor: float = 1000.0,
     projected_circular_features: dict[str, list[dict[str, Any]]] | None = None,
+    exact_model_bounds: dict[str, dict[str, list[float]]] | None = None,
+    dimension_tolerances: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     spec = _sheet_spec(sheet_size)
     if not math.isfinite(unit_factor) or unit_factor <= 0.0:
         raise DrawingError("STEP length unit factor must be finite and positive")
     factor = float(unit_factor)
-    scale = _choose_scale(raw_views, factor, spec)
+    scale = _choose_scale(raw_views, factor, spec, exact_model_bounds)
     title_block = {
         **title_block,
         "scale": _format_scale(scale),
@@ -1343,9 +1755,15 @@ def _build_sheet(
         "projection": "THIRD ANGLE",
     }
     views = _layout_views(
-        raw_views, factor, scale, spec, projected_circular_features
+        raw_views,
+        factor,
+        scale,
+        spec,
+        projected_circular_features,
+        exact_model_bounds,
     )
     callouts = _build_callouts(views, spec)
+    hole_data, render_groups = _build_hole_data(views)
     border = float(spec["border"])
     width = float(spec["width"])
     height = float(spec["height"])
@@ -1382,6 +1800,9 @@ def _build_sheet(
             "points": [(title_label_x, title_y0), (title_label_x, title_y1)],
         },
     ]
+    sheet_lines.extend(
+        _hole_center_lines(render_groups, width=width, height=height, border=border)
+    )
     rows = _title_block_rows(title_block)
     row_height = (title_y1 - title_y0) / len(rows)
     base_text_height = 1.8 if sheet_size == "A4" else 2.0
@@ -1435,6 +1856,33 @@ def _build_sheet(
                 "anchor": "middle",
             }
         )
+
+    top_view = next(view for view in views if view["name"] == "top")
+    for pcd_entry in hole_data.get("pcd", []):
+        pcd_text = f"{pcd_entry['label']} ({pcd_entry['count']}X)"
+        pcd_height = 2.4
+        estimated_width = 0.58 * pcd_height * len(pcd_text)
+        pcd_x = float(top_view["bounds_mm"]["x"][1]) + 4.0
+        if pcd_x + estimated_width > width - border - 2.0:
+            pcd_x = max(border + 2.0, float(top_view["bounds_mm"]["x"][1]) - estimated_width - 4.0)
+        pcd_y = min(
+            height - border - 2.0,
+            float(top_view["bounds_mm"]["y"][1]) + 4.0,
+        )
+        texts.append(
+            {
+                "text": pcd_text,
+                "x": round(pcd_x, 4),
+                "y": round(pcd_y, 4),
+                "height": pcd_height,
+                "layer": "DIM",
+                "anchor": "start",
+            }
+        )
+
+    table_lines, table_texts = _build_hole_table(hole_data, views, spec)
+    sheet_lines.extend(table_lines)
+    texts.extend(table_texts)
 
     bounds_by_name = {view["name"]: view["bounds_mm"] for view in views}
     model_by_name = {view["name"]: view["model_bounds_mm"] for view in views}
@@ -1506,6 +1954,25 @@ def _build_sheet(
             "measurement_mm": round(right_model["y"][1] - right_model["y"][0], 4),
         },
     ]
+    tolerance_map = dict(dimension_tolerances or {})
+    if tolerance_map:
+        known_labels = {dim["label"] for dim in dimensions} | {
+            callout["label"] for callout in callouts
+        }
+        unknown = sorted(set(tolerance_map) - known_labels)
+        if unknown:
+            raise DrawingError(
+                "dimension_tolerances target unknown dimension(s): "
+                + ", ".join(unknown)
+            )
+        for dim in dimensions:
+            tolerance = tolerance_map.get(dim["label"])
+            if tolerance:
+                dim["tolerance"] = tolerance
+        for callout in callouts:
+            tolerance = tolerance_map.get(callout["label"])
+            if tolerance:
+                callout["tolerance"] = tolerance
     return {
         "title_block": title_block,
         "sheet_size": spec["sheet_size"],
@@ -1516,6 +1983,7 @@ def _build_sheet(
         "texts": texts,
         "dimensions": dimensions,
         "callouts": callouts,
+        "holes": hole_data,
         "paper_space_layout": PAPER_SPACE_LAYOUT,
         "unit_factor": factor,
         "scale": scale,
@@ -1524,6 +1992,9 @@ def _build_sheet(
 
 def _dimension_primitives(dim: dict[str, Any]) -> tuple[list[tuple[tuple[float, float], tuple[float, float]]], dict[str, Any]]:
     p1, p2, base = dim["p1"], dim["p2"], dim["base"]
+    measurement_text = f"{dim['measurement_mm']:.2f}"
+    if dim.get("tolerance"):
+        measurement_text = f"{measurement_text} {dim['tolerance']}"
     lines: list[tuple[tuple[float, float], tuple[float, float]]] = []
     if dim["orientation"] == "horizontal":
         x1, x2 = p1[0], p2[0]
@@ -1537,7 +2008,7 @@ def _dimension_primitives(dim: dict[str, Any]) -> tuple[list[tuple[tuple[float, 
             lines.append(((x_pos, y_dim), (x_pos + direction * 2.2, y_dim + 0.8)))
             lines.append(((x_pos, y_dim), (x_pos + direction * 2.2, y_dim - 0.8)))
         text = {
-            "text": f"{dim['measurement_mm']:.2f}",
+            "text": measurement_text,
             "x": round((x1 + x2) / 2.0, 4),
             "y": round(y_dim + 1.2, 4),
             "height": 2.4,
@@ -1556,7 +2027,7 @@ def _dimension_primitives(dim: dict[str, Any]) -> tuple[list[tuple[tuple[float, 
             lines.append(((x_dim, y_pos), (x_dim + 0.8, y_pos + direction * 2.2)))
             lines.append(((x_dim, y_pos), (x_dim - 0.8, y_pos + direction * 2.2)))
         text = {
-            "text": f"{dim['measurement_mm']:.2f}",
+            "text": measurement_text,
             "x": round(x_dim - 1.2, 4),
             "y": round((y1 + y2) / 2.0, 4),
             "height": 2.4,
@@ -1584,6 +2055,8 @@ def _render_svg(sheet: dict[str, Any]) -> str:
         "BORDER": 'stroke="#000000" stroke-width="0.45" fill="none" stroke-linejoin="round"',
         "TITLE": 'stroke="#000000" stroke-width="0.25" fill="none" stroke-linejoin="round"',
         "DIM": 'stroke="#1a4d8f" stroke-width="0.20" fill="none" stroke-linejoin="round"',
+        "CENTER": 'stroke="#8a1c1c" stroke-width="0.18" fill="none" stroke-dasharray="4 1.2 0.8 1.2" stroke-linejoin="round"',
+        "TABLE": 'stroke="#000000" stroke-width="0.20" fill="none" stroke-linejoin="round"',
     }
     parts: list[str] = [
         '<?xml version="1.0" encoding="UTF-8"?>',
@@ -1617,7 +2090,7 @@ def _render_svg(sheet: dict[str, Any]) -> str:
         polyline([leader[0], leader[1]], "DIM", False)
         all_texts.append(
             {
-                "text": callout["label"],
+                "text": _callout_display_text(callout),
                 "x": float(callout["text_point"][0]),
                 "y": float(callout["text_point"][1]),
                 "height": float(callout["height"]),
@@ -1651,6 +2124,8 @@ def _render_pdf(sheet: dict[str, Any]) -> bytes:
         "BORDER": (0.0, 0.0, 0.0, 0.45),
         "TITLE": (0.0, 0.0, 0.0, 0.25),
         "DIM": (0.10, 0.30, 0.56, 0.20),
+        "CENTER": (0.54, 0.11, 0.11, 0.18),
+        "TABLE": (0.0, 0.0, 0.0, 0.20),
     }
 
     def polyline(points: list[tuple[float, float]], layer: str, closed: bool) -> None:
@@ -1688,7 +2163,7 @@ def _render_pdf(sheet: dict[str, Any]) -> bytes:
         polyline([leader[0], leader[1]], "DIM", False)
         all_texts.append(
             {
-                "text": callout["label"],
+                "text": _callout_display_text(callout),
                 "x": float(callout["text_point"][0]),
                 "y": float(callout["text_point"][1]),
                 "height": float(callout["height"]),
@@ -1763,12 +2238,20 @@ def _render_dxf(sheet: dict[str, Any], path: Path) -> None:
         doc.header["$MEASUREMENT"] = 1
         if "DASHED" not in doc.linetypes:
             doc.linetypes.add("DASHED", pattern=[0.6, 0.3, -0.2], description="Dashed __ __ __")
+        if "CENTER" not in doc.linetypes:
+            doc.linetypes.add(
+                "CENTER",
+                pattern=[1.0, 0.5, -0.2, 0.1, -0.2],
+                description="Center ____ _ ____ _",
+            )
         layer_definitions = (
             ("OUTLINE", 7, "Continuous"),
             ("HIDDEN", 8, "DASHED"),
             ("DIM", 3, "Continuous"),
             ("TITLE", 2, "Continuous"),
             ("BORDER", 7, "Continuous"),
+            ("CENTER", 1, "CENTER"),
+            ("TABLE", 7, "Continuous"),
         )
         for name, color, linetype in layer_definitions:
             if name in doc.layers:
@@ -1823,18 +2306,23 @@ def _render_dxf(sheet: dict[str, Any], path: Path) -> None:
             )
             entity.set_placement((float(text["x"]), float(text["y"])), align=alignment)
         for dim in sheet["dimensions"]:
-            dimension = msp.add_linear_dim(
-                base=tuple(dim["base"]),
-                p1=tuple(dim["p1"]),
-                p2=tuple(dim["p2"]),
-                angle=float(dim["angle"]),
-                dimstyle="AERO",
-                dxfattribs={"layer": "DIM"},
-            )
+            linear_kwargs: dict[str, Any] = {
+                "base": tuple(dim["base"]),
+                "p1": tuple(dim["p1"]),
+                "p2": tuple(dim["p2"]),
+                "angle": float(dim["angle"]),
+                "dimstyle": "AERO",
+                "dxfattribs": {"layer": "DIM"},
+            }
+            if dim.get("tolerance"):
+                linear_kwargs["text"] = f"<> {dim['tolerance']}"
+            dimension = msp.add_linear_dim(**linear_kwargs)
             dimension.render()
         for callout in sheet.get("callouts", []):
             count = int(callout["count"])
             dimension_text = "<>" if count <= 1 else f"{count}X <>"
+            if callout.get("tolerance"):
+                dimension_text = f"{dimension_text} {callout['tolerance']}"
             dimension = msp.add_diameter_dim(
                 center=tuple(callout["center_sheet"]),
                 radius=float(callout["radius_sheet_mm"]),
@@ -1900,8 +2388,10 @@ def _validate_rendered_outputs(
         raise DrawingError(f"drawing DXF is malformed: {exc}") from exc
     if int(doc.header.get("$INSUNITS", 0)) != 4:
         raise DrawingError("drawing DXF must declare millimetre units")
+    if int(doc.header.get("$MEASUREMENT", 0)) != 1:
+        raise DrawingError("drawing DXF must declare metric measurement")
     layer_names = {layer.dxf.name for layer in doc.layers}
-    required_layers = {"OUTLINE", "HIDDEN", "DIM", "TITLE", "BORDER"}
+    required_layers = {"OUTLINE", "HIDDEN", "DIM", "TITLE", "BORDER", "CENTER", "TABLE"}
     if not required_layers <= layer_names:
         raise DrawingError("drawing DXF is missing required layers")
     dimensions = list(doc.modelspace().query("DIMENSION"))
@@ -2006,15 +2496,20 @@ def generate_drawings(
     notes: str = DEFAULT_NOTES,
     sheet_size: str = "A3",
     dwg_converter: str | os.PathLike[str] | Callable[[Path, Path], Any] | None = None,
+    drawing_date: str | None = None,
+    dimension_tolerances: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Generate an A0, A1, A2, A3, or A4 engineering drawing sheet from a STEP file.
 
     Returns the payload written to ``drawing.json``. All failures raise
     ``ValueError`` (specifically ``DrawingError``) before or during output so
     callers can fail closed. Full circular STEP edges appear as native diameter
-    dimensions and SVG/PDF callouts. DWG is generated only when a licensed
-    converter is configured through ``dwg_converter`` or
-    ``AEROFORGE_DWG_CONVERTER``.
+    dimensions and SVG/PDF callouts. Overall dimensions use exact B-rep bounds;
+    hole centres, general tolerance and optional per-dimension tolerances are
+    included in the sheet. The title-block date uses ``drawing_date``, then the
+    ``AEROFORGE_DRAWING_DATE`` environment override, then today's date. DWG is
+    generated only when a licensed converter is configured through
+    ``dwg_converter`` or ``AEROFORGE_DWG_CONVERTER``.
     """
     try:
         source_path = Path(step_path)
@@ -2028,8 +2523,11 @@ def generate_drawings(
         title, drawing_number, revision, material, project, approved_by, notes
     )
     normalized_sheet_size = _validate_sheet_size(sheet_size)
+    normalized_tolerances = _normalise_dimension_tolerances(dimension_tolerances)
+    resolved_date = _resolve_drawing_date(drawing_date)
     shape, unit_factor = _load_step_shape(source_path)
     raw_views = _project_views(shape)
+    exact_view_bounds = _exact_view_bounds(shape)
     full_circles = _detect_full_circles(shape)
     projected_circular_features = _project_circular_features(full_circles)
     try:
@@ -2045,7 +2543,8 @@ def generate_drawings(
         "sheet": "1 OF 1",
         "sheet_size": normalized_sheet_size,
         "projection": "THIRD ANGLE",
-        "date": DRAWING_DATE,
+        "date": resolved_date,
+        "general_tolerance": GENERAL_TOLERANCE_NOTE,
     }
     sheet = _build_sheet(
         raw_views,
@@ -2053,6 +2552,8 @@ def generate_drawings(
         normalized_sheet_size,
         unit_factor,
         projected_circular_features,
+        exact_view_bounds,
+        normalized_tolerances,
     )
     # _build_sheet updates the canonical title block strings (scale/units/etc.).
     final_title_block = sheet["title_block"]
@@ -2114,18 +2615,20 @@ def generate_drawings(
             }
             for view in sheet["views"]
         ]
-        payload_dimensions = [
-            {
+        payload_dimensions: list[dict[str, Any]] = []
+        for dim in sheet["dimensions"]:
+            record: dict[str, Any] = {
                 "view": dim["view"],
                 "label": dim["label"],
                 "kind": "linear",
                 "orientation": dim["orientation"],
                 "measurement_mm": dim["measurement_mm"],
             }
-            for dim in sheet["dimensions"]
-        ]
-        payload_dimensions.extend(
-            {
+            if dim.get("tolerance"):
+                record["tolerance"] = dim["tolerance"]
+            payload_dimensions.append(record)
+        for callout in sheet["callouts"]:
+            record = {
                 "view": callout["view"],
                 "label": callout["label"],
                 "kind": "diameter",
@@ -2134,8 +2637,9 @@ def generate_drawings(
                 "count": callout["count"],
                 "radius_mm": callout["radius_mm"],
             }
-            for callout in sheet["callouts"]
-        )
+            if callout.get("tolerance"):
+                record["tolerance"] = callout["tolerance"]
+            payload_dimensions.append(record)
         payload: dict[str, Any] = {
             "schema": DRAWING_SCHEMA,
             "passed": True,
@@ -2144,14 +2648,19 @@ def generate_drawings(
             "sheet_height_mm": sheet["sheet_height_mm"],
             "paper_space_layout": sheet["paper_space_layout"],
             "title_block": final_title_block,
+            "general_tolerance": GENERAL_TOLERANCE_NOTE,
             "views": views_record,
             "dimensions": payload_dimensions,
+            "holes": sheet["holes"],
             "exports": exports,
             "capabilities": {
                 "orthographic_views": True,
                 "hidden_lines": True,
                 "native_dxf_dimensions": True,
                 "circular_dimensions": True,
+                "hole_table": True,
+                "pcd_dimensions": True,
+                "dimension_tolerances": True,
                 "pdf": True,
                 "dwg": dwg_capability,
             },

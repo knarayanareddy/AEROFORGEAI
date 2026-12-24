@@ -37,6 +37,7 @@ import {
 } from '../../lib/cadWorkspaceStore';
 import {
   CAM_STUDIO_STORAGE_KEY,
+  MATERIALS,
   POSTS,
   addCamOperation,
   createDefaultCamProject,
@@ -54,6 +55,7 @@ import {
   updateCamOperation,
   validateCamStudioProject,
   type CamMachineProfile,
+  type CamMaterialId,
   type CamOperation,
   type CamOperationType,
   type CamStudioPlan,
@@ -271,8 +273,8 @@ function buildPreviewView(project: CamStudioProject, plan: CamStudioPlan): Previ
   };
 }
 
-const Field: React.FC<{ label: string; children: React.ReactNode }> = ({ label, children }) => (
-  <label className="block">
+const Field: React.FC<{ label: string; children: React.ReactNode; className?: string }> = ({ label, children, className }) => (
+  <label className={className ? `block ${className}` : 'block'}>
     <span className="text-xs" style={{ color: '#8ba8cc', fontSize: 10 }}>{label}</span>
     {children}
   </label>
@@ -662,7 +664,7 @@ export const CadCamStudioPanel: React.FC = () => {
             <span className="text-xs font-semibold" style={{ color: '#e8f4ff' }}>Stock &amp; machine</span>
             <span className="text-xs ml-auto font-mono" style={{ color: '#7688a6', fontSize: 10 }}>mm · top Z = 0</span>
           </div>
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+          <div className="grid grid-cols-2 gap-2">
             <Field label="Stock width (mm)">
               <input
                 data-testid="cadcam-stock-width"
@@ -738,11 +740,28 @@ export const CadCamStudioPanel: React.FC = () => {
                 data-testid="cadcam-post"
                 aria-label="CAM post processor"
                 className="af-input w-full text-xs"
-                value={POSTS.some((post) => post.id === project.postId) ? project.postId : 'grbl'}
+                value={POSTS.some((post) => post.id === project.postId) ? project.postId : 'linuxcnc'}
                 onChange={(event) => setProject((previous) => ({ ...previous, postId: event.target.value as PostId }))}
               >
                 {POSTS.map((post) => (
                   <option key={post.id} value={post.id}>{post.name}</option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Material" className="col-span-2">
+              <select
+                data-testid="cadcam-material"
+                aria-label="CAM material"
+                className="af-input w-full text-xs"
+                value={project.material ?? ''}
+                onChange={(event) => setProject((previous) => ({
+                  ...previous,
+                  material: event.target.value === '' ? undefined : (event.target.value as CamMaterialId),
+                }))}
+              >
+                <option value="">Not specified (aluminum 6061 assumed)</option>
+                {MATERIALS.map((material) => (
+                  <option key={material.id} value={material.id}>{material.label}</option>
                 ))}
               </select>
             </Field>
@@ -865,7 +884,7 @@ export const CadCamStudioPanel: React.FC = () => {
             </label>
           </div>
           <p className="text-xs mt-2" style={{ color: '#7688a6', fontSize: 10, lineHeight: 1.5 }}>
-            GRBL writes tool changes as comments only and cannot change tools automatically. Multi-tool plans fail validation on GRBL or when the declared machine does not support automatic tool change; use LinuxCNC or Fanuc-style with an ATC machine for multi-tool programs. Confirm controller support before machining.
+GRBL is listed for reference only and fails closed for G-code export because it cannot emit G43 H tool length offsets or G49 cancel. Multi-tool plans also need a machine that supports automatic tool change; use LinuxCNC or Fanuc-style with an ATC machine for multi-tool programs. Confirm controller support before machining.
           </p>
           <div
             data-testid="cadcam-machine-gate"
@@ -928,7 +947,7 @@ export const CadCamStudioPanel: React.FC = () => {
                     {TOOL_TYPE_LABELS[tool.type] ?? tool.type.toUpperCase()} · {tool.flutes} flute{tool.flutes === 1 ? '' : 's'}
                   </span>
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                <div className="grid grid-cols-2 gap-2">
                   <Field label="Name">
                     <input
                       data-testid={`cadcam-tool-name-${index}`}
@@ -1637,7 +1656,7 @@ export const CadCamStudioPanel: React.FC = () => {
           className="af-terminal rounded-md p-3 overflow-auto text-xs font-mono"
           style={{ maxHeight: 260, color: '#a8d8ff', fontSize: 10, lineHeight: 1.55, margin: 0 }}
         >
-          {gcodeDisplay ?? 'No G-code: resolve plan errors or add an enabled operation.'}
+          {gcodeDisplay ?? (gcodeState.error ? `No G-code: ${gcodeState.error}` : 'No G-code: resolve plan errors or add an enabled operation.')}
         </pre>
         <div className="flex items-start gap-1.5 mt-2 text-xs" style={{ color: '#7688a6', fontSize: 9, lineHeight: 1.5 }}>
           <Info size={11} style={{ color: '#ffaa00', flexShrink: 0, marginTop: 2 }} />

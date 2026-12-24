@@ -198,3 +198,35 @@ spec:
       ports:
         - protocol: TCP
           port: 443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aeroforge-migration-egress
+  namespace: aeroforge
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: migration
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        # Replace with every reviewed PostgreSQL endpoint CIDR. The documentation
+        # range below is reserved for examples; replace it before rollout.
+        - ipBlock:
+            cidr: 192.0.2.0/24 # REPLACE_WITH: reviewed PostgreSQL CIDR list
+      ports:
+        - protocol: TCP
+          port: 5432

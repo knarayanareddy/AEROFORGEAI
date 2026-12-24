@@ -1,0 +1,109 @@
+# Optional Prometheus alert rules for the production AeroForge stack.
+# Requires Prometheus Operator PrometheusRule CRDs. Alerts that use kube_*
+# metrics require kube-state-metrics to be scraped by the same Prometheus.
+# Adjust namespace/service labels if the reviewed monitoring stack differs.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: aeroforge-production-alerts
+  namespace: aeroforge
+  labels:
+    app.kubernetes.io/name: aeroforge
+    app.kubernetes.io/component: monitoring
+spec:
+  groups:
+    - name: aeroforge-api
+      rules:
+        - alert: AeroForgeApiUnavailable
+          expr: up{namespace="aeroforge", service="aeroforge-api"} == 0
+          for: 2m
+          labels:
+            severity: critical
+            service: aeroforge-api
+          annotations:
+            summary: "AeroForge API scrape target is down"
+            description: "Prometheus cannot scrape the AeroForge API for 2 minutes. Check API pods, Service endpoints, and the metrics NetworkPolicy."
+            runbook: "docs/production-observability.md"
+        - alert: AeroForgeApiHigh5xxRate
+          expr: >-
+            sum(rate(aeroforge_http_requests_total{namespace="aeroforge", service="aeroforge-api", status=~"5.."}[5m]))
+            /
+            sum(rate(aeroforge_http_requests_total{namespace="aeroforge", service="aeroforge-api"}[5m]))
+            > 0.05
+          for: 5m
+          labels:
+            severity: critical
+            service: aeroforge-api
+          annotations:
+            summary: "AeroForge API 5xx rate is above 5%"
+            description: "At least 5% of production API responses were 5xx over 5 minutes. Check API logs, PostgreSQL, object-store, and ingress health."
+            runbook: "docs/production-observability.md"
+        - alert: AeroForgeApiHighP99Latency
+          expr: >-
+            histogram_quantile(
+              0.99,
+              sum(rate(aeroforge_http_request_duration_seconds_bucket{namespace="aeroforge", service="aeroforge-api"}[5m])) by (le)
+            ) > 1
+          for: 10m
+          labels:
+            severity: warning
+            service: aeroforge-api
+          annotations:
+            summary: "AeroForge API p99 latency is above 1 second"
+            description: "Non-streaming API p99 latency stayed above 1 second for 10 minutes. Check PostgreSQL latency, object-store calls, and CPU limits."
+            runbook: "docs/production-observability.md"
+        - alert: AeroForgeApiRestarting
+          expr: increase(kube_pod_container_status_restarts_total{namespace="aeroforge", container="api"}[15m]) > 0
+          for: 1m
+          labels:
+            severity: warning
+            service: aeroforge-api
+          annotations:
+            summary: "AeroForge API container restarted"
+            description: "An API container restarted in the last 15 minutes. Check pod events, probes, memory limits, and crash logs. Requires kube-state-metrics."
+            runbook: "docs/production-observability.md"
+        - alert: AeroForgeApiReplicasUnavailable
+          expr: >-
+            kube_deployment_status_replicas_available{namespace="aeroforge", deployment="aeroforge-api"}
+            <
+            kube_deployment_spec_replicas{namespace="aeroforge", deployment="aeroforge-api"}
+          for: 5m
+          labels:
+            severity: critical
+            service: aeroforge-api
+          annotations:
+            summary: "AeroForge API has unavailable replicas"
+            description: "The API Deployment has fewer available replicas than desired for 5 minutes. Check readiness probes, Secrets, and image pulls. Requires kube-state-metrics."
+            runbook: "docs/production-observability.md"
+        - alert: AeroForgeMigrationJobFailed
+          expr: kube_job_status_failed{namespace="aeroforge", job_name=~"aeroforge-migrate.*"} > 0
+          for: 1m
+          labels:
+            severity: critical
+            component: migration
+          annotations:
+            summary: "AeroForge migration Job failed"
+            description: "The aeroforge-migrate Job recorded a failed pod. Inspect Job logs and the schema_migrations table before enabling API or worker gates. Requires kube-state-metrics."
+            runbook: "docs/production-observability.md"
+    - name: aeroforge-worker
+      rules:
+        - alert: AeroForgeWorkerUnavailable
+          expr: kube_deployment_status_replicas_available{namespace="aeroforge", deployment="aeroforge-worker"} == 0
+          for: 5m
+          labels:
+            severity: critical
+            component: worker
+          annotations:
+            summary: "AeroForge worker has no available replicas"
+            description: "The worker Deployment has no available replica for 5 minutes. Queued jobs will not run. Check worker logs, ConfigMap gates, Secrets, and Kubernetes RBAC. Requires kube-state-metrics."
+            runbook: "docs/production-observability.md"
+        - alert: AeroForgeSolverJobFailed
+          expr: kube_job_status_failed{namespace="aeroforge", job_name=~"aeroforge-solver-.*"} > 0
+          for: 5m
+          labels:
+            severity: warning
+            component: solver
+          annotations:
+            summary: "AeroForge solver Job failed"
+            description: "A solver Job recorded a failed pod. Solver Jobs are deleted after completion, so this alert waits for the scrape interval; inspect API job errors and worker logs. Requires kube-state-metrics."
+            runbook: "docs/production-observability.md"

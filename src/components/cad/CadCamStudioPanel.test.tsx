@@ -19,6 +19,7 @@ describe('CAD-CAM Studio panel', () => {
       'cadcam-stock-origin-x',
       'cadcam-stock-origin-y',
       'cadcam-post',
+      'cadcam-material',
       'cadcam-safe-z',
       'cadcam-work-offset',
       'cadcam-machine-name',
@@ -83,7 +84,7 @@ describe('CAD-CAM Studio panel', () => {
     expect(text).toContain('Machine supports automatic tool change');
     expect(text).toContain('not a voxel cut model or holder-collision check');
     expect(text).toContain('pocket clears rectangles, circles, and simple closed polylines');
-    expect(text).toContain('Multi-tool plans fail validation on GRBL');
+    expect(text).toContain('GRBL is listed for reference only and fails closed for G-code export');
     expect(text).toContain('The plan fails when the cutting tool edge leaves the stock XY bounds');
     expect(text).toContain('The plan gate checks only declared machine limits and is not machine certification');
   });
@@ -112,6 +113,10 @@ describe('CAD-CAM Studio panel', () => {
     for (const value of ['grbl', 'linuxcnc', 'fanuc']) {
       expect(html).toContain(`value="${value}"`);
     }
+    for (const material of ['aluminum_6061', 'mild_steel_1018', 'brass_360']) {
+      expect(html).toContain(`value="${material}"`);
+    }
+    expect(text).toContain('Not specified (aluminum 6061 assumed)');
     for (const offset of ['G54', 'G55', 'G56', 'G57', 'G58', 'G59']) {
       expect(html).toContain(`value="${offset}"`);
     }

@@ -65,6 +65,47 @@ WEDGE_ASSUMED_STOCK_THICKNESS_MM = 6.0
 CORNER_ARC_SEGMENTS = 16
 CIRCLE_SEGMENTS = 64
 BORE_STEPOVER_FRACTION = 0.5
+DRILL_PECK_FRACTION = 0.5
+DRILL_PECK_MAX_MM = 3.0
+DRILL_PECK_MIN_MM = 0.5
+DEFAULT_TAB_COUNT = 4
+DEFAULT_TAB_WIDTH_MM = 4.0
+CONTROLLER_DIALECT = "aeroforge_absolute_g0_g1_v1"
+CONTROLLER_DIALECT_DESCRIPTION = (
+    "Absolute millimetre G0/G1 moves only; G43 H tool length offset; M3/M5 spindle; "
+    "M8/M9 coolant; M6/T tool changes for multi-tool plans; G49 cancel. No canned "
+    "cycles, incremental moves, arcs, or subprograms."
+)
+DEFAULT_MATERIAL = "aluminum_6061"
+MATERIAL_PROFILES: dict[str, dict[str, Any]] = {
+    "aluminum_6061": {
+        "label": "Aluminum 6061-T6",
+        "spindle_rpm": 12000,
+        "feed_mm_min": 300.0,
+        "plunge_mm_min": 100.0,
+        "drill_spindle_rpm": 3000,
+        "drill_feed_mm_min": 80.0,
+        "drill_plunge_mm_min": 80.0,
+    },
+    "mild_steel_1018": {
+        "label": "Mild steel 1018",
+        "spindle_rpm": 6000,
+        "feed_mm_min": 180.0,
+        "plunge_mm_min": 60.0,
+        "drill_spindle_rpm": 1800,
+        "drill_feed_mm_min": 50.0,
+        "drill_plunge_mm_min": 50.0,
+    },
+    "brass_360": {
+        "label": "Brass C360",
+        "spindle_rpm": 10000,
+        "feed_mm_min": 350.0,
+        "plunge_mm_min": 115.0,
+        "drill_spindle_rpm": 4000,
+        "drill_feed_mm_min": 100.0,
+        "drill_plunge_mm_min": 100.0,
+    },
+}
 
 
 def _point(x: float, y: float) -> list[float]:
@@ -181,6 +222,89 @@ def _flange_bolt_circle_centres_m(parameters: dict[str, Any]) -> list[tuple[floa
     ]
 
 
+def _inside_tab_spans(arc_pos: float, spans: list[list[float]]) -> bool:
+    return any(float(start) < arc_pos < float(end) for start, end in spans)
+
+
+def _peck_depths(depth_mm: float, peck_mm: float) -> list[float]:
+    if not math.isfinite(depth_mm) or depth_mm >= 0.0:
+        raise ValueError("drill depth must be negative and finite")
+    if not math.isfinite(peck_mm) or peck_mm <= 0.0:
+        raise ValueError("drill peck depth must be positive and finite")
+    depths: list[float] = []
+    current = 0.0
+    while current - peck_mm > depth_mm + 1e-9:
+        current -= peck_mm
+        depths.append(_clean(current))
+    if not depths or abs(depths[-1] - depth_mm) > 1e-9:
+        depths.append(_clean(depth_mm))
+    return depths
+
+
+def _build_tabs(
+    tool_path_mm: list[list[float]],
+    *,
+    stock_thickness_mm: float,
+    tool_diameter_mm: float,
+    overrides: dict[str, Any],
+) -> dict[str, Any]:
+    perimeter = _path_length(tool_path_mm, closed=True)
+    if not math.isfinite(perimeter) or perimeter <= 0.0:
+        raise ValueError("outer profile perimeter must be positive and finite for holding tabs")
+    if not math.isfinite(stock_thickness_mm) or stock_thickness_mm <= 0.0:
+        raise ValueError("stock thickness must be positive and finite for holding tabs")
+    count = int(overrides.get("count", DEFAULT_TAB_COUNT))
+    width_mm = float(overrides.get("width_mm", tool_diameter_mm + DEFAULT_TAB_WIDTH_MM))
+    height_mm = float(
+        overrides.get("height_mm", min(1.5, stock_thickness_mm * 0.4))
+    )
+    if not 2 <= count <= 8:
+        raise ValueError("holding tab count must be a whole number from 2 to 8")
+    if not math.isfinite(width_mm) or width_mm <= 0.0:
+        raise ValueError("holding tab width must be positive and finite")
+    if not math.isfinite(height_mm) or height_mm <= 0.0:
+        raise ValueError("holding tab height must be positive and finite")
+    if height_mm >= stock_thickness_mm - 1e-6:
+        raise ValueError(
+            "holding tab height must be less than the stock thickness; "
+            "tabs cannot remain if the cut goes through the full stock"
+        )
+    min_gap_mm = max(1.0, tool_diameter_mm * 0.5)
+    required_mm = count * (width_mm + min_gap_mm)
+    if perimeter < required_mm - 1e-9:
+        raise ValueError(
+            "holding tabs cannot be placed on outer profile: perimeter "
+            f"{_format(perimeter)} mm is too short for {count} tabs of "
+            f"{_format(width_mm)} mm with {_format(min_gap_mm)} mm gaps"
+        )
+    spans_mm: list[list[float]] = []
+    for index in range(count):
+        center = perimeter * (index + 0.5) / count
+        start = center - width_mm / 2.0
+        end = center + width_mm / 2.0
+        if start <= 1e-9 or end >= perimeter - 1e-9:
+            raise ValueError(
+                "holding tabs cannot be placed without crossing the outer profile start point"
+            )
+        spans_mm.append([_clean(start), _clean(end)])
+    tab_z_mm = _clean(-(stock_thickness_mm - height_mm))
+    if not (-stock_thickness_mm < tab_z_mm < 0.0):
+        raise ValueError("holding tab height leaves an invalid tab Z height")
+    return {
+        "required": True,
+        "applied": True,
+        "strategy": "raised_holding_tabs_on_outer_through_profile",
+        "count": count,
+        "width_mm": _clean(width_mm),
+        "height_mm": _clean(height_mm),
+        "tab_z_mm": tab_z_mm,
+        "perimeter_mm": _clean(perimeter),
+        "spans_mm": spans_mm,
+        "source": "request_cam_tabs" if overrides else "default",
+        "removal": "Remove holding tabs after machining and deburr; confirm workholding before cutting.",
+    }
+
+
 def _circle_path_mm(radius_mm: float, segments: int = CIRCLE_SEGMENTS) -> list[list[float]]:
     if not math.isfinite(radius_mm) or radius_mm <= 0.0:
         raise ValueError("CAM circle path radius must be positive and finite")
@@ -288,19 +412,22 @@ def _end_mill_tool(settings: dict[str, Any]) -> dict[str, Any]:
         "spindle_rpm": settings["spindle_rpm"],
         "feed_mm_min": settings["feed_mm_min"],
         "plunge_mm_min": settings["plunge_mm_min"],
+        "material": settings["material"],
     }
 
 
-def _drill_tool(hole_diameter_mm: float) -> dict[str, Any]:
+def _drill_tool(hole_diameter_mm: float, settings: dict[str, Any]) -> dict[str, Any]:
+    profile = settings["material_profile"]
     return {
         "id": "T2",
         "number": 2,
         "type": "drill",
         "diameter_mm": _clean(hole_diameter_mm),
         "flutes": DRILL_FLUTES,
-        "spindle_rpm": DRILL_SPINDLE_RPM,
-        "feed_mm_min": DRILL_FEED_MM_MIN,
-        "plunge_mm_min": DRILL_PLUNGE_MM_MIN,
+        "spindle_rpm": int(profile["drill_spindle_rpm"]),
+        "feed_mm_min": _clean(float(profile["drill_feed_mm_min"])),
+        "plunge_mm_min": _clean(float(profile["drill_plunge_mm_min"])),
+        "material": settings["material"],
     }
 
 
@@ -387,6 +514,31 @@ def _resolved_cam_settings(validated: dict[str, Any]) -> dict[str, Any]:
     template = validated["template"]
     parameters = validated["parameters"]
     overrides = validated.get("cam") or {}
+    warnings: list[str] = []
+    assumptions: list[str] = []
+
+    raw_material = overrides.get("material")
+    if raw_material is None:
+        material_key = DEFAULT_MATERIAL
+        material_source = "assumed_default"
+        assumptions.append(
+            f"CAM material omitted; assumed {DEFAULT_MATERIAL} "
+            f"({MATERIAL_PROFILES[DEFAULT_MATERIAL]['label']}) feed/speed profile."
+        )
+        warnings.append(
+            "Material was not specified; feeds and speeds use aluminum_6061 defaults. "
+            "Confirm the real material before machining."
+        )
+    else:
+        if not isinstance(raw_material, str) or raw_material not in MATERIAL_PROFILES:
+            raise ValueError(
+                "unknown CAM material "
+                f"{raw_material!r}; use one of: {', '.join(MATERIAL_PROFILES)}"
+            )
+        material_key = raw_material
+        material_source = "request_cam_material"
+    material_profile = MATERIAL_PROFILES[material_key]
+
     if template == "wedge-2d":
         default_stock_thickness_mm = WEDGE_ASSUMED_STOCK_THICKNESS_MM
         stock_thickness_source = "assumed_default_6_mm_plate"
@@ -398,17 +550,44 @@ def _resolved_cam_settings(validated: dict[str, Any]) -> dict[str, Any]:
         stock_thickness_source = "request_cam_stock_thickness"
     else:
         stock_thickness_mm = default_stock_thickness_mm
+        if template == "wedge-2d":
+            assumptions.append(
+                "Wedge-2d has no CAD thickness parameter; stock thickness assumed "
+                "6 mm plate unless cam.stock_thickness_mm is supplied."
+            )
+            warnings.append("Wedge-2d stock thickness was not specified; assumed 6 mm plate.")
+
     tool_diameter_mm = _clean(float(overrides.get("tool_diameter_mm", END_MILL_DIAMETER_MM)))
     tool_radius_mm = _clean(tool_diameter_mm / 2.0)
+    feed_mm_min = _clean(
+        float(overrides.get("feed_mm_min", material_profile["feed_mm_min"]))
+    )
+    plunge_mm_min = _clean(
+        float(overrides.get("plunge_mm_min", material_profile["plunge_mm_min"]))
+    )
+    spindle_rpm = int(overrides.get("spindle_rpm", material_profile["spindle_rpm"]))
+    if "feed_mm_min" in overrides or "plunge_mm_min" in overrides or "spindle_rpm" in overrides:
+        assumptions.append(
+            "One or more end-mill feed/speed overrides in cam replace the selected "
+            "material profile values for the end mill only."
+        )
     return {
         "stock_thickness_mm": stock_thickness_mm,
         "stock_thickness_source": stock_thickness_source,
         "tool_diameter_mm": tool_diameter_mm,
         "tool_radius_mm": tool_radius_mm,
-        "feed_mm_min": _clean(float(overrides.get("feed_mm_min", END_MILL_FEED_MM_MIN))),
-        "plunge_mm_min": _clean(float(overrides.get("plunge_mm_min", END_MILL_PLUNGE_MM_MIN))),
-        "spindle_rpm": int(overrides.get("spindle_rpm", END_MILL_SPINDLE_RPM)),
+        "feed_mm_min": feed_mm_min,
+        "plunge_mm_min": plunge_mm_min,
+        "spindle_rpm": spindle_rpm,
         "stock_margin_mm": _clean(max(STOCK_MARGIN_MM, tool_diameter_mm + 2.0)),
+        "material": material_key,
+        "material_label": material_profile["label"],
+        "material_source": material_source,
+        "material_profile": material_profile,
+        "material_assumed": raw_material is None,
+        "tabs_override": dict(overrides.get("tabs") or {}),
+        "warnings": warnings,
+        "assumptions": assumptions,
     }
 
 
@@ -487,16 +666,31 @@ def _build_plan(
         tool_path_mm = _offset_polygon(outline_mm, settings["tool_radius_mm"])
     total_cut_depth_mm = stock_thickness_mm + THROUGH_ALLOWANCE_MM
     depths = _depth_passes(total_cut_depth_mm)
+    tabs = _build_tabs(
+        tool_path_mm,
+        stock_thickness_mm=stock_thickness_mm,
+        tool_diameter_mm=settings["tool_diameter_mm"],
+        overrides=settings["tabs_override"],
+    )
     profile_passes = [
-        {"z_mm": depth, "points_mm": tool_path_mm}
+        {
+            "z_mm": depth,
+            "points_mm": tool_path_mm,
+            "tab_applied": bool(float(depth) < float(tabs["tab_z_mm"]) - 1e-9),
+        }
         for depth in depths
     ]
+    if not any(item["tab_applied"] for item in profile_passes):
+        raise ValueError(
+            "outer profile has no through pass below the holding-tab Z height; "
+            "cannot guarantee holding tabs"
+        )
     profile_cut_length = _path_length(tool_path_mm, closed=True) * len(profile_passes)
 
     tools: list[dict[str, Any]] = []
     operations: list[dict[str, Any]] = []
     if template in ("mounting-bracket-3d", "flange-3d"):
-        drill_tool = _drill_tool(hole_diameter_mm)
+        drill_tool = _drill_tool(hole_diameter_mm, settings)
         tools.append(drill_tool)
         holes = [
             {
@@ -506,6 +700,9 @@ def _build_plan(
             }
             for x, y in hole_centres_mm
         ]
+        peck_depth_mm = _clean(
+            max(DRILL_PECK_MIN_MM, min(DRILL_PECK_MAX_MM, hole_diameter_mm * DRILL_PECK_FRACTION))
+        )
         drill_id = "drill_mounting_holes" if template == "mounting-bracket-3d" else "drill_bolt_holes"
         operations.append(
             {
@@ -515,6 +712,14 @@ def _build_plan(
                 "holes": holes,
                 "feed_mm_min": drill_tool["feed_mm_min"],
                 "plunge_mm_min": drill_tool["plunge_mm_min"],
+                "peck_depth_mm": peck_depth_mm,
+                "pecking": {
+                    "strategy": "explicit_G0_G1_peck_with_retract",
+                    "peck_depth_mm": peck_depth_mm,
+                    "retract_z_mm": SAFE_Z_MM,
+                    "canned_cycle": False,
+                    "controller_dialect": CONTROLLER_DIALECT,
+                },
                 "cut_length_mm": _clean(len(holes) * total_cut_depth_mm),
             }
         )
@@ -551,6 +756,7 @@ def _build_plan(
             "closed": True,
             "offset_mm": settings["tool_radius_mm"],
             "passes": profile_passes,
+            "tabs": tabs,
             "feed_mm_min": end_mill["feed_mm_min"],
             "plunge_mm_min": end_mill["plunge_mm_min"],
             "cut_length_mm": _clean(profile_cut_length),
@@ -559,6 +765,13 @@ def _build_plan(
 
     estimated_cut_length_mm = _clean(
         sum(float(operation["cut_length_mm"]) for operation in operations)
+    )
+    warnings = list(settings["warnings"])
+    warnings.append(tabs["removal"])
+    assumptions = list(settings["assumptions"])
+    assumptions.append(
+        "Holding tabs are left on the outer through profile; confirm the tab "
+        "count, width, height and workholding for the real setup."
     )
     plan: dict[str, Any] = {
         "schema": CAM_PLAN_SCHEMA,
@@ -580,15 +793,49 @@ def _build_plan(
             "margin_mm": stock_margin_mm,
             "part_bounds_mm": part_bounds_mm,
         },
+        "material": {
+            "key": settings["material"],
+            "label": settings["material_label"],
+            "source": settings["material_source"],
+            "assumed": bool(settings["material_assumed"]),
+            "spindle_rpm": settings["spindle_rpm"],
+            "feed_mm_min": settings["feed_mm_min"],
+            "plunge_mm_min": settings["plunge_mm_min"],
+            "drill_spindle_rpm": int(settings["material_profile"]["drill_spindle_rpm"]),
+            "drill_feed_mm_min": settings["material_profile"]["drill_feed_mm_min"],
+            "drill_plunge_mm_min": settings["material_profile"]["drill_plunge_mm_min"],
+        },
         "settings": {
             "stock_thickness_mm": stock_thickness_mm,
             "tool_diameter_mm": settings["tool_diameter_mm"],
             "feed_mm_min": settings["feed_mm_min"],
             "plunge_mm_min": settings["plunge_mm_min"],
             "spindle_rpm": settings["spindle_rpm"],
+            "material": settings["material"],
             "overrides": dict(validated.get("cam") or {}),
         },
         "safe_z_mm": SAFE_Z_MM,
+        "main_tool_number": end_mill["number"],
+        "controller": {
+            "dialect": CONTROLLER_DIALECT,
+            "description": CONTROLLER_DIALECT_DESCRIPTION,
+            "canned_cycles": False,
+            "arcs": False,
+            "incremental_moves": False,
+        },
+        "warnings": warnings,
+        "assumptions": assumptions,
+        "release_gate": {
+            "status": "requires_human_review",
+            "safe_for_machining": False,
+            "machine_certified": False,
+            "message": (
+                "Generated G-code is a starting plan. A qualified operator must "
+                "review tooling, workholding, tabs, feeds/speeds, offsets, "
+                "controller dialect and machine setup, and run a dry run before "
+                "machining. This plan is not machine certification."
+            ),
+        },
         "tools": tools,
         "operations": operations,
         "estimated_cut_length_mm": estimated_cut_length_mm,
@@ -598,26 +845,112 @@ def _build_plan(
                 {
                     "stock": stock_bounds,
                     "operations": [
-                        operation.get("passes", operation.get("holes", []))
+                        [
+                            {
+                                "z_mm": item["z_mm"],
+                                "points_mm": item["points_mm"],
+                            }
+                            for item in operation.get("passes", [])
+                        ]
+                        + list(operation.get("holes", []))
                         for operation in operations
                     ],
+                    "tabs": {
+                        "count": tabs["count"],
+                        "width_mm": tabs["width_mm"],
+                        "height_mm": tabs["height_mm"],
+                        "tab_z_mm": tabs["tab_z_mm"],
+                        "perimeter_mm": tabs["perimeter_mm"],
+                        "spans_mm": tabs["spans_mm"],
+                    },
                 }
             ),
+            "material_profile_known": settings["material"] in MATERIAL_PROFILES,
+            "holding_tabs_placed": bool(
+                tabs.get("applied")
+                and tabs.get("count", 0) >= 2
+                and any(item["tab_applied"] for item in profile_passes)
+            ),
+            "drill_pecking_configured": all(
+                operation.get("type") != "drill"
+                or float(operation.get("peck_depth_mm", 0.0)) > 0.0
+                for operation in operations
+            ),
+            "controller_dialect_defined": bool(CONTROLLER_DIALECT),
         },
         "limitations": [
             "Deterministic 2.5-D template CAM only; advanced templates use turning, 3-D surface, indexed 4-axis, or indexed 5-axis plans. No arbitrary B-rep surface strategies, rest machining, collision simulation, or post-processor tuning.",
-            "Generated G-code is a starting plan. Verify tooling, work holding, feeds, speeds, and machine post requirements before machining.",
+            f"Controller dialect is {CONTROLLER_DIALECT}: absolute G0/G1 with G43 H tool length offset, M8/M9 coolant, and explicit G0/G1 peck drilling; no canned cycles, arcs, incremental moves, or subprograms. Confirm the target controller supports this dialect before machining.",
+            "Holding tabs are raised on the outer through profile; remove them after machining and confirm that the workholding, clamps and sacrificial board suit the real setup.",
+            "Generated G-code is a starting plan. Verify tooling, work holding, feeds, speeds, offsets, and machine post requirements before machining. It is not machine certification.",
             "Wedge-2d has no CAD thickness parameter; stock thickness defaults to 6 mm and can be set with cam.stock_thickness_mm.",
             "Machine validation includes declared profile limits, rapid-clearance, and configured tool-reach checks; it is not full collision simulation, dynamics, or machine certification.",
+            "Feeds and speeds come from a small material profile table and may be overridden with cam.feed_mm_min, cam.plunge_mm_min and cam.spindle_rpm; confirm tooling manufacturer data and accepted shop practice.",
         ],
     }
     plan["checks"]["toolpath_within_stock"] = _toolpath_within_stock(plan)
     return plan
 
 
+def _render_tabbed_closed_path(
+    lines: list[str],
+    points: list[list[float]],
+    *,
+    z_mm: float,
+    tabs: dict[str, Any],
+    feed_mm_min: float,
+    plunge_mm_min: float,
+) -> None:
+    if len(points) < 3:
+        raise ValueError("CAM profile needs at least three points")
+    tab_z_mm = float(tabs["tab_z_mm"])
+    spans = [[float(start), float(end)] for start, end in tabs["spans_mm"]]
+    if _inside_tab_spans(0.0, spans):
+        raise ValueError("holding tab spans cross the outer profile start point")
+    inside = False
+    arc = 0.0
+    point_count = len(points)
+    for index in range(point_count):
+        p0 = points[index]
+        p1 = points[(index + 1) % point_count]
+        segment_length = _distance(p0, p1)
+        if not math.isfinite(segment_length) or segment_length <= 1e-12:
+            raise ValueError("CAM profile has a zero-length edge")
+        segment_start = arc
+        segment_end = arc + segment_length
+        boundaries = {segment_start, segment_end}
+        for start, end in spans:
+            for boundary in (start, end):
+                if segment_start + 1e-9 < boundary < segment_end - 1e-9:
+                    boundaries.add(boundary)
+        ordered = sorted(boundaries)
+        for left, right in zip(ordered, ordered[1:]):
+            if right - left <= 1e-9:
+                continue
+            midpoint = (left + right) / 2.0
+            inside_subspan = any(
+                start < midpoint < end for start, end in spans
+            )
+            if inside_subspan != inside:
+                if inside_subspan:
+                    lines.append(f"G0 Z{_format(tab_z_mm)}")
+                else:
+                    lines.append(f"G1 Z{_format(z_mm)} F{_format(plunge_mm_min)}")
+                inside = inside_subspan
+            ratio = (right - segment_start) / segment_length
+            x = p0[0] + (p1[0] - p0[0]) * ratio
+            y = p0[1] + (p1[1] - p0[1]) * ratio
+            lines.append(f"G1 X{_format(x)} Y{_format(y)} F{_format(feed_mm_min)}")
+        arc = segment_end
+    if inside:
+        raise ValueError("holding tab spans cross the outer profile end point")
+
+
 def _render_gcode(plan: dict[str, Any]) -> str:
     tools = {tool["id"]: tool for tool in plan["tools"]}
     single_tool = len(tools) == 1
+    safe_z_mm = plan["safe_z_mm"]
+    material = plan["material"]
     lines: list[str] = [
         "%",
         f"(AEROFORGE CAM {CAM_GENERATOR_VERSION})",
@@ -626,6 +959,9 @@ def _render_gcode(plan: dict[str, Any]) -> str:
         "(UNITS: mm)",
         "(PROVENANCE: DETERMINISTIC_CAM_GENERATED)",
         "(WORK_ORIGIN: part XY datum at stock top, Z=0 top surface)",
+        "(RELEASE GATE: REQUIRES HUMAN REVIEW - NOT MACHINE CERTIFIED)",
+        f"(CONTROLLER DIALECT: {CONTROLLER_DIALECT})",
+        f"(MATERIAL: {material['key']} - {material['label']})",
         "G21",
         "G90",
         "G94",
@@ -633,13 +969,18 @@ def _render_gcode(plan: dict[str, Any]) -> str:
         "G40",
         "G49",
         "G54",
-        f"G0 Z{_format(plan['safe_z_mm'])}",
+        f"G0 Z{_format(safe_z_mm)}",
     ]
     current_tool_id: str | None = None
     for operation in plan["operations"]:
         tool = tools[operation["tool"]]
         lines.append(f"(OP: {operation['id']})")
         if current_tool_id != tool["id"]:
+            if current_tool_id is not None:
+                # Never change a tool at cutting depth; cancel any prior
+                # length offset before the tool change and re-apply the new one.
+                lines.append(f"G0 Z{_format(safe_z_mm)}")
+                lines.append("G49")
             if single_tool:
                 # A single-tool plan must run on a machine without automatic
                 # tool change; name the tool in a comment instead of emitting
@@ -647,39 +988,70 @@ def _render_gcode(plan: dict[str, Any]) -> str:
                 lines.append(f"(TOOL: T{tool['number']})")
             else:
                 lines.append(f"T{tool['number']} M6")
+            lines.append(f"G43 H{tool['number']} Z{_format(safe_z_mm)}")
             current_tool_id = tool["id"]
         lines.append(f"S{int(tool['spindle_rpm'])} M3")
+        lines.append("M8")
         if operation["type"] == "drill":
-            for hole in operation["holes"]:
-                lines.append(f"G0 Z{_format(plan['safe_z_mm'])}")
+            peck_depth_mm = float(operation.get("peck_depth_mm", 0.0))
+            if peck_depth_mm <= 0.0:
+                raise ValueError("drill operation is missing a positive peck depth")
+            for hole_index, hole in enumerate(operation["holes"]):
+                if hole_index == 0:
+                    lines.append(f"G0 Z{_format(safe_z_mm)}")
                 lines.append(f"G0 X{_format(hole['x_mm'])} Y{_format(hole['y_mm'])}")
-                lines.append(f"G1 Z{_format(hole['depth_mm'])} F{_format(operation['plunge_mm_min'])}")
-                lines.append(f"G0 Z{_format(plan['safe_z_mm'])}")
+                for peck_z in _peck_depths(float(hole["depth_mm"]), peck_depth_mm):
+                    lines.append(
+                        f"G1 Z{_format(peck_z)} F{_format(operation['plunge_mm_min'])}"
+                    )
+                    if abs(peck_z - float(hole["depth_mm"])) > 1e-9:
+                        lines.append(f"G0 Z{_format(safe_z_mm)}")
+                lines.append(f"G0 Z{_format(safe_z_mm)}")
         elif operation["type"] in ("profile", "pocket"):
+            tabs = operation.get("tabs") if operation["type"] == "profile" else None
+            if operation["type"] == "profile" and not isinstance(tabs, dict):
+                raise ValueError("outer profile is missing holding-tab metadata")
+            tabbed_passes = 0
             for path_pass in operation["passes"]:
                 points = path_pass["points_mm"]
                 if not points:
                     raise ValueError("CAM profile pass has no points")
                 start = points[0]
-                lines.append(f"G0 Z{_format(plan['safe_z_mm'])}")
+                lines.append(f"G0 Z{_format(safe_z_mm)}")
                 lines.append(f"G0 X{_format(start[0])} Y{_format(start[1])}")
-                lines.append(f"G1 Z{_format(path_pass['z_mm'])} F{_format(operation['plunge_mm_min'])}")
-                for x, y in points[1:]:
-                    lines.append(f"G1 X{_format(x)} Y{_format(y)} F{_format(operation['feed_mm_min'])}")
-                if operation.get("closed"):
-                    lines.append(f"G1 X{_format(start[0])} Y{_format(start[1])} F{_format(operation['feed_mm_min'])}")
-                lines.append(f"G0 Z{_format(plan['safe_z_mm'])}")
+                lines.append(
+                    f"G1 Z{_format(path_pass['z_mm'])} F{_format(operation['plunge_mm_min'])}"
+                )
+                if operation["type"] == "profile" and path_pass.get("tab_applied"):
+                    if not isinstance(tabs, dict) or not tabs.get("applied"):
+                        raise ValueError("holding-tab metadata is not active for this profile")
+                    _render_tabbed_closed_path(
+                        lines,
+                        points,
+                        z_mm=float(path_pass["z_mm"]),
+                        tabs=tabs,
+                        feed_mm_min=float(operation["feed_mm_min"]),
+                        plunge_mm_min=float(operation["plunge_mm_min"]),
+                    )
+                    tabbed_passes += 1
+                else:
+                    for x, y in points[1:]:
+                        lines.append(
+                            f"G1 X{_format(x)} Y{_format(y)} F{_format(operation['feed_mm_min'])}"
+                        )
+                    if operation.get("closed"):
+                        lines.append(
+                            f"G1 X{_format(start[0])} Y{_format(start[1])} F{_format(operation['feed_mm_min'])}"
+                        )
+                lines.append(f"G0 Z{_format(safe_z_mm)}")
+            if operation["type"] == "profile" and tabbed_passes < 1:
+                raise ValueError("outer profile has no holding-tab pass in G-code")
         else:
             raise ValueError(f"unsupported CAM operation type: {operation['type']!r}")
+        lines.append(f"G0 Z{_format(safe_z_mm)}")
+        lines.append("M9")
         lines.append("M5")
-    lines.extend(
-        [
-            f"G0 Z{_format(plan['safe_z_mm'])}",
-            "M5",
-            "M30",
-            "%",
-        ]
-    )
+    lines.extend(["G49", "M30", "%"])
     return "\n".join(lines) + "\n"
 
 
@@ -768,16 +1140,17 @@ def generate_cam(
         )
     plan = _build_plan(validated, geometry_metadata)
     gcode_text = _render_gcode(plan)
+    gcode_bytes = gcode_text.encode("utf-8")
     outdir = out_path
     outdir.mkdir(parents=True, exist_ok=True)
     stem = CAM_STEM_BY_TEMPLATE[template]
     gcode_path = outdir / f"{stem}.gcode"
-    gcode_path.write_text(gcode_text, encoding="utf-8", newline="\n")
-    gcode_bytes = gcode_path.read_bytes()
+    plan_path = outdir / "cam-plan.json"
     plan["gcode"] = {
         "path": gcode_path.name,
-        "sha256": hashlib.sha256(gcode_bytes).hexdigest(),
-        "bytes": len(gcode_bytes),
+        "sha256": None,
+        "bytes": 0,
+        "written": False,
     }
     plan["checks"]["gcode_nonempty"] = bool(
         gcode_bytes
@@ -818,7 +1191,18 @@ def generate_cam(
         plan["machine_validation"] = machine_validation
         plan["checks"]["machine_validation"] = bool(machine_validation["passed"])
     plan["passed"] = all(bool(value) for value in plan["checks"].values())
-    plan_path = outdir / "cam-plan.json"
+    if plan["passed"]:
+        plan["gcode"] = {
+            "path": gcode_path.name,
+            "sha256": hashlib.sha256(gcode_bytes).hexdigest(),
+            "bytes": len(gcode_bytes),
+            "written": True,
+        }
+        gcode_path.write_bytes(gcode_bytes)
+    else:
+        # Failed checks must not leave a machinable G-code artifact behind.
+        if gcode_path.is_symlink() or gcode_path.is_file():
+            gcode_path.unlink()
     plan_path.write_text(
         json.dumps(plan, indent=2, allow_nan=False) + "\n",
         encoding="utf-8",

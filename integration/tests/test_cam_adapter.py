@@ -359,6 +359,8 @@ class CamAdapterTests(unittest.TestCase):
         plan = json.loads((outdir / "cam-plan.json").read_text(encoding="utf-8"))
         self.assertFalse(plan["passed"])
         self.assertFalse(plan["checks"]["geometry_matches_request"])
+        self.assertFalse((outdir / "wedge.gcode").exists())
+        self.assertIs(plan["gcode"]["written"], False)
 
         failed_qa = wedge_metadata()
         failed_qa["qa"] = {"passed": False}
@@ -421,6 +423,8 @@ class CamAdapterTests(unittest.TestCase):
                 self.assertFalse(failed_plan["checks"]["machine_validation"])
                 self.assertFalse(failed_plan["machine_validation"]["passed"])
                 self.assertEqual(failed_plan["gcode"]["path"], f"{stem}.gcode")
+                self.assertIs(failed_plan["gcode"]["written"], False)
+                self.assertFalse((no_atc_out / f"{stem}.gcode").exists())
 
                 atc_out = self.tmp / f"{stem}-atc"
                 passed = generate_cam(
@@ -543,6 +547,217 @@ class CamAdapterTests(unittest.TestCase):
         )
         self.assertTrue(passing["passed"], passing["checks"])
         self.assertTrue(passing["toolpath_checks"]["tool_reach"]["checked"])
+
+    def test_wedge_gcode_has_tool_offset_coolant_and_release_gate(self):
+        outdir = self.tmp / "wedge-offset-coolant"
+        plan = generate_cam(WEDGE_REQUEST, wedge_metadata(), outdir)
+        gcode = (outdir / "wedge.gcode").read_text(encoding="utf-8")
+
+        self.assertEqual(plan["controller"]["dialect"], "aeroforge_absolute_g0_g1_v1")
+        self.assertTrue(plan["controller"]["canned_cycles"] is False)
+        self.assertEqual(plan["release_gate"]["status"], "requires_human_review")
+        self.assertIs(plan["release_gate"]["safe_for_machining"], False)
+        self.assertIs(plan["release_gate"]["machine_certified"], False)
+        self.assertIn("REQUIRES HUMAN REVIEW", gcode)
+        self.assertIn("CONTROLLER DIALECT: aeroforge_absolute_g0_g1_v1", gcode)
+
+        self.assertEqual(gcode.count("G43 H1 Z10.000"), 1)
+        self.assertIn("G43 H1 Z10.000", gcode)
+        self.assertIn("S12000 M3", gcode)
+        self.assertIn("M8", gcode)
+        self.assertIn("M9", gcode)
+        self.assertLess(gcode.index("G43 H1 Z10.000"), gcode.index("S12000 M3"))
+        self.assertLess(gcode.index("S12000 M3"), gcode.index("M8"))
+        self.assertLess(gcode.rfind("M9"), gcode.rfind("M5"))
+        self.assertLess(gcode.rfind("M5"), gcode.rfind("G49"))
+        self.assertLess(gcode.rfind("G49"), gcode.rfind("M30"))
+        self.assertNotIn("G83", gcode)
+        self.assertNotIn("G98", gcode)
+        self.assertNotIn("G91", gcode)
+        self.assertNotIn("G28", gcode)
+
+        self.assertEqual(plan["material"]["key"], "aluminum_6061")
+        self.assertEqual(plan["material"]["source"], "assumed_default")
+        self.assertIs(plan["material"]["assumed"], True)
+        self.assertTrue(any("material" in item.lower() for item in plan["warnings"]))
+        self.assertTrue(any("omitted" in item for item in plan["assumptions"]))
+
+    def test_tool_changes_retract_to_safe_z_and_apply_each_tool_offset(self):
+        machine = {
+            "name": "bench-mill-atc",
+            "axes": 3,
+            "max_travel_mm": {"x": 200.0, "y": 200.0, "z": 100.0},
+            "max_feed_mm_min": 5000.0,
+            "max_spindle_rpm": 20000.0,
+            "supports_tool_change": True,
+        }
+        request = {**BRACKET_REQUEST, "cam": {"machine": machine}}
+        outdir = self.tmp / "bracket-tool-change"
+        plan = generate_cam(request, bracket_metadata(), outdir)
+        self.assertTrue(plan["passed"], plan["checks"])
+        gcode = (outdir / "part.gcode").read_text(encoding="utf-8")
+        lines = gcode.splitlines()
+
+        for tool_number, tool_id in ((2, "T2"), (1, "T1")):
+            change_index = lines.index(f"{tool_id} M6")
+            preceding = lines[max(0, change_index - 4) : change_index]
+            self.assertIn("G0 Z10.000", preceding)
+            self.assertFalse(any(line.startswith("G1 ") for line in preceding))
+            offset_index = lines.index(
+                f"G43 H{tool_number} Z10.000", change_index
+            )
+            self.assertEqual(offset_index, change_index + 1)
+        self.assertGreaterEqual(gcode.count("G49"), 2)
+        self.assertEqual(gcode.count("G43 H2 Z10.000"), 1)
+        self.assertEqual(gcode.count("G43 H1 Z10.000"), 1)
+        self.assertGreaterEqual(gcode.count("M8"), 2)
+        self.assertGreaterEqual(gcode.count("M9"), 2)
+
+    def test_through_profile_tabs_are_in_plan_and_lifted_in_gcode(self):
+        outdir = self.tmp / "bracket-tabs"
+        plan = generate_cam(BRACKET_REQUEST, bracket_metadata(), outdir)
+        profile = plan["operations"][1]
+        tabs = profile["tabs"]
+        self.assertTrue(tabs["required"])
+        self.assertTrue(tabs["applied"])
+        self.assertEqual(tabs["count"], 4)
+        self.assertEqual(tabs["width_mm"], 7.0)
+        self.assertEqual(tabs["height_mm"], 1.5)
+        self.assertEqual(tabs["tab_z_mm"], -4.5)
+        self.assertEqual(len(tabs["spans_mm"]), 4)
+        self.assertEqual(
+            [item["tab_applied"] for item in profile["passes"]],
+            [False, True, True],
+        )
+        self.assertTrue(plan["checks"]["holding_tabs_placed"])
+        gcode = (outdir / "part.gcode").read_text(encoding="utf-8")
+        self.assertEqual(gcode.count("G0 Z-4.500"), 8)
+        self.assertGreaterEqual(gcode.count("G1 Z-6.500 F100.000"), 2)
+
+        custom = {
+            **BRACKET_REQUEST,
+            "cam": {"tabs": {"count": 6, "width_mm": 4.0, "height_mm": 0.8}},
+        }
+        custom_out = self.tmp / "bracket-tabs-custom"
+        custom_plan = generate_cam(custom, bracket_metadata(), custom_out)
+        custom_tabs = custom_plan["operations"][1]["tabs"]
+        self.assertEqual(custom_tabs["count"], 6)
+        self.assertEqual(custom_tabs["width_mm"], 4.0)
+        self.assertEqual(custom_tabs["height_mm"], 0.8)
+        self.assertEqual(custom_tabs["tab_z_mm"], -5.2)
+        self.assertEqual(custom_tabs["source"], "request_cam_tabs")
+        self.assertEqual(len(custom_tabs["spans_mm"]), 6)
+        custom_gcode = (custom_out / "part.gcode").read_text(encoding="utf-8")
+        self.assertEqual(custom_gcode.count("G0 Z-5.200"), 12)
+
+    def test_unplaceable_or_too_tall_tabs_fail_closed_without_gcode(self):
+        small_bracket = {
+            "template": "mounting-bracket-3d",
+            "parameters": {
+                "length_m": 0.02,
+                "width_m": 0.02,
+                "thickness_m": 0.006,
+                "hole_diameter_m": 0.002,
+                "hole_inset_m": 0.005,
+                "corner_radius_m": 0.0,
+            },
+        }
+        small_metadata = {
+            "schema": "aeroforge.geometry.v2",
+            "template": "mounting-bracket-3d",
+            "dimension": 3,
+            "expected_bounds_m": {
+                "x": [-0.01, 0.01],
+                "y": [-0.01, 0.01],
+                "z": [0.0, 0.006],
+            },
+            "qa": {"passed": True},
+        }
+        too_many = {
+            **small_bracket,
+            "cam": {"tabs": {"count": 8, "width_mm": 50.0, "height_mm": 1.0}},
+        }
+        outdir = self.tmp / "tabs-do-not-fit"
+        with self.assertRaisesRegex(ValueError, "holding tabs cannot be placed"):
+            generate_cam(too_many, small_metadata, outdir)
+        self.assertFalse((outdir / "part.gcode").exists())
+
+        too_tall = {
+            **BRACKET_REQUEST,
+            "cam": {"tabs": {"height_mm": 6.0}},
+        }
+        outdir = self.tmp / "tabs-too-tall"
+        with self.assertRaisesRegex(ValueError, "less than the stock thickness"):
+            generate_cam(too_tall, bracket_metadata(), outdir)
+        self.assertFalse((outdir / "part.gcode").exists())
+
+    def test_material_profiles_set_feeds_speeds_and_record_assumptions(self):
+        default_out = self.tmp / "material-default"
+        default_plan = generate_cam(WEDGE_REQUEST, wedge_metadata(), default_out)
+        self.assertEqual(default_plan["material"]["key"], "aluminum_6061")
+        self.assertEqual(default_plan["settings"]["feed_mm_min"], 300.0)
+        self.assertEqual(default_plan["settings"]["spindle_rpm"], 12000)
+
+        for material, feed, plunge, rpm, drill_rpm, drill_feed in (
+            ("mild_steel_1018", 180.0, 60.0, 6000, 1800, 50.0),
+            ("brass_360", 350.0, 115.0, 10000, 4000, 100.0),
+        ):
+            with self.subTest(material=material):
+                request = {
+                    **BRACKET_REQUEST,
+                    "cam": {"material": material},
+                }
+                outdir = self.tmp / f"material-{material}"
+                plan = generate_cam(request, bracket_metadata(), outdir)
+                self.assertEqual(plan["material"]["key"], material)
+                self.assertEqual(plan["material"]["source"], "request_cam_material")
+                self.assertIs(plan["material"]["assumed"], False)
+                self.assertEqual(plan["settings"]["feed_mm_min"], feed)
+                self.assertEqual(plan["settings"]["plunge_mm_min"], plunge)
+                self.assertEqual(plan["settings"]["spindle_rpm"], rpm)
+                self.assertEqual(plan["tools"][0]["spindle_rpm"], drill_rpm)
+                self.assertEqual(plan["tools"][0]["feed_mm_min"], drill_feed)
+                self.assertFalse(any("omitted" in item for item in plan["warnings"]))
+                gcode = (outdir / "part.gcode").read_text(encoding="utf-8")
+                self.assertIn(f"S{drill_rpm} M3", gcode)
+                self.assertIn(f"S{rpm} M3", gcode)
+                self.assertIn(f"F{feed:.3f}", gcode)
+                self.assertIn(f"F{drill_feed:.3f}", gcode)
+
+        unknown_out = self.tmp / "material-unknown"
+        with self.assertRaisesRegex(ValueError, "cam.material"):
+            generate_cam(
+                {**WEDGE_REQUEST, "cam": {"material": "unobtainium"}},
+                wedge_metadata(),
+                unknown_out,
+            )
+        self.assertFalse((unknown_out / "wedge.gcode").exists())
+
+    def test_drill_pecking_is_explicit_and_controller_dialect_is_documented(self):
+        outdir = self.tmp / "bracket-peck-drill"
+        plan = generate_cam(BRACKET_REQUEST, bracket_metadata(), outdir)
+        drill = plan["operations"][0]
+        self.assertEqual(drill["peck_depth_mm"], 3.0)
+        self.assertEqual(
+            drill["pecking"]["strategy"], "explicit_G0_G1_peck_with_retract"
+        )
+        self.assertIs(drill["pecking"]["canned_cycle"], False)
+        self.assertEqual(drill["pecking"]["retract_z_mm"], 10.0)
+        self.assertTrue(plan["checks"]["drill_pecking_configured"])
+        self.assertTrue(plan["checks"]["controller_dialect_defined"])
+        self.assertTrue(
+            any("controller dialect" in item.lower() for item in plan["limitations"])
+        )
+
+        gcode = (outdir / "part.gcode").read_text(encoding="utf-8")
+        self.assertEqual(gcode.count("G1 Z-3.000 F80.000"), 4)
+        self.assertEqual(gcode.count("G1 Z-6.000 F80.000"), 4)
+        self.assertEqual(gcode.count("G1 Z-6.500 F80.000"), 4)
+        self.assertGreaterEqual(gcode.count("G0 Z10.000"), 8)
+        self.assertRegex(gcode, r"G0 X-48\.000 Y-28\.000")
+        self.assertNotIn("G83", gcode)
+        self.assertNotIn("G98", gcode)
+        self.assertNotIn("G80", gcode)
 
 
 if __name__ == "__main__":

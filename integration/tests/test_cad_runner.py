@@ -236,7 +236,9 @@ class CadRunnerTests(unittest.TestCase):
             "sheet_size": "A4",
         }
         request = {**BRACKET_REQUEST, "drawing": drawing}
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"AEROFORGE_DRAWING_DATE": "2026-12-24"}
+        ):
             workdir = Path(tmp)
             outcome = run_cad_engine(make_context(workdir, request))
             self.assertEqual(outcome.status, "succeeded", outcome.error_detail)
@@ -254,7 +256,7 @@ class CadRunnerTests(unittest.TestCase):
             self.assertEqual(drawing_json["sheet_size"], "A4")
             for key, value in drawing.items():
                 self.assertEqual(drawing_json["title_block"][key], value)
-            self.assertEqual(title_block["date"], "2026-12-23")
+            self.assertEqual(title_block["date"], "2026-12-24")
             svg = (workdir / "drawing.svg").read_text(encoding="utf-8")
             self.assertIn("AEROFORGE CUSTOM", svg)
             self.assertIn("J DOE", svg)

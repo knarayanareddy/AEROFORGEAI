@@ -394,7 +394,9 @@ class GeneralCamDispatchTests(unittest.TestCase):
         self.assertFalse(failed_plan["machine_validation"]["passed"])
         violations = "\n".join(failed_plan["machine_validation"]["violations"])
         self.assertIn("spindle", violations.lower())
-        self.assertTrue((failed_dir / "flange.gcode").is_file())
+        self.assertFalse((failed_dir / "flange.gcode").exists())
+        self.assertIs(failed_plan["gcode"].get("written"), False)
+        self.assertIsNone(failed_plan["gcode"].get("sha256"))
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from datetime import date
 from unittest import mock
 
 import cadquery as cq
@@ -104,16 +105,31 @@ def _write_cadquery_step(path: Path, shape) -> Path:
     return path
 
 
-def _write_flange_step(path: Path) -> Path:
+def _write_flange_step(
+    path: Path,
+    *,
+    outer_diameter_mm: float = 120.0,
+    thickness_mm: float = 8.0,
+    bore_diameter_mm: float = 40.0,
+    bolt_circle_diameter_mm: float = 90.0,
+    bolt_hole_diameter_mm: float = 8.0,
+    bolt_hole_count: int = 6,
+) -> Path:
     import math
 
-    plate = cq.Workplane("XY").circle(60.0).extrude(8.0)
-    bore = cq.Workplane("XY").circle(20.0).extrude(8.0)
+    plate = cq.Workplane("XY").circle(outer_diameter_mm / 2.0).extrude(thickness_mm)
+    bore = cq.Workplane("XY").circle(bore_diameter_mm / 2.0).extrude(thickness_mm)
+    bolt_circle_radius = bolt_circle_diameter_mm / 2.0
     centres = [
-        (45.0 * math.cos(2.0 * math.pi * index / 6), 45.0 * math.sin(2.0 * math.pi * index / 6))
-        for index in range(6)
+        (
+            bolt_circle_radius * math.cos(2.0 * math.pi * index / bolt_hole_count),
+            bolt_circle_radius * math.sin(2.0 * math.pi * index / bolt_hole_count),
+        )
+        for index in range(bolt_hole_count)
     ]
-    bolt_holes = cq.Workplane("XY").pushPoints(centres).circle(4.0).extrude(8.0)
+    bolt_holes = cq.Workplane("XY").pushPoints(centres).circle(
+        bolt_hole_diameter_mm / 2.0
+    ).extrude(thickness_mm)
     shape = plate.cut(bore).cut(bolt_holes)
     return _write_cadquery_step(path, shape)
 
@@ -176,6 +192,7 @@ class DrawingAdapterTests(unittest.TestCase):
         env_patch.start()
         self.addCleanup(env_patch.stop)
         os.environ.pop("AEROFORGE_DWG_CONVERTER", None)
+        os.environ["AEROFORGE_DRAWING_DATE"] = "2026-12-24"
         self.step_path = _write_box_step(self.tmp / "part.step")
 
     def _write_fake_converter(self, bindir: Path, name: str, *, body: str = _FAKE_CONVERTER) -> Path:
@@ -220,7 +237,11 @@ class DrawingAdapterTests(unittest.TestCase):
         self.assertEqual(title_block["project"], "AEROFORGE")
         self.assertEqual(title_block["approved_by"], "NOT APPROVED")
         self.assertEqual(title_block["notes"], "NONE")
-        self.assertEqual(title_block["date"], "2026-12-23")
+        self.assertEqual(title_block["date"], "2026-12-24")
+        self.assertEqual(
+            title_block["general_tolerance"],
+            "ISO 2768-m UNLESS OTHERWISE STATED",
+        )
         self.assertRegex(title_block["scale"], r"^\d+(\.\d+)?:\d+(\.\d+)?$")
 
         self.assertEqual(
@@ -319,8 +340,14 @@ class DrawingAdapterTests(unittest.TestCase):
 
         doc = ezdxf.readfile(outdir / "drawing.dxf")
         self.assertEqual(doc.dxfversion, "AC1032")
+        self.assertEqual(int(doc.header["$INSUNITS"]), 4)
+        self.assertEqual(int(doc.header["$MEASUREMENT"]), 1)
         layer_names = {layer.dxf.name for layer in doc.layers}
-        self.assertTrue({"OUTLINE", "HIDDEN", "DIM", "TITLE", "BORDER"} <= layer_names)
+        self.assertTrue(
+            {"OUTLINE", "HIDDEN", "DIM", "TITLE", "BORDER", "CENTER", "TABLE"}
+            <= layer_names
+        )
+        self.assertIn("ISO 2768-m UNLESS OTHERWISE STATED", (outdir / "drawing.svg").read_text(encoding="utf-8"))
         msp = doc.modelspace()
         dimensions = list(msp.query("DIMENSION"))
         self.assertEqual(len(dimensions), 6)
@@ -435,6 +462,17 @@ class DrawingAdapterTests(unittest.TestCase):
         ]
         self.assertEqual([dim["label"] for dim in bracket_calls], ["4X DIA 8.00"])
         self.assertEqual(len(bracket_payload["dimensions"]), 7)
+        bracket_holes = bracket_payload["holes"]
+        self.assertEqual(bracket_holes["datum"], "LOWER-LEFT")
+        self.assertEqual(len(bracket_holes["holes"]), 4)
+        self.assertEqual({hole["diameter_mm"] for hole in bracket_holes["holes"]}, {8.0})
+        self.assertEqual({hole["x_mm"] for hole in bracket_holes["holes"]}, {12.0, 108.0})
+        self.assertEqual({hole["y_mm"] for hole in bracket_holes["holes"]}, {12.0, 68.0})
+        self.assertEqual(bracket_holes["pcd"], [])
+        bracket_svg = (bracket_dir / "drawing.svg").read_text(encoding="utf-8")
+        self.assertIn("HOLE TABLE (MM) - DATUM LOWER-LEFT", bracket_svg)
+        self.assertIn("H1", bracket_svg)
+        self.assertIn("108.00", bracket_svg)
         bracket_doc = ezdxf.readfile(bracket_dir / "drawing.dxf")
         self.assertEqual(
             len([e for e in bracket_doc.modelspace().query("DIMENSION") if int(e.dimtype) == 3]),
@@ -452,6 +490,215 @@ class DrawingAdapterTests(unittest.TestCase):
         self.assertEqual([dim["label"] for dim in general_calls], ["DIA 12.00"])
         self.assertIn("DIA 12.00", (general_dir / "drawing.svg").read_text(encoding="utf-8"))
         self.assertIn(b"DIA 12.00", (general_dir / "drawing.pdf").read_bytes())
+
+    def test_flange_150mm_exact_dimensions_hole_table_and_pcd(self):
+        step_path = _write_flange_step(
+            self.tmp / "flange-150.step",
+            outer_diameter_mm=150.0,
+            thickness_mm=12.0,
+            bore_diameter_mm=50.0,
+            bolt_circle_diameter_mm=110.0,
+            bolt_hole_diameter_mm=11.0,
+            bolt_hole_count=8,
+        )
+        outdir = self.tmp / "flange-150-drawing"
+        payload = generate_drawings(
+            step_path,
+            outdir,
+            title="FLANGE 150",
+            drawing_number="AF-FLG-150",
+            revision="A",
+            material="AL 6061",
+            sheet_size="A3",
+        )
+        measurements = {
+            (dim["view"], dim["label"]): dim["measurement_mm"]
+            for dim in payload["dimensions"]
+            if dim["kind"] == "linear"
+        }
+        self.assertAlmostEqual(measurements[("front", "FRONT WIDTH")], 150.0, places=3)
+        self.assertAlmostEqual(measurements[("front", "FRONT HEIGHT")], 12.0, places=3)
+        self.assertAlmostEqual(measurements[("top", "TOP WIDTH")], 150.0, places=3)
+        self.assertAlmostEqual(measurements[("top", "TOP HEIGHT")], 150.0, places=3)
+        self.assertAlmostEqual(measurements[("right", "RIGHT WIDTH")], 150.0, places=3)
+        self.assertAlmostEqual(measurements[("right", "RIGHT HEIGHT")], 12.0, places=3)
+
+        svg = (outdir / "drawing.svg").read_text(encoding="utf-8")
+        pdf = (outdir / "drawing.pdf").read_bytes()
+        payload_json = (outdir / "drawing.json").read_text(encoding="utf-8")
+        self.assertIn(">150.00<", svg)
+        self.assertNotIn("149.70", svg)
+        self.assertNotIn("149.70", payload_json)
+        self.assertIn(b"150.00", pdf)
+        self.assertNotIn(b"149.70", pdf)
+
+        holes = payload["holes"]
+        self.assertEqual(holes["datum"], "LOWER-LEFT")
+        self.assertEqual(holes["origin_mm"], [-75.0, -75.0])
+        self.assertEqual(len(holes["holes"]), 9)
+        self.assertEqual(len([hole for hole in holes["holes"] if hole["diameter_mm"] == 50.0]), 1)
+        self.assertEqual(len([hole for hole in holes["holes"] if hole["diameter_mm"] == 11.0]), 8)
+        self.assertEqual({hole["tag"] for hole in holes["holes"]}, {f"H{i}" for i in range(1, 10)})
+        self.assertIn({"tag": "H1", "x_mm": 75.0, "y_mm": 75.0, "diameter_mm": 50.0}, holes["holes"])
+        self.assertIn({"tag": "H9", "x_mm": 130.0, "y_mm": 75.0, "diameter_mm": 11.0}, holes["holes"])
+        for hole in holes["holes"]:
+            self.assertGreaterEqual(hole["x_mm"], 0.0)
+            self.assertLessEqual(hole["x_mm"], 150.0)
+            self.assertGreaterEqual(hole["y_mm"], 0.0)
+            self.assertLessEqual(hole["y_mm"], 150.0)
+        self.assertEqual(len(holes["pcd"]), 1)
+        pcd = holes["pcd"][0]
+        self.assertEqual(pcd["label"], "PCD DIA 110.00")
+        self.assertEqual(pcd["pcd_mm"], 110.0)
+        self.assertEqual(pcd["count"], 8)
+        self.assertEqual(pcd["hole_diameter_mm"], 11.0)
+        self.assertEqual(pcd["center_datum_mm"], [75.0, 75.0])
+
+        self.assertIn("HOLE TABLE (MM) - DATUM LOWER-LEFT", svg)
+        self.assertIn("PCD DIA 110.00", svg)
+        self.assertIn(b"PCD DIA 110.00", pdf)
+        self.assertIn('stroke-dasharray="4 1.2 0.8 1.2"', svg)
+
+        doc = ezdxf.readfile(outdir / "drawing.dxf")
+        self.assertEqual(int(doc.header["$INSUNITS"]), 4)
+        self.assertEqual(int(doc.header["$MEASUREMENT"]), 1)
+        layer_names = {layer.dxf.name for layer in doc.layers}
+        self.assertTrue({"CENTER", "TABLE", "OUTLINE", "DIM"} <= layer_names)
+        msp = doc.modelspace()
+        dimensions = list(msp.query("DIMENSION"))
+        self.assertEqual(len(dimensions), 9)
+        dimlfac = float(doc.dimstyles.get("AERO").dxf.dimlfac)
+        measurements_dxf = sorted(
+            round(float(entity.get_measurement()) * dimlfac, 3) for entity in dimensions
+        )
+        self.assertEqual(measurements_dxf, [11.0, 12.0, 12.0, 50.0, 150.0, 150.0, 150.0, 150.0, 150.0])
+        texts = [entity.dxf.text for entity in msp.query("TEXT")]
+        for expected in (
+            "HOLE TABLE (MM) - DATUM LOWER-LEFT",
+            "PCD DIA 110.00 (8X DIA 11.00)",
+            "H1",
+            "H9",
+            "130.00",
+            "ISO 2768-m UNLESS OTHERWISE STATED",
+        ):
+            self.assertIn(expected, texts)
+        center_entities = list(msp.query('LWPOLYLINE[layer=="CENTER"]'))
+        self.assertGreaterEqual(len(center_entities), 19)
+
+    def test_drawing_date_defaults_per_run_and_override_is_validated(self):
+        env_without_date = {
+            key: value for key, value in os.environ.items() if key != "AEROFORGE_DRAWING_DATE"
+        }
+        with mock.patch.dict(os.environ, env_without_date, clear=True):
+            default_payload = generate_drawings(
+                self.step_path, self.tmp / "date-default", title="DATE TEST"
+            )
+        self.assertEqual(default_payload["title_block"]["date"], date.today().isoformat())
+
+        explicit_dir = self.tmp / "date-explicit"
+        explicit_payload = generate_drawings(
+            self.step_path,
+            explicit_dir,
+            title="DATE TEST",
+            drawing_date="2025-01-02",
+        )
+        self.assertEqual(explicit_payload["title_block"]["date"], "2025-01-02")
+        self.assertIn("2025-01-02", (explicit_dir / "drawing.svg").read_text(encoding="utf-8"))
+
+        with mock.patch.dict(
+            os.environ,
+            {**env_without_date, "AEROFORGE_DRAWING_DATE": "2024-12-31"},
+            clear=True,
+        ):
+            env_payload = generate_drawings(
+                self.step_path, self.tmp / "date-env", title="DATE TEST"
+            )
+        self.assertEqual(env_payload["title_block"]["date"], "2024-12-31")
+
+        for index, bad in enumerate(("2026-2-3", "2026-02-30", "not-a-date", "2026-02-03\n")):
+            with self.subTest(bad_date=bad):
+                outdir = self.tmp / f"bad-date-{index}"
+                with self.assertRaisesRegex(ValueError, "drawing_date"):
+                    generate_drawings(
+                        self.step_path, outdir, title="DATE TEST", drawing_date=bad
+                    )
+                self.assertFalse((outdir / "drawing.json").exists())
+        with mock.patch.dict(
+            os.environ,
+            {**env_without_date, "AEROFORGE_DRAWING_DATE": "2026-02-30"},
+            clear=True,
+        ):
+            with self.assertRaisesRegex(ValueError, "drawing_date"):
+                generate_drawings(self.step_path, self.tmp / "bad-date-env", title="DATE TEST")
+
+    def test_per_dimension_tolerances_render_with_general_tolerance_note(self):
+        outdir = self.tmp / "tolerances"
+        payload = generate_drawings(
+            self.step_path,
+            outdir,
+            title="TOLERANCE TEST",
+            drawing_number="AF-TOL-1",
+            dimension_tolerances={"TOP WIDTH": "+/-0.05", "FRONT HEIGHT": "0/-0.02"},
+        )
+        dims = {(dim["view"], dim["label"]): dim for dim in payload["dimensions"]}
+        self.assertEqual(dims[("top", "TOP WIDTH")]["tolerance"], "+/-0.05")
+        self.assertEqual(dims[("front", "FRONT HEIGHT")]["tolerance"], "0/-0.02")
+        self.assertEqual(payload["general_tolerance"], "ISO 2768-m UNLESS OTHERWISE STATED")
+        svg = (outdir / "drawing.svg").read_text(encoding="utf-8")
+        pdf = (outdir / "drawing.pdf").read_bytes()
+        self.assertIn("40.00 +/-0.05", svg)
+        self.assertIn("8.00 0/-0.02", svg)
+        self.assertIn(b"40.00 +/-0.05", pdf)
+        self.assertIn(b"8.00 0/-0.02", pdf)
+        self.assertIn("ISO 2768-m UNLESS OTHERWISE STATED", svg)
+        self.assertIn(b"ISO 2768-m UNLESS OTHERWISE STATED", pdf)
+        doc = ezdxf.readfile(outdir / "drawing.dxf")
+        msp = doc.modelspace()
+        self.assertIn("ISO 2768-m UNLESS OTHERWISE STATED", [e.dxf.text for e in msp.query("TEXT")])
+        dxf_texts = [str(e.dxf.get("text", "")) for e in msp.query("DIMENSION")]
+        self.assertTrue(any("+/-0.05" in text for text in dxf_texts))
+        self.assertTrue(any("0/-0.02" in text for text in dxf_texts))
+
+        flange = _write_flange_step(self.tmp / "flange-tol.step")
+        flange_dir = self.tmp / "flange-tolerance"
+        flange_payload = generate_drawings(
+            flange,
+            flange_dir,
+            title="FLANGE TOL",
+            dimension_tolerances={"6X DIA 8.00": "+/-0.02"},
+        )
+        callout = next(
+            dim for dim in flange_payload["dimensions"] if dim["label"] == "6X DIA 8.00"
+        )
+        self.assertEqual(callout["tolerance"], "+/-0.02")
+        flange_svg = (flange_dir / "drawing.svg").read_text(encoding="utf-8")
+        flange_pdf = (flange_dir / "drawing.pdf").read_bytes()
+        self.assertIn("6X DIA 8.00 +/-0.02", flange_svg)
+        self.assertIn(b"6X DIA 8.00 +/-0.02", flange_pdf)
+        flange_doc = ezdxf.readfile(flange_dir / "drawing.dxf")
+        circular_dims = [
+            e for e in flange_doc.modelspace().query("DIMENSION") if int(e.dimtype) == 3
+        ]
+        self.assertTrue(any("6X <> +/-0.02" == str(e.dxf.get("text", "")) for e in circular_dims))
+
+        for index, bad_tolerances in enumerate(
+            (
+                {"UNKNOWN DIMENSION": "+/-0.1"},
+                {"TOP WIDTH": "bad\nvalue"},
+                {"TOP WIDTH": ""},
+                {"TOP WIDTH": 5},
+            )
+        ):
+            with self.subTest(bad_tolerances=bad_tolerances):
+                bad_dir = self.tmp / f"bad-tolerance-{index}"
+                with self.assertRaises(ValueError):
+                    generate_drawings(
+                        self.step_path,
+                        bad_dir,
+                        title="BAD TOL",
+                        dimension_tolerances=bad_tolerances,
+                    )
+                self.assertFalse((bad_dir / "drawing.json").exists())
 
     def test_missing_native_circular_dimension_fails_closed(self):
         step_path = _write_flange_step(self.tmp / "flange-fail.step")

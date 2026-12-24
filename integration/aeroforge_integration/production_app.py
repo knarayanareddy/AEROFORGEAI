@@ -28,6 +28,7 @@ from .http_security import (
     RequestSizeLimitMiddleware,
     SecurityHeadersMiddleware,
 )
+from .observability import install_observability
 
 logger = logging.getLogger(__name__)
 PRODUCTION_API_ENABLE_ENV = "AEROFORGE_ENABLE_PRODUCTION_API"
@@ -104,6 +105,7 @@ def _create_fail_closed_app(
             },
         )
 
+    install_observability(app)
     return app
 
 
@@ -157,13 +159,15 @@ def create_production_app(
                 jwks_file=Path(settings.oidc_jwks_file),
             )
         )
-        return create_production_api_app(
+        durable_app = create_production_api_app(
             settings=settings,
             store=durable_store,
             authenticator=durable_authenticator,
             artifact_store=durable_artifacts,
             registry=registry,
         )
+        install_observability(durable_app)
+        return durable_app
     except Exception as exc:  # noqa: BLE001 - keep the service fail-closed on any setup failure
         # Keep detailed setup errors in server logs. The unauthenticated
         # readiness response must not expose DSNs, paths, or credential values.
