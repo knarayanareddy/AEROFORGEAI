@@ -26,6 +26,9 @@ RUN apk add --no-cache unzip ca-certificates
 
 WORKDIR /src
 
+# The production build writes to dist-production; the runtime stage copies it.
+ENV AEROFORGE_OUT_DIR=dist-production
+
 COPY package.json package-lock.json ./
 RUN npm ci
 
@@ -44,7 +47,8 @@ COPY scripts ./scripts
 COPY third_party ./third_party
 COPY deploy/production/render-nginx-security-headers.mjs /usr/local/bin/render-nginx-security-headers.mjs
 
-RUN npm run build:production \
+RUN mkdir -p build \
+ && npm run build:production \
  && npm run fetch:opencadstudio-web \
  && npm run verify:production-assets \
  && node /usr/local/bin/render-nginx-security-headers.mjs \
