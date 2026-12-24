@@ -850,7 +850,7 @@ const CADAgentPanel: React.FC = () => {
             <p className="text-xs" style={{ color: '#7688a6' }}>
               The outputs above are the deterministic parse and shock-chain re-solve for this prompt only. This
               legacy section does not run a CAD kernel or create a CAD artifact. Use the CAD job panel above for
-              the constrained wedge-2d and mounting-bracket-3d templates; its STEP, DXF/STL, mesh, and QA files
+              the constrained wedge-2d, mounting-bracket-3d, and flange-3d templates; its STEP, DXF/STL, mesh, and QA files
               are published only after server-side checks pass. General arbitrary CAD is not supported.
             </p>
           </motion.div>

@@ -119,6 +119,35 @@ function parseFaces(raw: unknown): FacesSummary | null {
   };
 }
 
+const STL_NAME_BY_TEMPLATE: Record<string, string> = {
+  'mounting-bracket-3d': 'part.stl',
+  'flange-3d': 'flange.stl',
+  'general-3d': 'model.stl',
+  'step-import-3d': 'imported.stl',
+  'assembly-3d': 'assembly.stl',
+};
+const STL_PRIORITY = ['part.stl', 'flange.stl', 'model.stl', 'imported.stl', 'assembly.stl'];
+
+/** Select the manifest-declared STL artifact by actual name, never a fixed stem. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function selectStlArtifact<T extends { name: string }>(artifacts: readonly T[], template?: string): T | null {
+  const candidates = artifacts.filter((item) => {
+    const lower = item.name.toLowerCase();
+    return lower.endsWith('.stl') && !lower.startsWith('manifest');
+  });
+  if (candidates.length === 0) return null;
+  const preferredName = template ? STL_NAME_BY_TEMPLATE[template] : undefined;
+  if (preferredName) {
+    const preferred = candidates.find((item) => item.name.toLowerCase() === preferredName);
+    if (preferred) return preferred;
+  }
+  for (const name of STL_PRIORITY) {
+    const match = candidates.find((item) => item.name.toLowerCase() === name);
+    if (match) return match;
+  }
+  return [...candidates].sort((a, b) => a.name.localeCompare(b.name))[0];
+}
+
 // ── Sketch preview (actual entities from CAD Studio, not a mockup) ───────────
 
 function SketchPreview({ doc }: { doc: CadSketchDocument }) {
@@ -244,6 +273,7 @@ const GeometryEnginePanel: React.FC<GeometryEnginePanelProps> = ({ onOpenStudio 
   const [mesh, setMesh] = useState<Loadable<MeshSummary>>({ state: 'idle' });
   const [faces, setFaces] = useState<Loadable<FacesSummary>>({ state: 'idle' });
   const [stl, setStl] = useState<ParsedStl | null>(null);
+  const [stlName, setStlName] = useState<string | null>(null);
   const [stlError, setStlError] = useState<string | null>(null);
 
   const loadSketch = () => {
@@ -291,6 +321,7 @@ const GeometryEnginePanel: React.FC<GeometryEnginePanelProps> = ({ onOpenStudio 
       setMesh({ state: 'idle' });
       setFaces({ state: 'idle' });
       setStl(null);
+      setStlName(null);
       setStlError(null);
       return;
     }
@@ -298,6 +329,7 @@ const GeometryEnginePanel: React.FC<GeometryEnginePanelProps> = ({ onOpenStudio 
     setJobLoading(true);
     setJobError(null);
     setStl(null);
+    setStlName(null);
     setStlError(null);
     setQa({ state: 'idle' });
     setMesh({ state: 'idle' });
@@ -331,8 +363,9 @@ const GeometryEnginePanel: React.FC<GeometryEnginePanelProps> = ({ onOpenStudio 
       if (errors.length > 0) {
         setJobError(`Job artifact service: ${errors[0]}`);
       }
-      const stlEntry = entryFor('part.stl');
+      const stlEntry = selectStlArtifact(latestJob.descriptor.artifacts, latestJob.request?.template);
       if (stlEntry) {
+        if (!cancelled) setStlName(stlEntry.name);
         try {
           const artifact = await downloadVerifiedArtifact(latestJob.jobId, stlEntry.name, stlEntry.sha256, fetch, jobServiceAuthHeaders);
           const parsed = parseStl(await artifact.blob.arrayBuffer());
@@ -486,7 +519,7 @@ const GeometryEnginePanel: React.FC<GeometryEnginePanelProps> = ({ onOpenStudio 
                 </div>
               ) : stl ? (
                 <div className="space-y-1">
-                  <CADArtifactViewer triangles={stl.triangles} label={`part.stl ${stl.format}`} />
+                  <CADArtifactViewer triangles={stl.triangles} label={`${stlName ?? 'model.stl'} ${stl.format}`} />
                 </div>
               ) : null}
               {stlError && (

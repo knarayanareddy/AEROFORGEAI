@@ -11,6 +11,8 @@ from typing import Any
 
 from .cad_contract import validate_cad_request
 
+_OCC_POOL_CONFIGURED = False
+
 
 def _require_cadquery():
     try:
@@ -21,6 +23,16 @@ def _require_cadquery():
         ) from exc
     if getattr(cq, "__version__", None) != "2.5.2":
         raise RuntimeError(f"expected pinned CadQuery 2.5.2, got {getattr(cq, '__version__', 'unknown')}")
+    # Keep OpenCASCADE boolean and parallel helpers single-threaded. The engine
+    # runs under a per-UID process/thread cap (exec_limited RLIMIT_NPROC=64),
+    # where OCC can block if it cannot create worker threads. Initializing the
+    # default OSD pool with one thread avoids that thread creation entirely.
+    global _OCC_POOL_CONFIGURED
+    if not _OCC_POOL_CONFIGURED:
+        from OCP.OSD import OSD_ThreadPool
+        pool = OSD_ThreadPool.DefaultPool_s(1)
+        pool.SetNbDefaultThreadsToLaunch(1)
+        _OCC_POOL_CONFIGURED = True
     return cq
 
 
@@ -215,6 +227,104 @@ def _build_mounting_bracket_3d(cq, parameters: dict[str, float]) -> tuple[Any, d
     return shape, expected
 
 
+def _build_flange_3d(cq, parameters: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+    outer_diameter = parameters["outer_diameter_m"]
+    thickness = parameters["thickness_m"]
+    bore_diameter = parameters["bore_diameter_m"]
+    bolt_circle_diameter = parameters["bolt_circle_diameter_m"]
+    bolt_hole_diameter = parameters["bolt_hole_diameter_m"]
+    bolt_hole_count = int(parameters["bolt_hole_count"])
+    outer_radius = outer_diameter / 2.0
+    bolt_circle_radius = bolt_circle_diameter / 2.0
+    bolt_hole_radius = bolt_hole_diameter / 2.0
+    bolt_centers = [
+        (
+            bolt_circle_radius * math.cos(2.0 * math.pi * index / bolt_hole_count),
+            bolt_circle_radius * math.sin(2.0 * math.pi * index / bolt_hole_count),
+        )
+        for index in range(bolt_hole_count)
+    ]
+
+    plate = cq.Workplane("XY").circle(outer_radius).extrude(thickness)
+    bore = cq.Workplane("XY").circle(bore_diameter / 2.0).extrude(thickness)
+    bolt_holes = (
+        cq.Workplane("XY")
+        .pushPoints(bolt_centers)
+        .circle(bolt_hole_radius)
+        .extrude(thickness)
+    )
+    shape = plate.cut(bore).cut(bolt_holes).val()
+    if not shape.isValid():
+        raise RuntimeError("CadQuery produced an invalid flange solid")
+    solids = shape.Solids()
+    if len(solids) != 1:
+        raise RuntimeError(f"flange must be one solid; got {len(solids)}")
+
+    faces = describe_shape_entities(shape, "face")
+    tol = max(1e-7, outer_diameter * 1e-5)
+    position_tol = max(1e-7, outer_diameter * 1e-4)
+    diameter_tol = max(1e-6, outer_diameter * 1e-4)
+    tags: dict[str, list[dict[str, Any]]] = {
+        "base_bottom": [],
+        "base_top": [],
+        "outer_wall": [],
+        "center_bore": [],
+        "mounting_holes": [],
+    }
+    for descriptor in faces:
+        xmin, _ymin, zmin, xmax, _ymax, zmax = descriptor["bbox_m"]
+        cx, cy, _cz = descriptor["center_m"]
+        if abs(zmin) <= tol and abs(zmax) <= tol:
+            tags["base_bottom"].append(descriptor)
+        elif abs(zmin - thickness) <= tol and abs(zmax - thickness) <= tol:
+            tags["base_top"].append(descriptor)
+        elif abs(zmin) <= tol and abs(zmax - thickness) <= tol:
+            if any(math.hypot(cx - hx, cy - hy) <= position_tol for hx, hy in bolt_centers):
+                tags["mounting_holes"].append(descriptor)
+            elif math.hypot(cx, cy) <= position_tol:
+                span_x = xmax - xmin
+                if abs(span_x - outer_diameter) <= diameter_tol:
+                    tags["outer_wall"].append(descriptor)
+                elif abs(span_x - bore_diameter) <= diameter_tol:
+                    tags["center_bore"].append(descriptor)
+                else:
+                    raise RuntimeError("flange cylindrical face diameter classification failed")
+            else:
+                raise RuntimeError("flange cylindrical face center classification failed")
+        else:
+            raise RuntimeError("flange face z-range classification failed")
+
+    if len(tags["base_bottom"]) != 1 or len(tags["base_top"]) != 1:
+        raise RuntimeError(
+            "flange base face classification failed: "
+            f"bottom={len(tags['base_bottom'])}, top={len(tags['base_top'])}"
+        )
+    if len(tags["outer_wall"]) != 1:
+        raise RuntimeError(f"expected one outer wall face; got {len(tags['outer_wall'])}")
+    if len(tags["center_bore"]) != 1:
+        raise RuntimeError(f"expected one center bore face; got {len(tags['center_bore'])}")
+    if len(tags["mounting_holes"]) != bolt_hole_count:
+        raise RuntimeError(
+            f"expected {bolt_hole_count} bolt hole faces; got {len(tags['mounting_holes'])}"
+        )
+    if sum(len(items) for items in tags.values()) != len(faces):
+        raise RuntimeError("flange tags do not cover every face exactly once")
+
+    expected = {
+        "dimension": 3,
+        "artifact_stem": "flange",
+        "expected_bounds_m": {
+            "x": [_clean(-outer_radius), _clean(outer_radius)],
+            "y": [_clean(-outer_radius), _clean(outer_radius)],
+            "z": [0.0, _clean(thickness)],
+        },
+        "expected_area_m2": _clean(shape.Area()),
+        "expected_volume_m3": _clean(shape.Volume()),
+        "tags": tags,
+    }
+    return shape, expected
+
+
 def build_cad_shape(request: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
     """Validate a CAD request and build its deterministic CadQuery shape.
 
@@ -229,6 +339,12 @@ def build_cad_shape(request: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
         shape, expected = _build_wedge_2d(cq, parameters)
     elif template == "mounting-bracket-3d":
         shape, expected = _build_mounting_bracket_3d(cq, parameters)
+    elif template == "flange-3d":
+        shape, expected = _build_flange_3d(cq, parameters)
+    elif template in ("general-3d", "step-import-3d", "assembly-3d"):
+        from .general_cad import build_general_shape
+
+        shape, expected = build_general_shape(cq, template, parameters)
     else:  # pragma: no cover - validate_cad_request already rejects unknown templates
         raise ValueError(f"unknown CAD template: {template!r}")
     return shape, expected

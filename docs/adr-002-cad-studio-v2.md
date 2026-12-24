@@ -3,6 +3,9 @@
 **Status:** Accepted for the next static browser release
 **Date:** 2026-12-22
 **Scope identifier:** `cad-studio-v2`
+**Later extension:** `docs/adr-003-advanced-cad-cam.md` records the 2026-12-23
+advanced CAD, drawing, and CAM additions; the limits below describe the
+original static `cad-studio-v2` release scope.
 
 ## Decision
 
@@ -45,8 +48,14 @@ reviewed license decision.
 
 ## Explicitly not in this release
 
-- General-purpose B-rep CAD, assemblies, tolerances/GD&T, or CAM.
-- DWG, IGES, BREP, OBJ, VTK, OpenFOAM, or PDF editing/export.
+- General-purpose B-rep CAD, assemblies, tolerances/GD&T, or 3-D CAM. An
+  independent browser-local 2.5-D CAM planner (stock, tools, facing/profile/
+  pocket/drill planning, toolpath preview, coverage simulation, setup sheet,
+  and G-code export) is included with CAD Studio; its output is a starting
+  plan and is not machine-validated or certified.
+- Browser-local DWG, IGES, BREP, OBJ, VTK, OpenFOAM, or PDF editing/export.
+  (Server drawings support DWG only through a configured licensed external
+  converter; see `docs/dwg-export.md`.)
 - External CadQuery/Gmsh/SU2 job execution in the static browser release.
 - FEA, physics validation, certification, or export-control compliance claims.
 - Multi-user drawing storage, identity, tenant isolation, or persistent server

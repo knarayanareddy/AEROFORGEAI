@@ -1,0 +1,131 @@
+{
+  "metadata": {
+    "schema_version": "0.2.0",
+    "language": "en",
+    "status": "concept_catalog",
+    "provenance_id": "ORIGINAL-2026-10-CATALOG",
+    "normalization": {
+      "reference_contribution_ev": "An authoring ratio in a fixed calibration scene, not lumens, watts, candela or measured irradiance. A change of one EV doubles the calibrated linear signal.",
+      "CAL-LIGHT-001": {
+        "scene": "Original reference scene: B=1000 mm; centered Lambertian sphere radius 0.25B with linear reflectance 0.18; no floor, environment emission or other lights.",
+        "measurement": "Measure each emitter separately using six fixed orthographic views along +/-X, +/-Y and +/-Z. Average masked-sphere linear luminance in each view, then average the six means. Use the same sampling, camera geometry and scene version for all emitters.",
+        "target": "Zero reference EV is one arbitrary normalized linear response unit. An emitter target is 2 raised to its reference EV. An adapter must solve and record the corresponding source gain; this dataset does not invent that gain.",
+        "camera": "Reference camera exposure is fixed at 0 EV for calibration; use linear scene-referred values before view transforms. This is a calibration fixture requirement, not a command to change the user camera.",
+        "scale": "Resolve gains at the applied physical scale before locking the rig. Do not treat point intensity and area radiance as interchangeable.",
+        "state": "Calibration procedure specified; no calibration renders or measurements have been performed."
+      },
+      "CAL-ENV-SUN-001": "Use the same reference sphere and six-view measurement with only the resolved environment sun active. That recorded signal becomes zero reference EV for explicitly editorial fill; preserve the environment sun unchanged.",
+      "relative_solar_irradiance": "A dimensionless illustrative solar reference. Value 1.0 is not a measured lunar or terrestrial irradiance.",
+      "orientation": "For target_b lights, aim the emitting front normal toward target_b. Project world +Z into the light plane as local up; if degenerate, use +Y. Apply roll_rad about the emitting normal. Width follows local right and height local up.",
+      "capability_failure": "Missing required capabilities or unresolved references block authoring with no scene mutation. No silent material, light-type, medium or optical-model substitution is permitted."
+    },
+    "conventions": {
+      "axis_up": "Z",
+      "internal_length_unit": "mm",
+      "internal_angle_unit": "rad",
+      "quantity_status": "Original authoring proposals; not measured photometry or implemented runtime assets."
+    }
+  },
+  "items": [
+    {
+      "id": "LUZ-001",
+      "name": "Single side softbox",
+      "family": "01 Essential studio",
+      "domains": [
+        "product",
+        "general"
+      ],
+      "description": "A proposed lighting arrangement for general opaque products.",
+      "use_cases": [
+        "General opaque products"
+      ],
+      "sources": "One rectangular key K and a passive white fill card",
+      "geometry": "K front-left at 1.5B; width 0.8B; card right at 0.6B",
+      "contribution_policy": "K 0 reference EV; card contributes only reflected energy",
+      "controls": [
+        "Key side",
+        "apparent source size",
+        "card distance"
+      ],
+      "authoring_method": "Original procedural rig specification; author numeric emitters and physical cards, then calibrate in the fixed reference scene. No third-party assets included.",
+      "capability_requirements": [
+        "CAP-001",
+        "CAP-009"
+      ],
+      "priority": "P0",
+      "cost": "Low",
+      "validation": [
+        "Readable volume and one dominant shadow",
+        "preserve highlights"
+      ],
+      "provenance_id": "ORIGINAL-2026-10-CATALOG",
+      "status": "concept"
+    },
+    {
+      "id": "LUZ-002",
+      "name": "Balanced paired areas",
+      "family": "01 Essential studio",
+      "domains": [
+        "product",
+        "general"
+      ],
+      "description": "A proposed lighting arrangement for neutral component catalog views.",
+      "use_cases": [
+        "Neutral component catalog views"
+      ],
+      "sources": "Two rectangular areas K and F",
+      "geometry": "Symmetric front directions at 45 degrees, distance 1.5B, source width 0.8B",
+      "contribution_policy": "K 0 and F -1 reference EV",
+      "controls": [
+        "Side balance",
+        "source height",
+        "source size"
+      ],
+      "authoring_method": "Original procedural rig specification; author numeric emitters and physical cards, then calibrate in the fixed reference scene. No third-party assets included.",
+      "capability_requirements": [
+        "CAP-001",
+        "CAP-009"
+      ],
+      "priority": "P0",
+      "cost": "Low",
+      "validation": [
+        "Preserve shape gradients and rounded edges"
+      ],
+      "provenance_id": "ORIGINAL-2026-10-CATALOG",
+      "status": "concept"
+    },
+    {
+      "id": "LUZ-003",
+      "name": "Three-point product",
+      "family": "01 Essential studio",
+      "domains": [
+        "product",
+        "general"
+      ],
+      "description": "A proposed lighting arrangement for general presentation with background separation.",
+      "use_cases": [
+        "General presentation with background separation"
+      ],
+      "sources": "Key K, fill F and rear rim R",
+      "geometry": "K front-left, F front-right, R high behind; about 1.5B from subject",
+      "contribution_policy": "K 0, F -2 and R -0.5 reference EV",
+      "controls": [
+        "Fill contribution",
+        "rim contribution",
+        "shadow softness"
+      ],
+      "authoring_method": "Original procedural rig specification; author numeric emitters and physical cards, then calibrate in the fixed reference scene. No third-party assets included.",
+      "capability_requirements": [
+        "CAP-001",
+        "CAP-009"
+      ],
+      "priority": "P0",
+      "cost": "Low",
+      "validation": [
+        "Rim follows silhouette without covering it"
+      ],
+      "provenance_id": "ORIGINAL-2026-10-CATALOG",
+      "status": "concept"
+    }
+  ]
+}

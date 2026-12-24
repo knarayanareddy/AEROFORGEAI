@@ -2,6 +2,7 @@ import { defineConfig, devices } from '@playwright/test';
 
 const demoUrl = 'http://127.0.0.1:4173';
 const productionUrl = 'http://127.0.0.1:4174';
+const cadJobUrl = process.env.AEROFORGE_E2E_BASE_URL ?? demoUrl;
 
 export default defineConfig({
   testDir: './e2e',
@@ -35,6 +36,12 @@ export default defineConfig({
       name: 'production',
       testMatch: /(production-profile|opencadstudio-handoff)\.spec\.ts/,
       use: { baseURL: productionUrl, ...devices['Desktop Chrome'] },
+    },
+    {
+      // Opt-in local API flow; the spec skips unless AEROFORGE_E2E_CAD_JOB=1.
+      name: 'cad-job',
+      testMatch: /cad-job-structured\.spec\.ts/,
+      use: { baseURL: cadJobUrl, ...devices['Desktop Chrome'] },
     },
   ],
 });

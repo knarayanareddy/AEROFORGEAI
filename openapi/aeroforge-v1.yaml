@@ -260,8 +260,11 @@ components:
             Engine-specific request object validated by the registered engine.
             The `su2-wedge` request schema is `WedgeJobRequest`. The
             `cad-parametric` request schema is `CadRequest` (deterministic
-            CadQuery/OpenCASCADE geometry, STEP re-import QA, and tagged
-            exports for the `wedge-2d` and `mounting-bracket-3d` templates).
+            CadQuery/OpenCASCADE geometry, STEP re-import QA, tagged exports,
+            tag-driven Gmsh meshing, engineering drawings for all CAD templates
+            including `wedge-2d`, and CAM/G-code for `wedge-2d`,
+            `mounting-bracket-3d`, `flange-3d`, `general-3d`, `step-import-3d`,
+            and `assembly-3d`).
     WedgeJobRequest:
       type: object
       additionalProperties: false
@@ -278,9 +281,22 @@ components:
       description: |
         Typed CAD request validated by `cad_contract.validate_cad_request`.
         Parameters must be in metres and match the selected template.
+        All CAD templates publish STEP, mesh, CAM/G-code, and engineering
+        drawing artifacts (`drawing.svg`, `drawing.dxf`, `drawing.pdf`,
+        `drawing.json`). Drawings include projected views, title block data,
+        linear dimensions, and automatic diameter callouts with native DXF
+        dimensions. If the worker has a licensed external DWG converter
+        configured through `AEROFORGE_DWG_CONVERTER` (ODA File Converter or GNU
+        LibreDWG), jobs also publish `drawing.dwg` and report
+        `dwg_supported: true`. With no converter configured, no DWG is created
+        and the drawing manifest reports `dwg_supported: false`. Optional
+        `drawing` settings customize the sheet size (A0–A4 landscape) and title
+        block, including wedge-2d.
       properties:
         schema: { type: string, const: aeroforge.cad-request.v1 }
-        template: { type: string, enum: [wedge-2d, mounting-bracket-3d] }
+        template:
+          type: string
+          enum: [wedge-2d, mounting-bracket-3d, flange-3d, general-3d, step-import-3d, assembly-3d]
         units: { type: string, const: m }
         parameters:
           type: object
@@ -289,6 +305,181 @@ components:
             `mounting-bracket-3d` requires `length_m`, `width_m`,
             `thickness_m`, `hole_diameter_m`, `hole_inset_m`, and
             `corner_radius_m` with the ranges enforced by the validator.
+            `flange-3d` requires `outer_diameter_m`, `thickness_m`,
+            `bore_diameter_m`, `bolt_circle_diameter_m`,
+            `bolt_hole_diameter_m`, and whole-number `bolt_hole_count`
+            (3–12), with bore < bolt circle < outer and at least 0.5 mm of
+            web, edge margin, and adjacent-hole spacing.
+            `general-3d` requires `features` (1–24 ordered feature-tree
+            entries: box, cylinder, sphere, cone, torus, extrude, revolve,
+            sweep, and loft base features; hole cuts; mirror; linear and
+            circular patterns; translate/rotate; fillet/chamfer; shell with
+            inward wall thickness and optional open face; boolean
+            union/cut/intersect with an inline base tool). Torus uses positive
+            `major_radius_m` and `minor_radius_m` with `major_radius_m` greater
+            than `minor_radius_m`. Hole uses `diameter_m` and `position_m`
+            (`[x_m, y_m, z_m]`), optional `axis` (`x`, `y`, or `z`, default
+            `z`), optional `direction` (`positive` or `negative`, default
+            `negative`), and either positive `depth_m` or `through: true`.
+            Mirror uses `plane` (`xy`, `xz`, or `yz`) and optional
+            `keep_original` (default true). `linear_pattern` uses a nonzero
+            `direction`, positive `spacing_m`, and whole `count` (2–24).
+            `circular_pattern` uses `axis` (`x`, `y`, or `z`), whole `count`
+            (2–24), and optional `angle_deg` in `(0, 360]`. Revolve uses
+            `points_m` as `[radius_m, axial_m]` pairs and `angle_deg` around
+            the local Z axis. Sweep uses a 2–24 point 3-D `path_m`, a
+            circle/rectangle/polygon `profile`, and optional `transition`
+            (`right` or `transformed`). Loft uses 2–8 circle/rectangle/polygon
+            `sections` placed at distinct `z_m` values and optional `ruled`.
+            Shell uses `thickness_m` and optional `open_face` (`top`, `bottom`,
+            `front`, `back`, `left`, `right`, or `none`; default `top`).
+            `step-import-3d` requires `step_base64` (validated base64 STEP text,
+            at most 2,000,000 decoded bytes) and optional safe `name`.
+            `assembly-3d` requires `components` (2–12 named components, each
+            with `features` and optional translation/rotation), optional
+            assembly `name`, and optional `mates` (1–24 deterministic
+            constraints between named components). Each mate has `type`
+            (`coincident`, `distance`, or `angle`), `component`, and `target`.
+            `coincident` accepts optional `component_point_m` and
+            `target_point_m` and rejects `axis`, `offset_m`, and `angle_deg`.
+            `distance` requires a nonzero vector `axis` and numeric `offset_m`
+            and rejects `angle_deg`. `angle` requires `axis` (`x`, `y`, or `z`
+            in the target frame) and `angle_deg` in [-360, 360] and rejects
+            component/target points and `offset_m`; it sets the component
+            orientation to the target orientation composed with the rotation
+            about that axis. Self-mates and dependency cycles fail closed.
+            Mates resolve into component placements before the multi-solid
+            compound is built; `faces.json` and geometry metadata record the
+            assembly name, overall bounds and solid count, per-component
+            placement and bounds metadata (`assembly.components`), resolved
+            mate records (`assembly.mates`), and ordered `feature_history`.
+            Feature-tree and assembly inputs are an explicit JSON language, not
+            arbitrary scripts.
+        drawing:
+          type: object
+          additionalProperties: false
+          description: |
+            Optional engineering drawing title-block and sheet settings for
+            all CAD templates, including `wedge-2d`. All fields are optional;
+            blank fields use runner defaults (`AEROFORGE <TEMPLATE>`,
+            `AF-<TEMPLATE>`, revision `A`, material `NOT SPECIFIED`, project
+            `AEROFORGE`, approved_by `NOT APPROVED`, notes `NONE`, sheet size
+            `A3`). `sheet_size` accepts landscape `A0`, `A1`, `A2`, `A3`, or
+            `A4`. Text must be printable ASCII without leading or trailing
+            spaces; unknown fields fail closed.
+          properties:
+            title: { type: string, minLength: 1, maxLength: 80 }
+            drawing_number: { type: string, minLength: 1, maxLength: 32 }
+            revision: { type: string, minLength: 1, maxLength: 8 }
+            material: { type: string, minLength: 1, maxLength: 40 }
+            project: { type: string, minLength: 1, maxLength: 40 }
+            approved_by: { type: string, minLength: 1, maxLength: 40 }
+            notes: { type: string, minLength: 1, maxLength: 80 }
+            sheet_size: { type: string, enum: [A0, A1, A2, A3, A4] }
+        cam:
+          type: object
+          additionalProperties: false
+          description: |
+            Optional per-job CAM settings. For the fixed 2.5-D milling templates,
+            `stock_thickness_mm`, `tool_diameter_mm`, `feed_mm_min`,
+            `plunge_mm_min`, and `spindle_rpm` override the profile/pocket end
+            mill and drill defaults. For `mounting-bracket-3d` and `flange-3d`,
+            `stock_thickness_mm` must equal the template `thickness_m` converted
+            to millimetres. Any template may include a `machine` profile; when
+            present, rendered G-code is checked against its limits. The
+            `general-3d`, `step-import-3d`, and `assembly-3d` templates require
+            `process`, `process_parameters`, and `machine`; processes are
+            `turning` (2-axis lathe profile), `surface_3d` (3-axis heightfield
+            raster finishing), `indexed_4_axis` (indexed 4-axis drilling),
+            `indexed_5_axis` (indexed 5-axis A/C drilling), or
+            `contour_5_axis` (simultaneous 5-axis X/Y/Z/A/C contour path).
+            `process` defaults to `milling_2_5d` on the fixed templates and             may not be combined with advanced processes there. Machine validation
+            checks declared limits against rendered G-code and also reports
+            rapid-clearance, tool-reach, and simultaneous 5-axis rotary-rate
+            checks in `cam-plan.json` (`checks` and `toolpath_checks`). It is a
+            deterministic safety screen, not full collision simulation or
+            machine certification.
+          properties:
+            stock_thickness_mm: { type: number, minimum: 1.0, maximum: 250.0 }
+            tool_diameter_mm: { type: number, minimum: 0.5, maximum: 20.0 }
+            feed_mm_min: { type: number, minimum: 10.0, maximum: 5000.0 }
+            plunge_mm_min: { type: number, minimum: 5.0, maximum: 2000.0 }
+            spindle_rpm: { type: number, minimum: 1000, maximum: 30000 }
+            process:
+              type: string
+              enum: [milling_2_5d, turning, surface_3d, indexed_4_axis, indexed_5_axis, contour_5_axis]
+            process_parameters:
+              type: object
+              description: |
+                Process-specific parameters in millimetres, millimetres per
+                minute, and rpm. Required for advanced processes on the general
+                templates; rejected for `milling_2_5d`. Turning takes a
+                `profile` of `{z_mm, diameter_mm}` points, `stock_diameter_mm`,
+                `feed_mm_per_rev`, `spindle_rpm`, and optional `depth_of_cut_mm`
+                and `finish_allowance_mm`. `surface_3d` takes `surface`
+                (`x_mm`, `y_mm`, rectangular `z_mm` height grid),
+                `tool_diameter_mm`, `stepover_mm`, `spindle_rpm`, `feed_mm_min`,
+                and optional `safe_z_mm`, `direction` (`x` or `y`), and
+                `tool_type` (`end_mill`, `ball_end_mill`, or `bull_end_mill`).
+                `indexed_4_axis` takes `holes` (`angle_deg`, `x_mm`, `y_mm`,
+                `depth_mm`), `spindle_rpm`, `feed_mm_min`, `plunge_mm_min`, and
+                optional `safe_z_mm`. `indexed_5_axis` takes `holes`
+                (`a_deg` in [-180, 180], `c_deg` in [0, 360], `x_mm`, `y_mm`,
+                positive `depth_mm`), `spindle_rpm`, `feed_mm_min`,
+                `plunge_mm_min`, and optional `safe_z_mm`; the machine profile
+                must have `axes: 5` and both `max_a_deg` and `max_c_deg`.
+                `contour_5_axis` takes `path` (2–500 points, each with
+                `x_mm`, `y_mm`, `z_mm`, `a_deg` in [-180, 180], and `c_deg` in
+                [0, 360], without repeated consecutive poses),
+                `tool_diameter_mm`, `spindle_rpm`, `feed_mm_min`, and optional
+                `safe_z_mm` above the highest path Z; the machine profile must
+                have `axes: 5` and both rotary limits. Surface toolpath bounds
+                must match the CAD metadata bounds; indexed and 5-axis contour
+                paths must stay inside the part bounds.
+            machine:
+              type: object
+              additionalProperties: false
+              required: [name, axes, max_travel_mm, max_feed_mm_min, max_spindle_rpm, supports_tool_change]
+              description: |
+                Declarative machine profile used to validate G-code and
+                toolpath limits. Travel limits are symmetric absolute magnitudes
+                around work zero. `min_clearance_mm` sets the required rapid
+                clearance above the part/stock. `max_tool_length_mm` optionally
+                limits cutting reach from the part top. `max_rotary_speed_deg_min`
+                optionally limits simultaneous 5-axis segment rotary rate. This
+                is a deterministic safety screen, not full collision simulation,
+                machine certification, or physical validation.
+              properties:
+                name: { type: string, minLength: 1, maxLength: 64 }
+                axes: { type: integer, minimum: 3, maximum: 5 }
+                max_travel_mm:
+                  type: object
+                  additionalProperties: false
+                  required: [x, y, z]
+                  properties:
+                    x: { type: number, exclusiveMinimum: 0 }
+                    y: { type: number, exclusiveMinimum: 0 }
+                    z: { type: number, exclusiveMinimum: 0 }
+                max_a_deg: { type: number, exclusiveMinimum: 0 }
+                max_c_deg: { type: number, exclusiveMinimum: 0 }
+                max_feed_mm_min: { type: number, exclusiveMinimum: 0 }
+                max_spindle_rpm: { type: number, exclusiveMinimum: 0 }
+                supports_tool_change: { type: boolean }
+                min_clearance_mm:
+                  type: number
+                  exclusiveMinimum: 0
+                  maximum: 1000000
+                  default: 1.0
+                max_tool_length_mm:
+                  description: Optional tool-reach limit; omitted or null disables the check.
+                  oneOf:
+                    - { type: number, exclusiveMinimum: 0, maximum: 1000000 }
+                    - { type: 'null' }
+                max_rotary_speed_deg_min:
+                  description: Optional simultaneous 5-axis rotary-rate limit; omitted or null disables the check.
+                  oneOf:
+                    - { type: number, exclusiveMinimum: 0, maximum: 1000000 }
+                    - { type: 'null' }
     CadIntentRequest:
       type: object
       additionalProperties: false
@@ -297,6 +488,11 @@ components:
         prompt: { type: string, minLength: 1, maxLength: 1000 }
     CadIntentResult:
       type: object
+      description: |
+        Deterministic prompt parse into a validated CAD request. The prompt
+        parser covers the fixed `wedge-2d`, `mounting-bracket-3d`, and
+        `flange-3d` templates; `general-3d`, `step-import-3d`, and `assembly-3d`
+        are submitted as explicit typed requests through the CAD Job panel.
       required: [schema, prompt, request, evidence, defaults, rejected]
       properties:
         schema: { type: string, const: aeroforge.cad-intent.v1 }

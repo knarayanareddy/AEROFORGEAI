@@ -10,7 +10,7 @@ import { readFileSync } from 'node:fs';
 import { renderToStaticMarkup } from 'react-dom/server';
 import CFDAgentPanel from '../components/cfd/CFDAgentPanel';
 import ExportHandoffPanel from '../components/export/ExportHandoffPanel';
-import GeometryEnginePanel from '../components/geometry/GeometryEnginePanel';
+import GeometryEnginePanel, { selectStlArtifact } from '../components/geometry/GeometryEnginePanel';
 import CADAgentPanel from '../components/cad/CADAgentPanel';
 import CADJobPanel from '../components/cad/CADJobPanel';
 import KnowledgeGraphPanel from '../components/knowledge/KnowledgeGraphPanel';
@@ -85,6 +85,7 @@ describe('Export panel', () => {
     expect(text).toContain('SVG sketch');
     expect(text).toContain('Sketch JSON');
     expect(text).toContain('CAD job artifacts');
+    expect(exportSource).toContain('native DIMENSION entities');
     expect(text).not.toContain('llama3.2');
   });
 });
@@ -104,6 +105,15 @@ describe('Geometry panel', () => {
     expect(text).toContain('CAD Studio Sketch');
     expect(text).toContain('CAD Job Geometry');
     expect(text).toContain('manifest-verified');
+  });
+
+  it('selects the real STL artifact name for flange and advanced templates', () => {
+    expect(selectStlArtifact([
+      { name: 'manifest.json' }, { name: 'flange.step' }, { name: 'flange.stl' },
+    ], 'flange-3d')?.name).toBe('flange.stl');
+    expect(selectStlArtifact([{ name: 'model.stl' }, { name: 'model.step' }], 'general-3d')?.name).toBe('model.stl');
+    expect(selectStlArtifact([{ name: 'assembly.stl' }], 'assembly-3d')?.name).toBe('assembly.stl');
+    expect(selectStlArtifact([{ name: 'flange.step' }, { name: 'faces.json' }])).toBeNull();
   });
 });
 
@@ -136,10 +146,14 @@ describe('CAD panel', () => {
     expect(text).toContain('870 K');
   });
 
-  it('embeds the real CAD job panel with both constrained templates', () => {
+  it('embeds the real CAD job panel with all six templates', () => {
     expect(text).toContain('CAD job');
     expect(text).toContain('wedge-2d');
     expect(text).toContain('mounting-bracket-3d');
+    expect(text).toContain('flange-3d');
+    expect(text).toContain('general-3d');
+    expect(text).toContain('step-import-3d');
+    expect(text).toContain('assembly-3d');
     expect(text).not.toContain('no CAD kernel attached');
   });
 });
@@ -152,6 +166,8 @@ describe('CAD job panel', () => {
     expect(html).toContain('data-testid="cad-job-panel"');
     expect(text).toContain('STEP QA waiting for job artifacts');
     expect(text).toContain('Mesh gate waiting for job artifacts');
+    expect(text).toContain('CAM gate waiting for job artifacts');
+    expect(text).toContain('G-code');
     expect(text).toContain('Submit CAD job');
     expect(text).toContain('local dev proxy');
     expect(text).not.toContain('hash verified');

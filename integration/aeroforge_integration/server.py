@@ -34,6 +34,7 @@ from .engines import DEFAULT_ENGINE_REGISTRY
 from .metrics import Metrics
 
 ROOT = Path(__file__).resolve().parents[2]
+MAX_REQUEST_BYTES = 4 * 1024 * 1024
 
 
 class WedgeJob(BaseModel):
@@ -206,6 +207,16 @@ def create_app(*, data_dir: Path | None = None, token: str | None = None, runner
     @app.middleware("http")
     async def observe_requests(request: Request, call_next):
         started = time.monotonic()
+        declared_length = request.headers.get("content-length")
+        if declared_length is not None:
+            try:
+                content_length = int(declared_length)
+            except ValueError:
+                return JSONResponse(status_code=400, content={"detail": "invalid Content-Length header"})
+            if content_length < 0:
+                return JSONResponse(status_code=400, content={"detail": "invalid Content-Length header"})
+            if content_length > MAX_REQUEST_BYTES:
+                return JSONResponse(status_code=413, content={"detail": "request body is too large"})
         response = await call_next(request)
         metrics.inc("aeroforge_requests_total", {"method": request.method, "status": str(response.status_code)})
         metrics.observe("aeroforge_request_latency", time.monotonic() - started)
@@ -399,6 +410,8 @@ def create_app(*, data_dir: Path | None = None, token: str | None = None, runner
         if not idempotency_key or len(idempotency_key) != 64 or any(c not in "0123456789abcdef" for c in idempotency_key):
             raise HTTPException(status_code=400, detail="Idempotency-Key must be a lowercase SHA-256 hex digest of the request body")
         raw = await request.body()
+        if len(raw) > MAX_REQUEST_BYTES:
+            raise HTTPException(status_code=413, detail="request body is too large")
         if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), idempotency_key):
             raise HTTPException(status_code=409, detail="Idempotency-Key does not match this request body")
         if isinstance(body, EngineJobSubmission):
@@ -470,8 +483,9 @@ def create_app(*, data_dir: Path | None = None, token: str | None = None, runner
         if store.get(job_id) is None:
             raise HTTPException(status_code=404, detail="job not found")
         cursor = max(0, last_event_id)
-        if last_event_id_header and last_event_id_header.isdigit():
-            cursor = max(cursor, int(last_event_id_header))
+        header_value = (last_event_id_header or "").strip()
+        if header_value.isdigit() and len(header_value) <= 18:
+            cursor = max(cursor, int(header_value))
         async def stream():
             nonlocal cursor
             while not await request.is_disconnected():
@@ -494,8 +508,8 @@ def create_app(*, data_dir: Path | None = None, token: str | None = None, runner
         job = store.get(job_id)
         if job is None or job["status"] != "succeeded":
             raise HTTPException(status_code=404, detail="job artifact not available")
-        root_dir = Path(str(job["workdir"])).resolve(strict=True)
         try:
+            root_dir = Path(str(job["workdir"])).resolve(strict=True)
             spec = DEFAULT_ENGINE_REGISTRY.require(str(job["engine"]))
             _, resolved = load_publication_artifacts(
                 root_dir,

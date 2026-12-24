@@ -1,0 +1,203 @@
+{
+  "metadata": {
+    "schema_version": "0.2.0",
+    "language": "en",
+    "status": "concept_catalog",
+    "provenance_id": "ORIGINAL-2026-10-CATALOG"
+  },
+  "items": [
+    {
+      "id": "CAP-001",
+      "family": "Light transport",
+      "name": "Global illumination by path tracing",
+      "benefit": "Light exchange between surfaces",
+      "controls": [
+        "Bounce limits",
+        "quality"
+      ],
+      "acceptance": [
+        "An enclosed box converges without an added ambient term."
+      ],
+      "priority": "P0",
+      "status": "proposed_support_unverified",
+      "provenance_id": "ORIGINAL-2026-10-CATALOG"
+    },
+    {
+      "id": "CAP-009",
+      "family": "Sources and photometry",
+      "name": "Area lights with several shapes",
+      "benefit": "Control source extent and highlight shape",
+      "controls": [
+        "Shape",
+        "dimensions",
+        "orientation"
+      ],
+      "acceptance": [
+        "Emitter size changes penumbra while the chosen energy policy is preserved."
+      ],
+      "priority": "P0",
+      "status": "proposed_support_unverified",
+      "provenance_id": "ORIGINAL-2026-10-CATALOG"
+    },
+    {
+      "id": "CAP-017",
+      "family": "Opaque surfaces",
+      "name": "OpenPBR-referenced layered appearance",
+      "benefit": "Provide a coherent authoring model",
+      "controls": [
+        "Base",
+        "coat",
+        "surface layers"
+      ],
+      "acceptance": [
+        "Layer combinations respect the declared energy model."
+      ],
+      "priority": "P0",
+      "status": "proposed_support_unverified",
+      "provenance_id": "ORIGINAL-2026-10-CATALOG"
+    },
+    {
+      "id": "CAP-018",
+      "family": "Opaque surfaces",
+      "name": "Dielectric and conductor Fresnel",
+      "benefit": "Represent angle-dependent reflection",
+      "controls": [
+        "IOR",
+        "conductor response"
+      ],
+      "acceptance": [
+        "Normal and grazing reference cases agree with analytic expectations."
+      ],
+      "priority": "P0",
+      "status": "proposed_support_unverified",
+      "provenance_id": "ORIGINAL-2026-10-CATALOG"
+    },
+    {
+      "id": "CAP-020",
+      "family": "Opaque surfaces",
+      "name": "Orientable anisotropy",
+      "benefit": "Describe brushed and directional finishes",
+      "controls": [
+        "Direction",
+        "strength"
+      ],
+      "acceptance": [
+        "Rotated instances retain their intended material-local direction."
+      ],
+      "priority": "P1",
+      "status": "proposed_support_unverified",
+      "provenance_id": "ORIGINAL-2026-10-CATALOG"
+    },
+    {
+      "id": "CAP-021",
+      "family": "Opaque surfaces",
+      "name": "Independent transparent coating",
+      "benefit": "Represent varnish and clear finishes",
+      "controls": [
+        "Coat roughness",
+        "thickness model"
+      ],
+      "acceptance": [
+        "Coat and substrate remain independently editable."
+      ],
+      "priority": "P1",
+      "status": "proposed_support_unverified",
+      "provenance_id": "ORIGINAL-2026-10-CATALOG"
+    },
+    {
+      "id": "CAP-033",
+      "family": "Detail and geometry",
+      "name": "Physical texture scale",
+      "benefit": "Keep surface features at real dimensions",
+      "controls": [
+        "Scale in mm"
+      ],
+      "acceptance": [
+        "The same finish retains detail size on different bodies."
+      ],
+      "priority": "P0",
+      "status": "proposed_support_unverified",
+      "provenance_id": "ORIGINAL-2026-10-CATALOG"
+    },
+    {
+      "id": "CAP-039",
+      "family": "Detail and geometry",
+      "name": "Localized wear and contamination",
+      "benefit": "Place use-dependent surface changes",
+      "controls": [
+        "Coverage",
+        "scale",
+        "placement"
+      ],
+      "acceptance": [
+        "Wear reveals the intended substrate and avoids unrelated body regions."
+      ],
+      "priority": "P1",
+      "status": "proposed_support_unverified",
+      "provenance_id": "ORIGINAL-2026-10-CATALOG"
+    },
+    {
+      "id": "CAP-040",
+      "family": "Detail and geometry",
+      "name": "Texture filtering and continuity",
+      "benefit": "Avoid shimmer and seams",
+      "controls": [
+        "LOD",
+        "filtering"
+      ],
+      "acceptance": [
+        "Distant texture detail remains temporally stable."
+      ],
+      "priority": "P0",
+      "status": "proposed_support_unverified",
+      "provenance_id": "ORIGINAL-2026-10-CATALOG"
+    },
+    {
+      "id": "CAP-057",
+      "family": "Color and image",
+      "name": "Declared scene-linear color pipeline",
+      "benefit": "Keep radiometric operations consistent",
+      "controls": [
+        "Working space",
+        "texture roles"
+      ],
+      "acceptance": [
+        "Color textures and numeric maps follow different decode paths."
+      ],
+      "priority": "P0",
+      "status": "proposed_support_unverified",
+      "provenance_id": "ORIGINAL-2026-10-CATALOG"
+    },
+    {
+      "id": "CAP-089",
+      "family": "CAD and reproducibility",
+      "name": "Appearance separate from engineering",
+      "benefit": "Preserve design properties when styling",
+      "controls": [
+        "Appearance assignment"
+      ],
+      "acceptance": [
+        "Changing a finish does not change engineering density or mass."
+      ],
+      "priority": "P0",
+      "status": "proposed_support_unverified",
+      "provenance_id": "ORIGINAL-2026-10-CATALOG"
+    },
+    {
+      "id": "CAP-092",
+      "family": "CAD and reproducibility",
+      "name": "Resource seed and version",
+      "benefit": "Make procedural results reproducible",
+      "controls": [
+        "Seed",
+        "resource version"
+      ],
+      "acceptance": [
+        "An offline reopen resolves the same declared dependencies."
+      ],
+      "priority": "P0",
+      "status": "proposed_support_unverified",
+      "provenance_id": "ORIGINAL-2026-10-CATALOG"
+    }
+  ]
+}

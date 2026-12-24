@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { CADStudioPanel } from './CADStudioPanel';
+import { CADStudioPanel, shouldPublishSketchChange } from './CADStudioPanel';
 
 const strip = (html: string) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
 
@@ -23,6 +23,7 @@ describe('CAD Studio panel', () => {
       'cad-studio-block-name',
       'cad-studio-block-create',
       'cad-studio-block-count',
+      'cad-studio-tool-dimension',
       'cad-studio-undo',
       'cad-studio-redo',
       'cad-studio-command',
@@ -52,5 +53,14 @@ describe('CAD Studio panel', () => {
     expect(text).toContain('Blocks');
     expect(text).toContain('Select entities, name a block, and create a reusable definition.');
     expect(text).toContain('DXF export flattens inserts');
+    expect(html).toContain('aria-label="Dimension offset"');
+  });
+
+  it('does not publish the hydration sketch as a change event', () => {
+    const empty = JSON.stringify({ schema: 'aeroforge.cad.sketch.v1', entities: [] });
+    const edited = JSON.stringify({ schema: 'aeroforge.cad.sketch.v1', entities: [{ id: 'ent-1' }] });
+    expect(shouldPublishSketchChange(null, empty)).toBe(false);
+    expect(shouldPublishSketchChange(empty, empty)).toBe(false);
+    expect(shouldPublishSketchChange(empty, edited)).toBe(true);
   });
 });

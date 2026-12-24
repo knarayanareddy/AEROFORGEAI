@@ -86,6 +86,16 @@ test('production build serves CSP headers and runs the worker under them', async
   const savedSketch = await page.evaluate(() => localStorage.getItem('aeroforge.cad.latestSketch.v1'));
   expect(savedSketch ?? '').toContain('"type":"rectangle"');
 
+  // The vendored CADAM/OpenSCAD WASM runs under the production CSP and serves
+  // its runtime from the same origin. This guards the vendor staging and the
+  // 'wasm-unsafe-eval' CSP entry.
+  await expect(page.getByTestId('open-scad-panel')).toBeVisible();
+  await page.getByTestId('open-scad-example-cube').click();
+  await page.getByTestId('open-scad-run').click();
+  await expect(page.getByTestId('open-scad-status')).toContainText('Built 12 triangles', { timeout: 60_000 });
+  await expect(page.getByTestId('open-scad-preview').getByTestId('cad-artifact-viewer-canvas')).toBeVisible();
+  await expect(page.getByTestId('open-scad-error')).toHaveCount(0);
+
   await nav.getByRole('button', { name: /Geometry/ }).click();
   await expect(page.getByTestId('geometry-sketch-preview')).toBeVisible();
   await expect(page.getByTestId('geometry-panel')).toContainText('rectangle');

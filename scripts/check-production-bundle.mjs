@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /* global console, process */
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '..');
@@ -34,6 +34,25 @@ for (const [pattern, label] of [
   [/Export &amp; Handoff|Export & Handoff/i, 'export panel'],
 ]) {
   if (!pattern.test(html)) failures.push(`missing ${label}`);
+}
+
+// The browser 3-D modeller loads the vendored CADAM/OpenSCAD WASM runtime from
+// the same origin. It must be staged next to index.html and must stay intact.
+const vendorFiles = [
+  'vendor/cadam/openscad.js',
+  'vendor/cadam/openscad.wasm',
+  'vendor/cadam/LICENSE',
+  'vendor/cadam/SOURCE-OFFER.txt',
+  'vendor/cadam/ATTRIBUTION.md',
+];
+for (const relative of vendorFiles) {
+  try {
+    const info = await stat(resolve(root, outDir, relative));
+    if (!info.isFile() || info.size === 0) failures.push(`empty or invalid vendored runtime file ${relative}`);
+    if (relative.endsWith('openscad.wasm') && info.size < 5_000_000) failures.push('vendored OpenSCAD WASM is unexpectedly small');
+  } catch {
+    failures.push(`missing vendored runtime file ${relative}`);
+  }
 }
 
 if (failures.length) {

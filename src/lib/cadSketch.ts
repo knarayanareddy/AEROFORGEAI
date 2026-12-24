@@ -1744,85 +1744,295 @@ function dxfNumber(value: number): string {
   return formatNumber(value, 6);
 }
 
+interface DxfHandleAllocator {
+  take(): string;
+  seed(): string;
+}
+
+function dxfHandleAllocator(): DxfHandleAllocator {
+  let next = 0x100;
+  return {
+    take: () => (next++).toString(16).toUpperCase(),
+    seed: () => next.toString(16).toUpperCase(),
+  };
+}
+
+function dxfSanitize(value: string): string {
+  return value.replace(/[\r\n]+/g, ' ');
+}
+
+function dxfLineRecord(
+  handle: string,
+  owner: string,
+  layer: string,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  colorAci?: number,
+): string[] {
+  return [
+    dxfPair(0, 'LINE'),
+    dxfPair(5, handle),
+    dxfPair(330, owner),
+    dxfPair(100, 'AcDbEntity'),
+    dxfPair(8, layer),
+    ...(colorAci === undefined ? [] : [dxfPair(62, colorAci)]),
+    dxfPair(100, 'AcDbLine'),
+    dxfPair(10, dxfNumber(x1)), dxfPair(20, dxfNumber(y1)), dxfPair(30, 0),
+    dxfPair(11, dxfNumber(x2)), dxfPair(21, dxfNumber(y2)), dxfPair(31, 0),
+  ];
+}
+
+function dxfTextRecord(
+  handle: string,
+  owner: string,
+  layer: string,
+  x: number,
+  y: number,
+  height: number,
+  value: string,
+  rotationDeg: number,
+  colorAci?: number,
+): string[] {
+  return [
+    dxfPair(0, 'TEXT'),
+    dxfPair(5, handle),
+    dxfPair(330, owner),
+    dxfPair(100, 'AcDbEntity'),
+    dxfPair(8, layer),
+    ...(colorAci === undefined ? [] : [dxfPair(62, colorAci)]),
+    dxfPair(100, 'AcDbText'),
+    dxfPair(10, dxfNumber(x)), dxfPair(20, dxfNumber(y)), dxfPair(30, 0),
+    dxfPair(40, dxfNumber(height)),
+    dxfPair(1, dxfSanitize(value)),
+    dxfPair(50, dxfNumber(rotationDeg)),
+    dxfPair(7, 'Standard'),
+    dxfPair(100, 'AcDbText'),
+  ];
+}
+
 export function exportSketchDxf(doc: CadSketchDocument): string {
   const bounds = documentBounds(doc) ?? { minX: 0, minY: 0, maxX: 0, maxY: 0 };
   const exportEntities = flattenedEntitiesForExport(doc);
   const layers = new Map(doc.layers.map((layer) => [layer.id, layer]));
-  const layerName = (id: string) => layers.get(id)?.name ?? '0';
-  const out: string[] = [];
-  out.push(dxfPair(0, 'SECTION'), dxfPair(2, 'HEADER'));
-  out.push(dxfPair(9, '$ACADVER'), dxfPair(1, 'AC1015'));
-  out.push(dxfPair(9, '$INSUNITS'), dxfPair(70, 4));
-  out.push(dxfPair(9, '$EXTMIN'), dxfPair(10, dxfNumber(bounds.minX)), dxfPair(20, dxfNumber(bounds.minY)), dxfPair(30, 0));
-  out.push(dxfPair(9, '$EXTMAX'), dxfPair(10, dxfNumber(bounds.maxX)), dxfPair(20, dxfNumber(bounds.maxY)), dxfPair(30, 0));
-  out.push(dxfPair(0, 'ENDSEC'));
-  out.push(dxfPair(0, 'SECTION'), dxfPair(2, 'TABLES'), dxfPair(0, 'TABLE'), dxfPair(2, 'LAYER'), dxfPair(70, doc.layers.length));
-  for (const layer of doc.layers) {
-    out.push(
-      dxfPair(0, 'LAYER'),
-      dxfPair(2, layer.name),
-      dxfPair(70, 0),
-      dxfPair(62, hexToAci(layer.color)),
-      dxfPair(6, 'CONTINUOUS'),
-    );
-  }
-  out.push(dxfPair(0, 'ENDTAB'), dxfPair(0, 'ENDSEC'));
-  out.push(dxfPair(0, 'SECTION'), dxfPair(2, 'ENTITIES'));
+  const layerName = (id: string) => dxfSanitize(layers.get(id)?.name ?? '0');
+  const visibleLayers = doc.layers.filter((layer) => layer.visible);
+  const handles = dxfHandleAllocator();
 
-  for (const layer of doc.layers) {
-    if (!layer.visible) continue;
+  const dimensionBlockNames = new Map<string, string>();
+  let dimensionCounter = 0;
+  for (const layer of visibleLayers) {
+    for (const entity of doc.entities) {
+      if (entity.layer !== layer.id || entity.type !== 'dimension') continue;
+      dimensionCounter += 1;
+      dimensionBlockNames.set(entity.id, `*D${dimensionCounter}`);
+    }
+  }
+
+  const tableHandles = {
+    vport: handles.take(),
+    ltype: handles.take(),
+    layer: handles.take(),
+    style: handles.take(),
+    view: handles.take(),
+    ucs: handles.take(),
+    appid: handles.take(),
+    dimstyle: handles.take(),
+    blockRecord: handles.take(),
+  };
+  const layerRecordHandles = new Map<string, string>();
+  for (const layer of doc.layers) layerRecordHandles.set(layer.id, handles.take());
+  const standardStyleHandle = handles.take();
+  const standardDimStyleHandle = handles.take();
+  const appidAcadHandle = handles.take();
+  const ltypeHandles = ['ByBlock', 'ByLayer', 'Continuous'].map((name) => ({ name, handle: handles.take() }));
+  const vportActiveHandle = handles.take();
+
+  const blockRecordHandles = new Map<string, string>();
+  blockRecordHandles.set('*Model_Space', handles.take());
+  blockRecordHandles.set('*Paper_Space', handles.take());
+  const dimensionBlocks: Array<{ name: string; entity: DimensionEntity; layer: string }> = [];
+  for (const layer of visibleLayers) {
+    for (const entity of doc.entities) {
+      if (entity.layer !== layer.id || entity.type !== 'dimension') continue;
+      const blockName = dimensionBlockNames.get(entity.id) ?? '*D1';
+      blockRecordHandles.set(blockName, handles.take());
+      dimensionBlocks.push({ name: blockName, entity, layer: layerName(entity.layer) });
+    }
+  }
+
+  const tables: string[] = [];
+  const emitTable = (name: string, tableHandle: string, records: string | string[]): void => {
+    const entries = typeof records === 'string' ? [records] : records;
+    tables.push(
+      dxfPair(0, 'TABLE'), dxfPair(2, name), dxfPair(5, tableHandle), dxfPair(330, 0),
+      dxfPair(100, 'AcDbSymbolTable'), dxfPair(70, entries.length),
+      ...entries, dxfPair(0, 'ENDTAB'),
+    );
+  };
+
+  emitTable('VPORT', tableHandles.vport, [
+    dxfPair(0, 'VPORT'), dxfPair(5, vportActiveHandle), dxfPair(330, tableHandles.vport),
+    dxfPair(100, 'AcDbSymbolTableRecord'), dxfPair(100, 'AcDbViewportTableRecord'),
+    dxfPair(2, '*Active'), dxfPair(70, 0),
+    dxfPair(10, 0), dxfPair(20, 0), dxfPair(11, 1), dxfPair(21, 1), dxfPair(12, 0), dxfPair(22, 0),
+    dxfPair(13, 0), dxfPair(23, 0), dxfPair(14, 10), dxfPair(24, 10), dxfPair(15, 10), dxfPair(25, 10),
+    dxfPair(16, 0), dxfPair(26, 0), dxfPair(36, 1), dxfPair(17, 0), dxfPair(27, 0), dxfPair(37, 0),
+    dxfPair(40, 100), dxfPair(41, 1.5), dxfPair(42, 50), dxfPair(43, 0), dxfPair(44, 0),
+    dxfPair(50, 0), dxfPair(51, 0), dxfPair(71, 0), dxfPair(72, 100), dxfPair(73, 1),
+    dxfPair(74, 3), dxfPair(75, 0), dxfPair(76, 0), dxfPair(77, 0), dxfPair(78, 0),
+  ].join(''));
+
+  emitTable('LTYPE', tableHandles.ltype, ltypeHandles.map((entry) => [
+    dxfPair(0, 'LTYPE'), dxfPair(5, entry.handle), dxfPair(330, tableHandles.ltype),
+    dxfPair(100, 'AcDbSymbolTableRecord'), dxfPair(100, 'AcDbLinetypeTableRecord'),
+    dxfPair(2, entry.name), dxfPair(70, 0), dxfPair(3, ''), dxfPair(72, 65), dxfPair(73, 0), dxfPair(40, 0),
+  ].join('')));
+
+  emitTable('LAYER', tableHandles.layer, doc.layers.map((layer) => [
+    dxfPair(0, 'LAYER'), dxfPair(5, layerRecordHandles.get(layer.id) ?? ''),
+    dxfPair(330, tableHandles.layer), dxfPair(100, 'AcDbSymbolTableRecord'),
+    dxfPair(100, 'AcDbLayerTableRecord'), dxfPair(2, dxfSanitize(layer.name)), dxfPair(70, 0),
+    dxfPair(62, layer.visible ? hexToAci(layer.color) : -hexToAci(layer.color)),
+    dxfPair(6, 'Continuous'),
+  ].join('')));
+
+  emitTable('STYLE', tableHandles.style, [
+    dxfPair(0, 'STYLE'), dxfPair(5, standardStyleHandle), dxfPair(330, tableHandles.style),
+    dxfPair(100, 'AcDbSymbolTableRecord'), dxfPair(100, 'AcDbTextStyleTableRecord'),
+    dxfPair(2, 'Standard'), dxfPair(70, 0), dxfPair(40, 0), dxfPair(41, 1), dxfPair(50, 0),
+    dxfPair(71, 0), dxfPair(42, 2.5), dxfPair(3, 'txt'), dxfPair(4, ''),
+  ].join(''));
+  emitTable('VIEW', tableHandles.view, []);
+  emitTable('UCS', tableHandles.ucs, []);
+  emitTable('APPID', tableHandles.appid, [
+    dxfPair(0, 'APPID'), dxfPair(5, appidAcadHandle), dxfPair(330, tableHandles.appid),
+    dxfPair(100, 'AcDbSymbolTableRecord'), dxfPair(100, 'AcDbRegAppTableRecord'),
+    dxfPair(2, 'ACAD'), dxfPair(70, 0),
+  ].join(''));
+  emitTable('DIMSTYLE', tableHandles.dimstyle, [
+    dxfPair(0, 'DIMSTYLE'), dxfPair(105, standardDimStyleHandle), dxfPair(330, tableHandles.dimstyle),
+    dxfPair(100, 'AcDbSymbolTableRecord'), dxfPair(100, 'AcDbDimStyleTableRecord'),
+    dxfPair(2, 'Standard'), dxfPair(70, 0), dxfPair(3, ''), dxfPair(4, ''),
+    dxfPair(40, 1), dxfPair(41, 2.5), dxfPair(42, 0.625), dxfPair(43, 3.75), dxfPair(44, 1.25),
+    dxfPair(45, 0), dxfPair(46, 0), dxfPair(47, 0), dxfPair(48, 0),
+    dxfPair(140, 2.5), dxfPair(141, 2.5), dxfPair(142, 0), dxfPair(143, 1), dxfPair(144, 1),
+    dxfPair(145, 0), dxfPair(146, 1), dxfPair(147, 0.625), dxfPair(148, 0),
+    dxfPair(71, 0), dxfPair(72, 0), dxfPair(73, 0), dxfPair(74, 0), dxfPair(75, 0), dxfPair(76, 0),
+    dxfPair(77, 1), dxfPair(78, 8), dxfPair(79, 3), dxfPair(170, 0), dxfPair(171, 3), dxfPair(172, 1),
+    dxfPair(173, 0), dxfPair(174, 0), dxfPair(175, 0), dxfPair(176, 0), dxfPair(177, 0), dxfPair(178, 0),
+    dxfPair(179, 2), dxfPair(271, 2), dxfPair(272, 2), dxfPair(273, 2), dxfPair(274, 3),
+    dxfPair(275, 0), dxfPair(276, 0), dxfPair(277, 2), dxfPair(278, 44), dxfPair(279, 0),
+    dxfPair(280, 0), dxfPair(281, 0), dxfPair(282, 0), dxfPair(283, 0), dxfPair(284, 8),
+    dxfPair(285, 0), dxfPair(286, 0), dxfPair(288, 0), dxfPair(289, 3), dxfPair(371, -2), dxfPair(372, -2),
+  ].join(''));
+  emitTable('BLOCK_RECORD', tableHandles.blockRecord, [...blockRecordHandles.entries()].map(([name, handle]) => [
+    dxfPair(0, 'BLOCK_RECORD'), dxfPair(5, handle), dxfPair(330, tableHandles.blockRecord),
+    dxfPair(100, 'AcDbSymbolTableRecord'), dxfPair(100, 'AcDbBlockTableRecord'), dxfPair(2, name),
+  ].join('')));
+
+  const blocks: string[] = [];
+  const emitBlockShell = (
+    name: string,
+    flag: number,
+    blockRecordHandle: string,
+    body: string[] = [],
+    headerLayer = '0',
+  ): void => {
+    const blockHandle = handles.take();
+    const endHandle = handles.take();
+    blocks.push(
+      dxfPair(0, 'BLOCK'), dxfPair(5, blockHandle), dxfPair(330, blockRecordHandle),
+      dxfPair(100, 'AcDbEntity'), dxfPair(8, headerLayer), dxfPair(100, 'AcDbBlockBegin'),
+      dxfPair(2, name), dxfPair(70, flag), dxfPair(10, 0), dxfPair(20, 0), dxfPair(30, 0),
+      dxfPair(3, name), dxfPair(1, ''),
+      ...body,
+      dxfPair(0, 'ENDBLK'), dxfPair(5, endHandle), dxfPair(330, blockRecordHandle),
+      dxfPair(100, 'AcDbEntity'), dxfPair(8, headerLayer), dxfPair(100, 'AcDbBlockEnd'),
+    );
+  };
+
+  emitBlockShell('*Model_Space', 0, blockRecordHandles.get('*Model_Space') ?? '');
+  emitBlockShell('*Paper_Space', 0, blockRecordHandles.get('*Paper_Space') ?? '');
+  for (const item of dimensionBlocks) {
+    const blockRecordHandle = blockRecordHandles.get(item.name) ?? '';
+    const entity = item.entity;
+    const geometry = dimensionGeometry(entity);
+    const label = entity.label ?? `${formatNumber(Math.hypot(entity.end.x - entity.start.x, entity.end.y - entity.start.y), 2)} mm`;
+    const colorAci = entity.color ? hexToAci(entity.color) : undefined;
+    const body: string[] = [
+      ...dxfLineRecord(handles.take(), blockRecordHandle, item.layer,
+        geometry.offsetStart.x, geometry.offsetStart.y, geometry.offsetEnd.x, geometry.offsetEnd.y, colorAci),
+      ...dxfLineRecord(handles.take(), blockRecordHandle, item.layer,
+        entity.start.x, entity.start.y, geometry.offsetStart.x, geometry.offsetStart.y, colorAci),
+      ...dxfLineRecord(handles.take(), blockRecordHandle, item.layer,
+        entity.end.x, entity.end.y, geometry.offsetEnd.x, geometry.offsetEnd.y, colorAci),
+      ...dxfTextRecord(handles.take(), blockRecordHandle, item.layer,
+        geometry.labelPoint.x, geometry.labelPoint.y,
+        Math.max(2.5, Math.abs(entity.offset) * 0.12), label, 0, colorAci),
+    ];
+    emitBlockShell(item.name, 1, blockRecordHandle, body, '0');
+  }
+
+  const entitySection: string[] = [];
+  const modelSpaceOwner = blockRecordHandles.get('*Model_Space') ?? '';
+  const entityHeader = (
+    type: string,
+    handle: string,
+    layer: string,
+    colorAci?: number,
+    subclass?: string,
+  ): string[] => [
+    dxfPair(0, type), dxfPair(5, handle), dxfPair(330, modelSpaceOwner),
+    dxfPair(100, 'AcDbEntity'), dxfPair(8, layer),
+    ...(colorAci === undefined ? [] : [dxfPair(62, colorAci)]),
+    ...(subclass === undefined ? [] : [dxfPair(100, subclass)]),
+  ];
+
+  for (const layer of visibleLayers) {
     const entities = exportEntities.filter((entity) => entity.layer === layer.id);
     for (const entity of entities) {
-      if (entity.type === 'insert') continue;
-      const base = [dxfPair(0, ''), dxfPair(8, layerName(entity.layer))];
-      if (entity.color) base.push(dxfPair(62, hexToAci(entity.color)));
+      const layerNameValue = layerName(entity.layer);
+      const colorAci = entity.color ? hexToAci(entity.color) : undefined;
+      const handle = handles.take();
       switch (entity.type) {
         case 'line':
-          out.push(
-            dxfPair(0, 'LINE'), ...base.slice(1),
-            dxfPair(10, dxfNumber(entity.p1.x)), dxfPair(20, dxfNumber(entity.p1.y)), dxfPair(30, 0),
-            dxfPair(11, dxfNumber(entity.p2.x)), dxfPair(21, dxfNumber(entity.p2.y)), dxfPair(31, 0),
-          );
+          entitySection.push(...dxfLineRecord(handle, modelSpaceOwner, layerNameValue,
+            entity.p1.x, entity.p1.y, entity.p2.x, entity.p2.y, colorAci));
           break;
         case 'polyline':
-          out.push(
-            dxfPair(0, 'LWPOLYLINE'), ...base.slice(1),
-            dxfPair(90, entity.points.length),
-            dxfPair(70, entity.closed ? 1 : 0),
-          );
-          for (const point of entity.points) out.push(dxfPair(10, dxfNumber(point.x)), dxfPair(20, dxfNumber(point.y)));
+          entitySection.push(...entityHeader('LWPOLYLINE', handle, layerNameValue, colorAci, 'AcDbPolyline'));
+          entitySection.push(dxfPair(90, entity.points.length), dxfPair(70, entity.closed ? 1 : 0));
+          for (const point of entity.points) entitySection.push(dxfPair(10, dxfNumber(point.x)), dxfPair(20, dxfNumber(point.y)));
           break;
-        case 'rectangle':
-          out.push(
-            dxfPair(0, 'LWPOLYLINE'), ...base.slice(1),
-            dxfPair(90, 4),
-            dxfPair(70, 1),
-          );
-          for (const point of rectangleCorners(entity)) out.push(dxfPair(10, dxfNumber(point.x)), dxfPair(20, dxfNumber(point.y)));
+        case 'rectangle': {
+          const corners = rectangleCorners(entity);
+          entitySection.push(...entityHeader('LWPOLYLINE', handle, layerNameValue, colorAci, 'AcDbPolyline'));
+          entitySection.push(dxfPair(90, corners.length), dxfPair(70, 1));
+          for (const point of corners) entitySection.push(dxfPair(10, dxfNumber(point.x)), dxfPair(20, dxfNumber(point.y)));
           break;
+        }
         case 'circle':
-          out.push(
-            dxfPair(0, 'CIRCLE'), ...base.slice(1),
+          entitySection.push(...entityHeader('CIRCLE', handle, layerNameValue, colorAci, 'AcDbCircle'));
+          entitySection.push(
             dxfPair(10, dxfNumber(entity.center.x)), dxfPair(20, dxfNumber(entity.center.y)), dxfPair(30, 0),
             dxfPair(40, dxfNumber(entity.radius)),
           );
           break;
         case 'arc':
-          out.push(
-            dxfPair(0, 'ARC'), ...base.slice(1),
-            dxfPair(10, dxfNumber(entity.center.x)), dxfPair(20, dxfNumber(entity.center.y)), dxfPair(30, 0),
-            dxfPair(40, dxfNumber(entity.radius)),
-            dxfPair(50, dxfNumber(entity.startAngleDeg)),
-            dxfPair(51, dxfNumber(entity.endAngleDeg)),
-          );
+          entitySection.push(...entityHeader('ARC', handle, layerNameValue, colorAci, 'AcDbCircle'));
+          entitySection.push(dxfPair(10, dxfNumber(entity.center.x)), dxfPair(20, dxfNumber(entity.center.y)), dxfPair(30, 0));
+          entitySection.push(dxfPair(40, dxfNumber(entity.radius)), dxfPair(100, 'AcDbArc'));
+          entitySection.push(dxfPair(50, dxfNumber(entity.startAngleDeg)), dxfPair(51, dxfNumber(entity.endAngleDeg)));
           break;
         case 'ellipse': {
           const major = Math.max(entity.radiusX, entity.radiusY);
           const minor = Math.min(entity.radiusX, entity.radiusY);
           const angleDeg = (entity.rotationDeg ?? 0) + (entity.radiusY > entity.radiusX ? 90 : 0);
           const angle = (angleDeg * Math.PI) / 180;
-          out.push(
-            dxfPair(0, 'ELLIPSE'), ...base.slice(1),
+          entitySection.push(...entityHeader('ELLIPSE', handle, layerNameValue, colorAci, 'AcDbEllipse'));
+          entitySection.push(
             dxfPair(10, dxfNumber(entity.center.x)), dxfPair(20, dxfNumber(entity.center.y)), dxfPair(30, 0),
             dxfPair(11, dxfNumber(major * Math.cos(angle))), dxfPair(21, dxfNumber(major * Math.sin(angle))), dxfPair(31, 0),
             dxfPair(40, dxfNumber(minor / major)),
@@ -1837,9 +2047,8 @@ export function exportSketchDxf(doc: CadSketchDocument): string {
           for (let index = 0; index <= degree; index += 1) knots.push(0);
           for (let index = 0; index < control.length - degree - 1; index += 1) knots.push(index + 1);
           for (let index = 0; index <= degree; index += 1) knots.push(control.length - degree);
-          out.push(
-            dxfPair(0, 'SPLINE'), ...base.slice(1),
-            dxfPair(100, 'AcDbSpline'),
+          entitySection.push(...entityHeader('SPLINE', handle, layerNameValue, colorAci, 'AcDbSpline'));
+          entitySection.push(
             dxfPair(210, 0), dxfPair(220, 0), dxfPair(230, 1),
             dxfPair(70, (entity.closed ? 1 : 0) | 8),
             dxfPair(71, degree),
@@ -1847,40 +2056,70 @@ export function exportSketchDxf(doc: CadSketchDocument): string {
             dxfPair(73, control.length),
             dxfPair(74, 0),
           );
-          for (const knot of knots) out.push(dxfPair(40, dxfNumber(knot)));
+          for (const knot of knots) entitySection.push(dxfPair(40, dxfNumber(knot)));
           for (const point of control) {
-            out.push(dxfPair(10, dxfNumber(point.x)), dxfPair(20, dxfNumber(point.y)), dxfPair(30, 0));
+            entitySection.push(dxfPair(10, dxfNumber(point.x)), dxfPair(20, dxfNumber(point.y)), dxfPair(30, 0));
           }
           break;
         }
         case 'text':
-          out.push(
-            dxfPair(0, 'TEXT'), ...base.slice(1),
-            dxfPair(10, dxfNumber(entity.position.x)), dxfPair(20, dxfNumber(entity.position.y)), dxfPair(30, 0),
-            dxfPair(40, dxfNumber(entity.height)),
-            dxfPair(1, entity.value.replace(/[\r\n]+/g, ' ')),
-            dxfPair(50, dxfNumber(entity.rotationDeg ?? 0)),
-          );
+          entitySection.push(...dxfTextRecord(handle, modelSpaceOwner, layerNameValue,
+            entity.position.x, entity.position.y, entity.height, entity.value,
+            entity.rotationDeg ?? 0, colorAci));
           break;
         case 'dimension': {
           const geometry = dimensionGeometry(entity);
-          const label = entity.label ?? `${formatNumber(Math.hypot(entity.end.x - entity.start.x, entity.end.y - entity.start.y), 2)} mm`;
-          out.push(
-            dxfPair(0, 'LINE'), ...base.slice(1),
+          const label = entity.label ?? '<>';
+          const angleDeg = (Math.atan2(entity.end.y - entity.start.y, entity.end.x - entity.start.x) * 180) / Math.PI;
+          entitySection.push(...entityHeader('DIMENSION', handle, layerNameValue, colorAci, 'AcDbDimension'));
+          entitySection.push(
+            dxfPair(2, dimensionBlockNames.get(entity.id) ?? '*D1'),
+            dxfPair(3, 'Standard'),
             dxfPair(10, dxfNumber(geometry.offsetStart.x)), dxfPair(20, dxfNumber(geometry.offsetStart.y)), dxfPair(30, 0),
-            dxfPair(11, dxfNumber(geometry.offsetEnd.x)), dxfPair(21, dxfNumber(geometry.offsetEnd.y)), dxfPair(31, 0),
-            dxfPair(0, 'TEXT'), ...base.slice(1),
-            dxfPair(10, dxfNumber(geometry.labelPoint.x)), dxfPair(20, dxfNumber(geometry.labelPoint.y)), dxfPair(30, 0),
-            dxfPair(40, dxfNumber(Math.max(2.5, Math.abs(entity.offset) * 0.12))),
-            dxfPair(1, label),
-            dxfPair(50, 0),
+            dxfPair(11, dxfNumber(geometry.labelPoint.x)), dxfPair(21, dxfNumber(geometry.labelPoint.y)), dxfPair(31, 0),
+            dxfPair(70, 33),
+            dxfPair(71, 5),
+            dxfPair(1, dxfSanitize(label)),
+            dxfPair(100, 'AcDbAlignedDimension'),
+            dxfPair(13, dxfNumber(entity.start.x)), dxfPair(23, dxfNumber(entity.start.y)), dxfPair(33, 0),
+            dxfPair(14, dxfNumber(entity.end.x)), dxfPair(24, dxfNumber(entity.end.y)), dxfPair(34, 0),
+            dxfPair(50, dxfNumber(angleDeg)),
+            dxfPair(100, 'AcDbRotatedDimension'),
           );
           break;
         }
       }
     }
   }
-  out.push(dxfPair(0, 'ENDSEC'), dxfPair(0, 'EOF'));
+
+  const rootDictionaryHandle = handles.take();
+  const groupDictionaryHandle = handles.take();
+  const objects: string[] = [
+    dxfPair(0, 'SECTION'), dxfPair(2, 'OBJECTS'),
+    dxfPair(0, 'DICTIONARY'), dxfPair(5, rootDictionaryHandle), dxfPair(330, 0),
+    dxfPair(100, 'AcDbDictionary'), dxfPair(281, 1),
+    dxfPair(3, 'ACAD_GROUP'), dxfPair(350, groupDictionaryHandle),
+    dxfPair(0, 'DICTIONARY'), dxfPair(5, groupDictionaryHandle), dxfPair(330, rootDictionaryHandle),
+    dxfPair(100, 'AcDbDictionary'), dxfPair(281, 1),
+    dxfPair(0, 'ENDSEC'),
+  ];
+
+  const out: string[] = [];
+  out.push(dxfPair(0, 'SECTION'), dxfPair(2, 'HEADER'));
+  out.push(dxfPair(9, '$ACADVER'), dxfPair(1, 'AC1015'));
+  out.push(dxfPair(9, '$DWGCODEPAGE'), dxfPair(3, 'ANSI_1252'));
+  out.push(dxfPair(9, '$INSUNITS'), dxfPair(70, 4));
+  out.push(dxfPair(9, '$MEASUREMENT'), dxfPair(70, 1));
+  out.push(dxfPair(9, '$EXTMIN'), dxfPair(10, dxfNumber(bounds.minX)), dxfPair(20, dxfNumber(bounds.minY)), dxfPair(30, 0));
+  out.push(dxfPair(9, '$EXTMAX'), dxfPair(10, dxfNumber(bounds.maxX)), dxfPair(20, dxfNumber(bounds.maxY)), dxfPair(30, 0));
+  out.push(dxfPair(9, '$HANDSEED'), dxfPair(5, handles.seed()));
+  out.push(dxfPair(0, 'ENDSEC'));
+  out.push(dxfPair(0, 'SECTION'), dxfPair(2, 'CLASSES'), dxfPair(0, 'ENDSEC'));
+  out.push(dxfPair(0, 'SECTION'), dxfPair(2, 'TABLES'), ...tables, dxfPair(0, 'ENDSEC'));
+  out.push(dxfPair(0, 'SECTION'), dxfPair(2, 'BLOCKS'), ...blocks, dxfPair(0, 'ENDSEC'));
+  out.push(dxfPair(0, 'SECTION'), dxfPair(2, 'ENTITIES'), ...entitySection, dxfPair(0, 'ENDSEC'));
+  out.push(...objects);
+  out.push(dxfPair(0, 'EOF'));
   return out.join('');
 }
 
@@ -1892,10 +2131,15 @@ interface DxfPair {
 function parseDxfPairs(text: string): DxfPair[] {
   const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
   if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  if (lines.length % 2 !== 0) {
+    throw new Error(`Invalid DXF: group code at line ${lines.length} has no value.`);
+  }
   const pairs: DxfPair[] = [];
   for (let index = 0; index + 1 < lines.length; index += 2) {
-    const code = Number.parseInt(lines[index].trim(), 10);
-    if (!Number.isFinite(code)) throw new Error(`Invalid DXF group code at line ${index + 1}.`);
+    const rawCode = lines[index].trim();
+    if (!/^[+-]?\d+$/.test(rawCode)) throw new Error(`Invalid DXF group code at line ${index + 1}.`);
+    const code = Number.parseInt(rawCode, 10);
+    if (!Number.isInteger(code)) throw new Error(`Invalid DXF group code at line ${index + 1}.`);
     pairs.push({ code, value: lines[index + 1] });
   }
   return pairs;
@@ -1917,26 +2161,152 @@ function stringValue(pairs: DxfPair[], code: number, fallback = ''): string {
   return found ? found.value : fallback;
 }
 
-function collectDxfEntities(dxf: string): { layerColors: Map<string, string>; rawEntities: DxfPair[][]; hasEntities: boolean } {
+interface ImportedDxfLayer {
+  name: string;
+  color: string;
+  visible: boolean;
+}
+
+function dxfUnitScale(insUnits: number | null): number {
+  if (insUnits === null || insUnits === 0 || insUnits === 4) return 1;
+  switch (insUnits) {
+    case 1:
+      return 25.4;
+    case 2:
+      return 304.8;
+    case 5:
+      return 10;
+    case 6:
+      return 1000;
+    default:
+      throw new Error(
+        `Unsupported DXF $INSUNITS value ${insUnits}. Supported units are unitless, inches, feet, millimetres, centimetres, and metres.`,
+      );
+  }
+}
+
+function parseDxfBulgeValue(value: string): number {
+  if (!value.trim()) throw new Error('Invalid DXF: polyline bulge value is empty.');
+  const bulge = Number(value.trim());
+  if (!Number.isFinite(bulge)) throw new Error('Invalid DXF: polyline bulge value must be finite.');
+  return bulge;
+}
+
+function bulgedPolylineEntities(
+  doc: CadSketchDocument,
+  layer: string,
+  color: string | undefined,
+  vertices: Array<{ x: number; y: number; bulge: number }>,
+  closed: boolean,
+  unitScale: number,
+  kind: 'LWPOLYLINE' | 'POLYLINE',
+): SketchEntity[] | null {
+  if (!vertices.some((vertex) => Math.abs(vertex.bulge) > 1e-12)) return null;
+  const scaledVertices = vertices.map((vertex) => ({
+    x: vertex.x * unitScale,
+    y: vertex.y * unitScale,
+    bulge: vertex.bulge,
+  }));
+  const segmentPairs: Array<[
+    { x: number; y: number; bulge: number },
+    { x: number; y: number; bulge: number },
+  ]> = [];
+  for (let vertexIndex = 0; vertexIndex + 1 < scaledVertices.length; vertexIndex += 1) {
+    segmentPairs.push([scaledVertices[vertexIndex], scaledVertices[vertexIndex + 1]]);
+  }
+  if (closed) segmentPairs.push([scaledVertices[scaledVertices.length - 1], scaledVertices[0]]);
+  const generated: SketchEntity[] = [];
+  for (const [from, to] of segmentPairs) {
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const chord = Math.hypot(dx, dy);
+    if (Math.abs(from.bulge) <= 1e-12) {
+      if (chord <= 1e-12) continue;
+      generated.push({
+        id: nextEntityId(doc),
+        type: 'line',
+        layer,
+        ...(color ? { color } : {}),
+        p1: { x: from.x, y: from.y },
+        p2: { x: to.x, y: to.y },
+      });
+      continue;
+    }
+    if (chord <= 1e-12) {
+      throw new Error(`Invalid DXF: ${kind} bulged segment has zero length.`);
+    }
+    const bulge = from.bulge;
+    const radius = (chord * (1 + bulge * bulge)) / (4 * Math.abs(bulge));
+    const midX = (from.x + to.x) / 2;
+    const midY = (from.y + to.y) / 2;
+    const leftX = -dy / chord;
+    const leftY = dx / chord;
+    const offset = (chord * (1 - bulge * bulge)) / (4 * bulge);
+    const center = { x: midX + leftX * offset, y: midY + leftY * offset };
+    if (
+      !Number.isFinite(radius) ||
+      !Number.isFinite(center.x) ||
+      !Number.isFinite(center.y)
+    ) {
+      throw new Error(`Invalid DXF: ${kind} bulge produces non-finite arc geometry.`);
+    }
+    const fromAngle = normalizeAngleDeg((Math.atan2(from.y - center.y, from.x - center.x) * 180) / Math.PI);
+    const toAngle = normalizeAngleDeg((Math.atan2(to.y - center.y, to.x - center.x) * 180) / Math.PI);
+    generated.push({
+      id: nextEntityId(doc),
+      type: 'arc',
+      layer,
+      ...(color ? { color } : {}),
+      center,
+      radius,
+      startAngleDeg: bulge > 0 ? fromAngle : toAngle,
+      endAngleDeg: bulge > 0 ? toAngle : fromAngle,
+    });
+  }
+  return generated;
+}
+
+function collectDxfEntities(dxf: string): { layerInfo: Map<string, ImportedDxfLayer>; rawEntities: DxfPair[][]; hasEntities: boolean; unitScale: number } {
   const pairs = parseDxfPairs(dxf);
-  const layerColors = new Map<string, string>();
+  const layerInfo = new Map<string, ImportedDxfLayer>();
   const rawEntities: DxfPair[][] = [];
   let section = '';
   let inLayerTable = false;
   let hasEntities = false;
+  let insUnits: number | null = null;
+  let headerVariable: string | null = null;
   let index = 0;
   while (index < pairs.length) {
     const pair = pairs[index];
     if (pair.code === 0 && pair.value.trim() === 'SECTION') {
       const next = pairs[index + 1];
-      section = next && next.code === 2 ? next.value.trim().toUpperCase() : '';
+      if (!next || next.code !== 2) throw new Error('Invalid DXF: SECTION is missing its group code 2 name.');
+      section = next.value.trim().toUpperCase();
       if (section === 'ENTITIES') hasEntities = true;
+      headerVariable = null;
       index += 2;
       continue;
     }
     if (pair.code === 0 && pair.value.trim() === 'ENDSEC') {
       section = '';
       inLayerTable = false;
+      headerVariable = null;
+      index += 1;
+      continue;
+    }
+    if (section === 'HEADER') {
+      if (pair.code === 9) {
+        headerVariable = pair.value.trim().toUpperCase();
+      } else if (headerVariable === '$INSUNITS' && pair.code === 70) {
+        const rawUnits = pair.value.trim();
+        if (!rawUnits) throw new Error('Invalid DXF: $INSUNITS value is empty.');
+        const parsedUnits = Number(rawUnits);
+        if (!Number.isFinite(parsedUnits) || !Number.isInteger(parsedUnits)) {
+          throw new Error(`Invalid DXF: $INSUNITS value ${rawUnits} must be a whole number.`);
+        }
+        insUnits = parsedUnits;
+        headerVariable = null;
+      }
       index += 1;
       continue;
     }
@@ -1954,7 +2324,15 @@ function collectDxfEntities(dxf: string): { layerColors: Map<string, string>; ra
         index += 1;
       }
       const name = stringValue(record, 2).trim();
-      if (name) layerColors.set(name, aciToHex(numberValue(record, 62, 7)));
+      if (name) {
+        const rawColor = numberValue(record, 62, 7);
+        const flags = Math.abs(Math.trunc(numberValue(record, 70, 0)));
+        layerInfo.set(name.toLowerCase(), {
+          name,
+          color: aciToHex(rawColor),
+          visible: rawColor >= 0 && (flags & 1) === 0,
+        });
+      }
       continue;
     }
     if (section === 'ENTITIES' && pair.code === 0) {
@@ -1974,36 +2352,39 @@ function collectDxfEntities(dxf: string): { layerColors: Map<string, string>; ra
     }
     index += 1;
   }
-  return { layerColors, rawEntities, hasEntities };
+  return { layerInfo, rawEntities, hasEntities, unitScale: dxfUnitScale(insUnits) };
 }
 
 export function importSketchDxf(dxf: string): CadSketchDocument {
   if (typeof dxf !== 'string' || !dxf.trim()) throw new Error('DXF content is empty.');
-  const { layerColors, rawEntities, hasEntities } = collectDxfEntities(dxf);
+  const { layerInfo, rawEntities, hasEntities, unitScale } = collectDxfEntities(dxf);
   if (!hasEntities) throw new Error('DXF file has no ENTITIES section.');
 
   const doc = createSketchDocument('Imported DXF');
   doc.layers = [defaultLayer()];
   const layerIdByName = new Map<string, string>([['0', 'layer-0']]);
-  for (const [name, color] of layerColors) {
+  for (const info of layerInfo.values()) {
+    const name = info.name;
     if (name.toLowerCase() === '0') {
-      doc.layers[0].color = color;
+      doc.layers[0].color = info.color;
+      doc.layers[0].visible = info.visible;
       continue;
     }
     const layer: SketchLayer = {
       id: nextLayerId(doc),
       name,
-      color,
-      visible: true,
+      color: info.color,
+      visible: info.visible,
       locked: false,
     };
     doc.layers.push(layer);
-    layerIdByName.set(name, layer.id);
+    layerIdByName.set(name.toLowerCase(), layer.id);
   }
 
   const resolveImportedLayer = (name: string): string => {
     const trimmed = name.trim() || '0';
-    const existing = layerIdByName.get(trimmed);
+    const key = trimmed.toLowerCase();
+    const existing = layerIdByName.get(key);
     if (existing) return existing;
     const layer: SketchLayer = {
       id: nextLayerId(doc),
@@ -2013,24 +2394,75 @@ export function importSketchDxf(dxf: string): CadSketchDocument {
       locked: false,
     };
     doc.layers.push(layer);
-    layerIdByName.set(trimmed, layer.id);
+    layerIdByName.set(key, layer.id);
     return layer.id;
   };
 
-  for (const record of rawEntities) {
+  for (let recordIndex = 0; recordIndex < rawEntities.length; recordIndex += 1) {
+    const record = rawEntities[recordIndex];
     const type = record[0].value.trim().toUpperCase();
     const data = record.slice(1);
     const layer = resolveImportedLayer(stringValue(data, 8, '0'));
     const color = data.some((pair) => pair.code === 62) ? aciToHex(numberValue(data, 62, 7)) : undefined;
     let entity: SketchEntity | null = null;
+    if (type === 'POLYLINE') {
+      const vertices: Array<{ x: number; y: number; bulge: number }> = [];
+      let cursor = recordIndex + 1;
+      while (cursor < rawEntities.length) {
+        const nextType = rawEntities[cursor][0].value.trim().toUpperCase();
+        if (nextType === 'VERTEX') {
+          const vertexData = rawEntities[cursor].slice(1);
+          const x = numberValue(vertexData, 10, Number.NaN);
+          const y = numberValue(vertexData, 20, Number.NaN);
+          if (Number.isFinite(x) && Number.isFinite(y)) {
+            const bulgePair = vertexData.find((pair) => pair.code === 42);
+            const bulge = bulgePair ? parseDxfBulgeValue(bulgePair.value) : 0;
+            vertices.push({ x, y, bulge });
+          }
+          cursor += 1;
+          continue;
+        }
+        if (nextType === 'SEQEND') cursor += 1;
+        break;
+      }
+      recordIndex = cursor - 1;
+      if (vertices.length >= 2) {
+        const flags = data.filter((pair) => pair.code === 70).map((pair) => Number(pair.value.trim()));
+        const closed = flags.some((flag) => Number.isFinite(flag) && (Math.abs(flag) & 1) === 1);
+        const bulged = bulgedPolylineEntities(
+          doc,
+          layer,
+          color,
+          vertices,
+          closed,
+          unitScale,
+          'POLYLINE',
+        );
+        if (bulged) {
+          doc.entities.push(...bulged);
+          continue;
+        }
+        entity = {
+          id: nextEntityId(doc),
+          type: 'polyline',
+          layer,
+          ...(color ? { color } : {}),
+          points: vertices.map((vertex) => ({ x: vertex.x * unitScale, y: vertex.y * unitScale })),
+          closed,
+        };
+      }
+      if (entity) doc.entities.push(entity);
+      continue;
+    }
+    if (type === 'VERTEX' || type === 'SEQEND') continue;
     if (type === 'LINE') {
       entity = {
         id: nextEntityId(doc),
         type: 'line',
         layer,
         ...(color ? { color } : {}),
-        p1: { x: numberValue(data, 10, 0), y: numberValue(data, 20, 0) },
-        p2: { x: numberValue(data, 11, 0), y: numberValue(data, 21, 0) },
+        p1: { x: numberValue(data, 10, 0) * unitScale, y: numberValue(data, 20, 0) * unitScale },
+        p2: { x: numberValue(data, 11, 0) * unitScale, y: numberValue(data, 21, 0) * unitScale },
       };
     } else if (type === 'CIRCLE') {
       entity = {
@@ -2038,8 +2470,8 @@ export function importSketchDxf(dxf: string): CadSketchDocument {
         type: 'circle',
         layer,
         ...(color ? { color } : {}),
-        center: { x: numberValue(data, 10, 0), y: numberValue(data, 20, 0) },
-        radius: numberValue(data, 40, 1),
+        center: { x: numberValue(data, 10, 0) * unitScale, y: numberValue(data, 20, 0) * unitScale },
+        radius: numberValue(data, 40, 1) * unitScale,
       };
     } else if (type === 'ARC') {
       entity = {
@@ -2047,30 +2479,61 @@ export function importSketchDxf(dxf: string): CadSketchDocument {
         type: 'arc',
         layer,
         ...(color ? { color } : {}),
-        center: { x: numberValue(data, 10, 0), y: numberValue(data, 20, 0) },
-        radius: numberValue(data, 40, 1),
+        center: { x: numberValue(data, 10, 0) * unitScale, y: numberValue(data, 20, 0) * unitScale },
+        radius: numberValue(data, 40, 1) * unitScale,
         startAngleDeg: numberValue(data, 50, 0),
         endAngleDeg: numberValue(data, 51, 90),
       };
-    } else if (type === 'LWPOLYLINE' || type === 'POLYLINE') {
-      const xs = data.filter((pair) => pair.code === 10).map((pair) => Number(pair.value.trim()));
-      const ys = data.filter((pair) => pair.code === 20).map((pair) => Number(pair.value.trim()));
-      const count = Math.min(xs.length, ys.length);
-      const points: Point[] = [];
-      for (let index = 0; index < count; index += 1) {
-        if (Number.isFinite(xs[index]) && Number.isFinite(ys[index])) {
-          points.push({ x: xs[index], y: ys[index] });
+    } else if (type === 'LWPOLYLINE') {
+      const vertices: Array<{ x: number; y: number; bulge: number }> = [];
+      let current: { x: number | null; y: number | null; bulge: number } | null = null;
+      const finishVertex = (): void => {
+        if (!current) return;
+        if (current.x === null || current.y === null) {
+          throw new Error('Invalid DXF: LWPOLYLINE vertex is missing an x or y coordinate.');
+        }
+        vertices.push({ x: current.x, y: current.y, bulge: current.bulge });
+        current = null;
+      };
+      for (const pair of data) {
+        if (pair.code === 10) {
+          finishVertex();
+          const x = numberValue([pair], 10);
+          current = { x, y: null, bulge: 0 };
+        } else if (pair.code === 20) {
+          if (!current) throw new Error('Invalid DXF: LWPOLYLINE y coordinate appears before an x coordinate.');
+          current.y = numberValue([pair], 20);
+        } else if (pair.code === 42) {
+          if (!current) throw new Error('Invalid DXF: LWPOLYLINE bulge appears before a vertex.');
+          current.bulge = parseDxfBulgeValue(pair.value);
         }
       }
-      if (points.length >= 2) {
+      finishVertex();
+      if (vertices.length >= 2) {
         const flags = data.filter((pair) => pair.code === 70).map((pair) => Number(pair.value.trim()));
         const closed = flags.some((flag) => Number.isFinite(flag) && (Math.abs(flag) & 1) === 1);
+        const bulged = bulgedPolylineEntities(
+          doc,
+          layer,
+          color,
+          vertices,
+          closed,
+          unitScale,
+          'LWPOLYLINE',
+        );
+        if (bulged) {
+          doc.entities.push(...bulged);
+          continue;
+        }
         entity = {
           id: nextEntityId(doc),
           type: 'polyline',
           layer,
           ...(color ? { color } : {}),
-          points,
+          points: vertices.map((vertex) => ({
+            x: vertex.x * unitScale,
+            y: vertex.y * unitScale,
+          })),
           closed,
         };
       }
@@ -2154,11 +2617,44 @@ export function importSketchDxf(dxf: string): CadSketchDocument {
           type: 'text',
           layer,
           ...(color ? { color } : {}),
-          position: { x: numberValue(data, 10, 0), y: numberValue(data, 20, 0) },
+          position: { x: numberValue(data, 10, 0) * unitScale, y: numberValue(data, 20, 0) * unitScale },
           value,
-          height: numberValue(data, 40, 2.5),
+          height: numberValue(data, 40, 2.5) * unitScale,
           rotationDeg: numberValue(data, 50, 0),
         };
+      }
+    } else if (type === 'DIMENSION') {
+      const dimensionType = Math.abs(Math.trunc(numberValue(data, 70, 0))) & 7;
+      if (dimensionType === 0 || dimensionType === 1) {
+        const start = { x: numberValue(data, 13, 0) * unitScale, y: numberValue(data, 23, 0) * unitScale };
+        const end = { x: numberValue(data, 14, 0) * unitScale, y: numberValue(data, 24, 0) * unitScale };
+        const dx = end.x - start.x;
+        const dy = end.y - start.y;
+        const length = Math.hypot(dx, dy);
+        if (length > 1e-12) {
+          const nx = -dy / length;
+          const ny = dx / length;
+          const hasDefinitionPoint = data.some((pair) => pair.code === 10) && data.some((pair) => pair.code === 20);
+          const definitionPoint = hasDefinitionPoint
+            ? { x: numberValue(data, 10, 0) * unitScale, y: numberValue(data, 20, 0) * unitScale }
+            : { x: numberValue(data, 11, 0) * unitScale, y: numberValue(data, 21, 0) * unitScale };
+          const rawOffset = (definitionPoint.x - start.x) * nx + (definitionPoint.y - start.y) * ny;
+          const offset = Number.isFinite(rawOffset)
+            ? (Math.abs(rawOffset) < 1e-9 ? 0 : Number(rawOffset.toFixed(6)))
+            : 0;
+          const rawLabel = stringValue(data, 1, '').trim();
+          const label = rawLabel && rawLabel !== '<>' ? rawLabel : undefined;
+          entity = {
+            id: nextEntityId(doc),
+            type: 'dimension',
+            layer,
+            ...(color ? { color } : {}),
+            start,
+            end,
+            offset,
+            ...(label ? { label } : {}),
+          };
+        }
       }
     }
     if (entity) doc.entities.push(entity);

@@ -86,9 +86,27 @@ def _load_metadata(step_path: Path, metadata_path: Path | None) -> tuple[dict[st
         raise ValueError(f"geometry metadata is not valid JSON: {path}") from exc
     if not isinstance(raw, dict) or raw.get("schema") != GEOMETRY_SCHEMA:
         raise ValueError(f"geometry metadata must use schema {GEOMETRY_SCHEMA!r}")
+    template = raw.get("template")
+    if (
+        not isinstance(template, str)
+        or not template
+        or len(template) > 64
+        or ".." in template
+        or not _TAG_NAME.fullmatch(template)
+    ):
+        raise ValueError("geometry metadata template is missing or invalid")
+    qa = raw.get("qa")
+    if not isinstance(qa, dict) or qa.get("passed") is not True:
+        raise ValueError("geometry metadata requires a passed CAD QA gate")
     dimension = raw.get("dimension")
     if isinstance(dimension, bool) or dimension not in (2, 3):
         raise ValueError("geometry metadata dimension must be 2 or 3")
+    if "solid_count" in raw:
+        solid_count = raw["solid_count"]
+        if isinstance(solid_count, bool) or not isinstance(solid_count, int) or solid_count < 0:
+            raise ValueError("geometry metadata solid_count must be a non-negative whole number")
+        if dimension == 3 and solid_count < 1:
+            raise ValueError("geometry metadata solid_count must be at least 1 for 3-D geometry")
     expected_step = raw.get("step")
     if not isinstance(expected_step, dict):
         raise ValueError("geometry metadata step entry is missing")
@@ -160,12 +178,17 @@ def _descriptor_matches(
     actual: dict[str, Any],
     *,
     pos_tol: float,
+    bbox_tol: float,
     metric_tol: float,
 ) -> bool:
     if expected["entity_type"] != actual["entity_type"]:
         return False
+    # Gmsh/OCC reports a conservative (control-point) bbox for curved B-spline
+    # faces such as a torus, which can be wider than CadQuery's optimal bbox.
+    # Center and area/length still match, and the caller rejects any ambiguous
+    # bbox candidate, so allow a bbox tolerance based on the entity's own size.
     for axis in range(6):
-        if abs(expected["bbox_m"][axis] - actual["bbox_m"][axis]) > pos_tol:
+        if abs(expected["bbox_m"][axis] - actual["bbox_m"][axis]) > bbox_tol:
             return False
     for axis in range(3):
         if abs(expected["center_m"][axis] - actual["center_m"][axis]) > pos_tol:
@@ -177,6 +200,11 @@ def _descriptor_matches(
     return abs(expected["area_m2"] - actual["area_m2"]) <= max(
         metric_tol, expected["area_m2"] * 5e-3
     )
+
+
+def _descriptor_bbox_diagonal(descriptor: dict[str, Any]) -> float:
+    bbox = descriptor["bbox_m"]
+    return math.sqrt(sum((bbox[axis + 3] - bbox[axis]) ** 2 for axis in range(3)))
 
 
 def _match_entities(
@@ -195,32 +223,63 @@ def _match_entities(
         raise ValueError(f"Gmsh model has no {entity_type} entities at dimension {gmsh_dim}")
 
     span = _tag_span(tags, [descriptor for _, descriptor in actual])
-    pos_tol = max(span * 5e-5, 1e-9)
+    # After STEP unit normalization Gmsh/OCC face centers can carry small
+    # numerical offsets; keep a tight but practical position tolerance.
+    pos_tol = max(span * 2e-4, 1e-9)
     metric_tol = max(span * span * 5e-5, 1e-9)
 
     assignments: dict[str, list[int]] = {name: [] for name in tags}
     used: set[int] = set()
+    # Coincident faces in a mixed-solid assembly have identical geometry. They
+    # are valid only when the number of identical metadata descriptors equals
+    # the number of identical Gmsh entities, so each face still pairs one-to-one.
+    # Group by candidate set, then require every descriptor in a multi-entry
+    # group to have the same geometry within the matching tolerances.
+    groups: dict[tuple[int, ...], list[tuple[str, int, dict[str, Any]]]] = {}
     for name, expected_list in tags.items():
         for index, expected in enumerate(expected_list):
-            candidates = [
-                actual_tag
-                for actual_tag, actual_descriptor in actual
-                if _descriptor_matches(
-                    expected,
-                    actual_descriptor,
-                    pos_tol=pos_tol,
-                    metric_tol=metric_tol,
+            # Curved B-spline faces can have conservative Gmsh bboxes; keep the
+            # geometric center tight and scale the bbox tolerance to the entity.
+            bbox_tol = max(pos_tol, _descriptor_bbox_diagonal(expected) * 0.05)
+            candidates = tuple(
+                sorted(
+                    actual_tag
+                    for actual_tag, actual_descriptor in actual
+                    if _descriptor_matches(
+                        expected,
+                        actual_descriptor,
+                        pos_tol=pos_tol,
+                        bbox_tol=bbox_tol,
+                        metric_tol=metric_tol,
+                    )
                 )
-            ]
+            )
             if not candidates:
                 raise ValueError(
                     f"no Gmsh {entity_type} matches metadata tag {name!r}[{index}]"
                 )
-            if len(candidates) > 1:
-                raise ValueError(
-                    f"metadata tag {name!r}[{index}] matches multiple Gmsh {entity_type} entities: {sorted(candidates)}"
-                )
-            entity_tag = candidates[0]
+            groups.setdefault(candidates, []).append((name, index, expected))
+
+    for candidates, entries in sorted(groups.items(), key=lambda item: (len(item[0]), item[0])):
+        first_name, first_index, first_expected = entries[0]
+        if len(candidates) > 1 and len(entries) != len(candidates):
+            raise ValueError(
+                f"metadata tag {first_name!r}[{first_index}] matches multiple Gmsh {entity_type} entities: {list(candidates)}"
+            )
+        if len(candidates) > 1:
+            bbox_tol = max(pos_tol, _descriptor_bbox_diagonal(first_expected) * 0.05)
+            for name, index, expected in entries[1:]:
+                if not _descriptor_matches(
+                    first_expected,
+                    expected,
+                    pos_tol=pos_tol,
+                    bbox_tol=bbox_tol,
+                    metric_tol=metric_tol,
+                ):
+                    raise ValueError(
+                        f"metadata tag {name!r}[{index}] is ambiguous with duplicate Gmsh {entity_type} entities: {list(candidates)}"
+                    )
+        for (name, index, _expected), entity_tag in zip(entries, candidates):
             if entity_tag in used:
                 raise ValueError(
                     f"Gmsh {entity_type} entity {entity_tag} is matched by more than one metadata descriptor"
@@ -314,19 +373,30 @@ def _mesh_dimension_3(
     gmsh: Any,
     *,
     step_path: Path,
+    metadata: dict[str, Any],
     tags: dict[str, list[dict[str, Any]]],
     outdir: Path,
     target_size_m: float,
 ) -> dict[str, object]:
     volumes = gmsh.model.getEntities(3)
-    if len(volumes) != 1:
+    if len(volumes) < 1:
+        raise ValueError("expected at least one solid volume for 3-D CAD mesh")
+    expected_solid_count = metadata.get("solid_count")
+    if (
+        isinstance(expected_solid_count, int)
+        and not isinstance(expected_solid_count, bool)
+        and len(volumes) != expected_solid_count
+    ):
         raise ValueError(
-            f"expected exactly one solid volume for 3-D CAD mesh; got {len(volumes)} volumes"
+            f"geometry metadata declares {expected_solid_count} solids but STEP contains {len(volumes)} Gmsh volumes"
         )
     groups = _match_entities(gmsh, tags, gmsh_dim=2, entity_type="face")
+
     _add_physical_groups(gmsh, 2, groups, start_id=1)
     volume_physical_id = len(groups) + 1
-    gmsh.model.addPhysicalGroup(3, [int(volumes[0][1])], volume_physical_id)
+    gmsh.model.addPhysicalGroup(
+        3, [int(tag) for _dim, tag in volumes], volume_physical_id
+    )
     gmsh.model.setPhysicalName(3, volume_physical_id, "solid")
     gmsh.option.setNumber("Mesh.Algorithm3D", 1)
     gmsh.model.mesh.generate(3)
@@ -420,7 +490,14 @@ def mesh_step(
         if gmsh.__version__ != GMSH_VERSION:
             raise RuntimeError(f"expected pinned Gmsh {GMSH_VERSION}, got {gmsh.__version__}")
         gmsh.model.add(f"aeroforge-{metadata['dimension']}d-cad")
-        gmsh.model.occ.importShapes(str(step_path), highestDimOnly=True)
+        # Gmsh's OpenCASCADE STEP reader normalizes file units to millimetres,
+        # while AeroForge metadata and mesh target sizes are in metres.
+        gmsh.option.setNumber("Geometry.OCCScaling", 0.001)
+        imported_entities = gmsh.model.occ.importShapes(
+            str(step_path), highestDimOnly=True
+        )
+        if not imported_entities:
+            raise ValueError("Gmsh imported no geometry from the STEP file")
         gmsh.model.occ.synchronize()
         if metadata["dimension"] == 2:
             result = _mesh_dimension_2(
@@ -436,6 +513,7 @@ def mesh_step(
             result = _mesh_dimension_3(
                 gmsh,
                 step_path=step_path,
+                metadata=metadata,
                 tags=tags,
                 outdir=outdir,
                 target_size_m=target_size_m,
