@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "aeroforge.job-service.v1",
+  "projectId": "<project-uuid-from-the-AeroForge-database>",
+  "issuer": "https://<public-origin>/oidc",
+  "clientId": "aeroforge-web",
+  "audience": "aeroforge-api",
+  "scopes": ["openid", "profile", "email"],
+  "authorizationEndpoint": "/oidc/auth",
+  "tokenEndpoint": "/oidc/token",
+  "redirectUri": "https://<public-origin>/"
+}

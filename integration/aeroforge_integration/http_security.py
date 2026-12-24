@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
+import hashlib
 import time
 
 from starlette.responses import JSONResponse
@@ -116,17 +117,34 @@ class FixedWindowRateLimiter:
 
 
 class RateLimitMiddleware:
+    HEALTH_PATHS = frozenset({"/health", "/health/live", "/health/ready"})
+
     def __init__(self, app: ASGIApp, limiter: FixedWindowRateLimiter):
         self.app = app
         self.limiter = limiter
+
+    @staticmethod
+    def _key(scope: Scope) -> str:
+        # Behind the same-origin reverse proxy every browser request shares the
+        # proxy's source IP. Prefer a digest of the bearer token so one client
+        # cannot exhaust the quota for all users, and never retain the raw token.
+        for name, value in scope.get("headers", []):
+            if name.lower() == b"authorization":
+                scheme, _, token = value.decode("latin-1").partition(" ")
+                if scheme.lower() == "bearer" and token:
+                    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:32]
+                    return f"bearer:{digest}"
+        client = scope.get("client")
+        return f"ip:{client[0] if client else 'unknown'}"
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        client = scope.get("client")
-        client_key = client[0] if client else "unknown"
-        if not self.limiter.allow(client_key):
+        if scope.get("path") in self.HEALTH_PATHS:
+            await self.app(scope, receive, send)
+            return
+        if not self.limiter.allow(self._key(scope)):
             response = JSONResponse({"detail": "rate limit exceeded"}, status_code=429, headers={"Retry-After": str(self.limiter.window_seconds)})
             await response(scope, receive, send)
             return

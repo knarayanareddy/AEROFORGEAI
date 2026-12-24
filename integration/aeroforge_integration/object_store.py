@@ -162,8 +162,9 @@ class S3ContentAddressedStore:
         if any(segment in {".", ".."} for segment in endpoint_segments):
             raise ValueError("S3 endpoint path contains an unsafe path segment")
         port = f":{parsed.port}" if parsed.port is not None else ""
+        display_host = f"[{host}]" if ":" in host else host
         self._scheme = parsed.scheme
-        self._host = f"{host}{port}"
+        self._host = f"{display_host}{port}"
         self._endpoint_path = parsed.path.rstrip("/")
         self._urlopen = urlopen or urllib.request.urlopen
 
@@ -322,6 +323,19 @@ class S3ContentAddressedStore:
             self._request("DELETE", self._object_key(digest))
         except FileNotFoundError:
             pass
+
+    def probe(self) -> None:
+        """Check endpoint reachability and read credentials without mutating data.
+
+        A HEAD for a fixed sentinel key that valid engines never publish returns
+        404 when the endpoint and credentials are usable; authorization or
+        connectivity failures raise. The API readiness probe uses this check.
+        """
+        sentinel = hashlib.sha256(b"").hexdigest()
+        try:
+            self._request("HEAD", self._object_key(sentinel))
+        except FileNotFoundError:
+            return
 
 
 def artifact_store_from_env(url: str) -> S3ContentAddressedStore:

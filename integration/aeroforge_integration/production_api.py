@@ -306,17 +306,22 @@ def create_production_api_app(
         report = readiness_report(settings)
         if not report["ready"]:
             return JSONResponse(status_code=503, content=report)
+        findings: list[str] = []
         try:
             with store.connection() as conn, conn.cursor() as cur:
                 cur.execute("SELECT 1")
         except Exception:
+            findings.append("PostgreSQL metadata store is not reachable")
+        probe = getattr(artifact_store, "probe", None)
+        if callable(probe):
+            try:
+                probe()
+            except Exception:
+                findings.append("S3-compatible artifact store is not reachable")
+        if findings:
             return JSONResponse(
                 status_code=503,
-                content={
-                    **report,
-                    "ready": False,
-                    "findings": ["PostgreSQL metadata store is not reachable"],
-                },
+                content={**report, "ready": False, "findings": findings},
             )
         return JSONResponse(status_code=200, content=report)
 
@@ -830,7 +835,8 @@ def create_production_api_app(
             while True:
                 if await request.is_disconnected():
                     break
-                records = store.events_since(
+                records = await asyncio.to_thread(
+                    store.events_since,
                     tenant_id=tenant_id,
                     project_id=project_id,
                     job_id=parsed_job_id,
@@ -842,7 +848,8 @@ def create_production_api_app(
                     cursor = int(record["id"])
                     encoded = json.dumps(record["data"], separators=(",", ":"), allow_nan=False)
                     yield f"id: {cursor}\nevent: {record['event']}\ndata: {encoded}\n\n"
-                current = store.get_authorized(
+                current = await asyncio.to_thread(
+                    store.get_authorized,
                     tenant_id=tenant_id,
                     project_id=project_id,
                     job_id=parsed_job_id,

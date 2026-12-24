@@ -1,6 +1,6 @@
 # Embedding the real OpenCADStudio web build
 
-**Status date:** 2026-12-23
+**Status date:** 2026-12-24
 **Upstream:** https://github.com/HakanSeven12/OpenCADStudio
 **Pinned release:** `v2026.52` (release commit `a9f1cba740f1cf0665d356f4d4ab710a8258600b`)
 **Asset:** https://github.com/HakanSeven12/OpenCADStudio/releases/download/v2026.52/OpenCADStudio-v2026.52-web.zip
@@ -12,7 +12,9 @@ STEP, hatches, blocks and xrefs, layouts and plotting, command line and
 automation) without rebuilding those features in TypeScript. It is a separate
 program inside an iframe, not a merge of OpenCADStudio code into the AeroForge
 single-file bundle. No legal review was performed; the AeroForge owner states
-the license situation is handled.
+that a licence agreement with the CADAM and OpenCADStudio maintainers is in
+place (reaffirmed 2026-12-24) and that the OpenCADStudio license situation is
+handled.
 
 ## Fetch and verify
 
@@ -23,19 +25,33 @@ The web build is large and is **not committed**. `vendor/opencadstudio-web/` and
 npm run fetch:opencadstudio-web
 ```
 
-`scripts/fetch-opencadstudio-web.mjs` downloads the pinned zip, verifies it
-before extraction, checks archive paths for traversal and symlinks, extracts it
-to `vendor/opencadstudio-web/`, and writes `VERSION.json`. Verified values on
-2026-12-23:
+`scripts/fetch-opencadstudio-web.mjs` downloads the pinned zip, verifies its
+size and SHA-256 before extraction, checks the archive for path traversal and
+symlinks, verifies the archive's `release.json` identity, extracts it to
+`vendor/opencadstudio-web/`, and writes the provenance files. Verified values
+(last fetch 2026-12-24):
 
 - Zip size: **109,257,693 bytes**
 - Zip SHA-256: `4b3b8a747e2970527df5ad51bea52fed85b5c7d8d705d5e665d6aa0b2b8797e4`
+- Release identity: `release.json` says version `2026.52`, commit
+  `a9f1cba740f1cf0665d356f4d4ab710a8258600b`.
 - Extracted: about **304 MB**, with
   `OpenCADStudio-9cdebe0cd833f9b0_bg.wasm` (233,582,735 bytes),
   `OpenCADStudio-f763b3077cd7131a.js` (195,530 bytes), and the upstream `LICENSE`.
+- Generated/copied provenance beside the upstream files: `VERSION.json`
+  (tag, asset URL, bytes, SHA-256, license, source URL, source commit, fetch
+  time), `SOURCE-OFFER.txt` (upstream source and release links, commit, license,
+  notice location), and `THIRD-PARTY-NOTICES.md` (copy of the root notice).
+  These additions do not modify any upstream file.
 
-If the upstream asset changes, the script refuses the download instead of
-accepting an unverified archive.
+If the upstream asset, size, SHA-256, or release identity changes, the script
+refuses the download instead of accepting an unverified archive.
+
+Run `npm run verify:production-assets` after fetching. It checks the CADAM
+runtime, Solidcraft catalog, OpenCADStudio web build (`VERSION.json`,
+`release.json`, `LICENSE`, `SOURCE-OFFER.txt`, `THIRD-PARTY-NOTICES.md`, main JS
+and WASM hashes), and the root notices. It exits non-zero with a clear message
+when an asset is missing or does not match.
 
 ## Serving and routing
 
@@ -54,9 +70,41 @@ also an alias at `/opencadstudio/`.
 - **App CSP:** `scripts/generate-static-headers.mjs` adds `frame-src 'self'` so
   the app can embed `/app/`. The app keeps `frame-ancestors 'none'` and
   `X-Frame-Options: DENY` for itself.
-- **Release packaging:** `npm run build:production` still produces the small
-  single-file AeroForge release without OpenCADStudio. A deployment that wants
-  the embedded workspace must run the fetch script or pass `--ocs-dir`.
+- **Release packaging:** `npm run build:production` and `npm run release:stage`
+  still produce the small single-file AeroForge release without OpenCADStudio.
+  A deployment that wants the embedded workspace must fetch it and serve it
+  separately; this keeps the static release small and does not mix the GPL
+  program into the single-file bundle.
+
+## Production release and web-image layout
+
+A production web image or static host must use this layout:
+
+| URL | Source | Notes |
+| --- | --- | --- |
+| `/`, `/index.html`, `/vendor/cadam/*` | `dist-production/` or `release/cad-studio-v2/` | AeroForge app with generated CSP and security headers from `_headers` |
+| `/app/*` | `vendor/opencadstudio-web/` | Canonical OpenCADStudio path; upstream uses absolute `/app/...` URLs. Do not apply AeroForge's CSP, `X-Frame-Options`, or frame-ancestors header to these files; upstream `index.html` carries its own CSP meta tag. |
+| `/opencadstudio/*` | `vendor/opencadstudio-web/` | Alias of `/app/` |
+| `/app/LICENSE`, `/app/SOURCE-OFFER.txt`, `/app/THIRD-PARTY-NOTICES.md` | `vendor/opencadstudio-web/` | Required GPL-3.0 license, source offer, and notices for the fetched build |
+| `/v1/*` | Production API | Same-origin through the reverse proxy; see `docs/same-origin-job-service.md` |
+
+The web image must be built from a checkout that has fetched the assets, or its
+Docker build can run `npm run fetch:opencadstudio-web` before copying
+`vendor/opencadstudio-web/` and `dist-production/` into the final stage. The
+fetch needs network access to the pinned GitHub release and `unzip`; do not
+commit the fetched files. Verify inside the image or build stage with:
+
+```sh
+npm run fetch:opencadstudio-web
+npm run verify:production-assets
+npm run build:production
+```
+
+Keep `THIRD-PARTY-NOTICES.md` available at the site root as well as inside
+`/app/`. The web build is served unchanged. If a host cannot fetch the release
+at build time, load the verified `vendor/opencadstudio-web/` directory from a
+controlled build context and still run `verify:production-assets` before
+publishing.
 
 ## UI, handoff, and license notice
 
@@ -128,6 +176,20 @@ a round-trip test against a real pinned OpenCADStudio binary.
 - **HTTP smoke:** `/`, `/app/`, `/opencadstudio/`, `/app/VERSION.json` returned
   200; the WASM asset returned `application/wasm`; `/app/LICENSE` is served from
   the fetched build.
+
+## Verified on 2026-12-24
+
+- **Asset fetch:** `npm run fetch:opencadstudio-web` downloaded the pinned
+  109,257,693-byte archive, verified SHA-256
+  `4b3b8a747e2970527df5ad51bea52fed85b5c7d8d705d5e665d6aa0b2b8797e4`, and
+  extracted 304 MB to `vendor/opencadstudio-web/`.
+- **Asset verification:** `npm run verify:production-assets` passed for the
+  CADAM/OpenSCAD runtime, Solidcraft catalog, OpenCADStudio web build, and root
+  notices.
+- **Static-preview smoke:** with `dist-production/` present,
+  `node scripts/serve-static.mjs --dir=dist-production --port=4199` served `/`,
+  `/app/VERSION.json`, and `/opencadstudio/VERSION.json` with HTTP 200; the
+  version files returned `application/json; charset=utf-8`.
 
 ## Limits and follow-ups
 

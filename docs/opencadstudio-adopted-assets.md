@@ -1,13 +1,15 @@
 # OpenCADStudio adopted assets
 
-**Status date:** 2026-12-23
+**Status date:** 2026-12-24
 **Upstream:** https://github.com/HakanSeven12/OpenCADStudio
 **Pinned commit:** `c7165823ef078bdf88359cefcdc5b3467cd27bee` (HEAD on 2026-12-23)
 **Local copy:** [`third_party/opencadstudio/`](../third_party/opencadstudio/NOTICE.md)
 **License:** GPL-3.0-or-later (upstream `LICENSE` is copied beside the assets).
-The AeroForge owner states the license situation is handled; no legal review was
-performed here, and no upstream code is compiled into the AeroForge single-file
-browser bundle. Explicit notices are in the root
+The AeroForge owner states that a licence agreement with the CADAM and
+OpenCADStudio maintainers is in place (reaffirmed 2026-12-24) and that the
+OpenCADStudio license situation is handled; no legal review was performed here,
+and no upstream code is compiled into the AeroForge single-file browser bundle.
+Explicit notices are in the root
 [`THIRD-PARTY-NOTICES.md`](../THIRD-PARTY-NOTICES.md) and the workspace UI.
 
 ## What was taken and why
@@ -16,7 +18,9 @@ The intake keeps small text/spec assets that AeroForge can use now or in the
 next parity phases. The full Rust workspace, UI, and fonts were not copied. The
 roughly 300 MB web/WASM build is not copied into git; it is fetched separately
 by `npm run fetch:opencadstudio-web` into gitignored `vendor/opencadstudio-web/`
-for the embedded workspace.
+for the embedded workspace. The fetch writes `VERSION.json` and
+`SOURCE-OFFER.txt` and copies `THIRD-PARTY-NOTICES.md` beside the upstream
+`LICENSE`; `npm run verify:production-assets` checks those files.
 
 | Asset | Use in AeroForge |
 | --- | --- |

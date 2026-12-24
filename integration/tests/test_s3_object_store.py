@@ -40,6 +40,15 @@ class FakeS3Handler(BaseHTTPRequestHandler):
         self.server.objects[path] = body
         self._empty(200)
 
+    def do_HEAD(self):
+        path = self._record()
+        if path not in self.server.objects:
+            self._empty(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(self.server.objects[path])))
+        self.end_headers()
+
     def do_GET(self):
         path = self._record()
         if path not in self.server.objects:
@@ -113,6 +122,28 @@ class S3ContentAddressedStoreTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 store.get(digest)
 
+            # Readiness probing must be read-only and succeed on a missing
+            # sentinel (normal 404 for valid endpoint and credentials).
+            store.probe()
+            head = server.httpd.requests[-1]
+            self.assertEqual(head["method"], "HEAD")
+            self.assertIn("/aeroforge-artifacts/prod/sha256/", head["path"])
+
+            from urllib.error import HTTPError
+
+            def forbidden(*_args, **_kwargs):
+                raise HTTPError("http://127.0.0.1/", 403, "Forbidden", {}, None)
+
+            unauthorized = S3ContentAddressedStore.from_url(
+                "s3://aeroforge-artifacts/prod",
+                endpoint=server.endpoint,
+                access_key="test-access-key",
+                secret_key="test-secret-key",
+                urlopen=forbidden,
+            )
+            with self.assertRaises(OSError):
+                unauthorized.probe()
+
     def test_corrupted_bytes_and_unsafe_inputs_fail_closed(self):
         with FakeS3Server() as server:
             store = S3ContentAddressedStore(
@@ -172,6 +203,17 @@ class S3ContentAddressedStoreTests(unittest.TestCase):
                 secret_key="b",
                 timeout_seconds=0,
             )
+
+    def test_ipv6_endpoint_is_bracketed_for_http_host_header(self):
+        store = S3ContentAddressedStore(
+            bucket="aeroforge-artifacts",
+            prefix="prod",
+            endpoint="http://[::1]:9000",
+            access_key="test-access-key",
+            secret_key="test-secret-key",
+        )
+        self.assertEqual(store._host, "[::1]:9000")
+        self.assertEqual(store._canonical_path("key"), "/aeroforge-artifacts/key")
 
     def test_default_endpoint_uses_region(self):
         store = S3ContentAddressedStore.from_url(

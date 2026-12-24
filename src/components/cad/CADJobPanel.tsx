@@ -801,6 +801,8 @@ export const CADJobPanel: React.FC<CADJobPanelProps> = ({ initialTemplate = 'wed
       <div
         className="text-xs mb-3"
         data-testid="cad-job-service-state"
+        role="status"
+        aria-live="polite"
         style={{ color: serviceUnavailable ? '#ffd27a' : '#8ba8cc', fontSize: 10 }}
       >
         {service.mode === 'oidc-host' && `Job service: signed-in same-origin service · project ${service.projectId?.slice(0, 8)}…`}

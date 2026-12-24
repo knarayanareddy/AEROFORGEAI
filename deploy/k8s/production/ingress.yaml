@@ -1,0 +1,38 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: aeroforge-web
+  namespace: aeroforge
+  labels:
+    app.kubernetes.io/name: aeroforge
+    app.kubernetes.io/component: web
+  annotations:
+    # Replace the issuer and class with the reviewed cluster values. The nginx
+    # annotations below keep SSE responses on /v1/jobs/{id}/events unbuffered;
+    # adapt them if the reviewed ingress controller is not ingress-nginx.
+    cert-manager.io/cluster-issuer: REPLACE_WITH_REVIEWED_CLUSTER_ISSUER
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "16m"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  ingressClassName: REPLACE_WITH_REVIEWED_INGRESS_CLASS
+  tls:
+    - hosts:
+        - REPLACE_WITH_REVIEWED_HOST
+      secretName: aeroforge-web-tls
+  rules:
+    - host: REPLACE_WITH_REVIEWED_HOST
+      http:
+        paths:
+          # All browser traffic (app, /app OpenCADStudio, /job-service-config.json,
+          # /v1/, /health/, and /oidc/) goes to the web pod on one HTTPS origin.
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: aeroforge-web
+                port:
+                  name: http

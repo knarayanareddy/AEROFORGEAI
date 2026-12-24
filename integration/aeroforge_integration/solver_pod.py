@@ -74,7 +74,9 @@ class KubernetesJobApi:
         self._token = token
         self._scheme = parsed.scheme
         port = f":{parsed.port}" if parsed.port is not None else ""
-        self._host = f"{parsed.hostname.lower()}{port}"
+        hostname = parsed.hostname.lower()
+        display_host = f"[{hostname}]" if ":" in hostname else hostname
+        self._host = f"{display_host}{port}"
         self._endpoint_path = endpoint_path
         self._timeout_seconds = timeout_seconds
         self._urlopen = urlopen or urllib.request.urlopen
@@ -257,12 +259,18 @@ class KubernetesSolverExecutor:
             "app.kubernetes.io/name": "aeroforge",
             "app.kubernetes.io/component": _SOLVER_COMPONENT,
         }
+        image = spec.image_ref if spec.image_ref is not None else self.solver_image
         env_values: dict[str, str] = {
+            # /tmp is an emptyDir in the solver pod, so the image's HOME path is
+            # not present. Use the job work directory, which is writable by
+            # uid 10001 and isolated per attempt, for tool caches and config.
+            "HOME": str(workdir),
             "AEROFORGE_SOLVER_WORKDIR": str(workdir),
             "AEROFORGE_ENGINE_ID": spec.engine_id,
             "AEROFORGE_ENGINE_VERSION": spec.version,
             "AEROFORGE_ENGINE_REQUEST_PATH": str(workdir / "request.json"),
             "AEROFORGE_ENGINE_TIMEOUT": str(self.su2_timeout_seconds),
+            "AEROFORGE_IMAGE_DIGEST": image.rsplit("@", 1)[-1],
         }
         if spec.engine_id == "su2-wedge":
             env_values.update({
@@ -285,7 +293,6 @@ class KubernetesSolverExecutor:
         for key, value in spec.environment:
             env_values[key] = value
         env = [{"name": key, "value": value} for key, value in env_values.items()]
-        image = spec.image_ref if spec.image_ref is not None else self.solver_image
         return {
             "apiVersion": "batch/v1",
             "kind": "Job",

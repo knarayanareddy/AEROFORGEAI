@@ -23,6 +23,10 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: ingress-nginx
+        # Same-origin web proxy in this namespace.
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: web
       ports:
         - protocol: TCP
           port: 8000
@@ -130,3 +134,67 @@ spec:
   # volume only. They have no service account token, ingress, or egress.
   ingress: []
   egress: []
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aeroforge-web-ingress
+  namespace: aeroforge
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: web
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        # Replace if the reviewed ingress controller uses different labels or a
+        # different namespace.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aeroforge-web-egress
+  namespace: aeroforge
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: web
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        # Same-origin /v1 and /health proxy to the API Service pods.
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: api
+      ports:
+        - protocol: TCP
+          port: 8000
+    - to:
+        # Replace with every reviewed OIDC provider endpoint CIDR. The
+        # documentation range below is reserved for examples; replace it before
+        # rollout. If the OIDC provider is an in-cluster Service in another
+        # namespace, add a reviewed namespaceSelector/podSelector peer instead
+        # and keep the egress port scoped to the provider.
+        - ipBlock:
+            cidr: 198.51.100.0/24 # REPLACE_WITH: reviewed OIDC provider CIDR list
+      ports:
+        - protocol: TCP
+          port: 443

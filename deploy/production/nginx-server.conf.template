@@ -1,0 +1,148 @@
+# Rendered by deploy/production/entrypoint.sh with envsubst. Only
+# AEROFORGE_API_UPSTREAM and AEROFORGE_OIDC_UPSTREAM are substituted; all nginx
+# variables below are left intact by the explicit envsubst variable list.
+server {
+    listen 8080;
+    server_name _;
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # Container probe. It does not depend on the API, OIDC provider, or config.
+    location = /healthz {
+        access_log off;
+        default_type text/plain;
+        add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        return 200 "ok\n";
+    }
+
+    # Built-in OIDC/PKCE runtime configuration. Operators mount this file from
+    # the aeroforge-web-config ConfigMap. It is deliberately not covered by the
+    # app CSP; the JSON is public client configuration and contains no secrets.
+    location = /job-service-config.json {
+        root /etc/aeroforge;
+        default_type application/json;
+        try_files /job-service-config.json =404;
+        add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "no-referrer" always;
+    }
+
+    # Same-origin API proxy. Proxy headers are forwarded unchanged (including
+    # Authorization, X-Project-ID, Idempotency-Key, Last-Event-ID, and
+    # Content-Type). Buffering is off so job SSE events stream without delay.
+    location ^~ /v1/ {
+        proxy_pass ${AEROFORGE_API_UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $aeroforge_forwarded_proto;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_cache off;
+        gzip off;
+        proxy_connect_timeout 10s;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    # API health endpoints, proxied on the same origin for diagnostics and
+    # ingress checks. The web container's own probe uses /healthz above.
+    location = /health {
+        proxy_pass ${AEROFORGE_API_UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $aeroforge_forwarded_proto;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header Connection "";
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 15s;
+        proxy_send_timeout 15s;
+    }
+    location ^~ /health/ {
+        proxy_pass ${AEROFORGE_API_UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $aeroforge_forwarded_proto;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header Connection "";
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 15s;
+        proxy_send_timeout 15s;
+    }
+
+    # Same-origin OIDC authorization/token proxy. The /oidc/ prefix is preserved
+    # on purpose: configure Dex with issuer https://<origin>/oidc, or Keycloak
+    # with KC_HTTP_RELATIVE_PATH=/oidc, so both sides agree on the path.
+    location ^~ /oidc/ {
+        proxy_pass ${AEROFORGE_OIDC_UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header Host $proxy_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $aeroforge_forwarded_proto;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header Connection "";
+        proxy_ssl_server_name on;
+        proxy_ssl_name $proxy_host;
+        proxy_ssl_verify on;
+        proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+        proxy_ssl_verify_depth 3;
+        proxy_redirect off;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_connect_timeout 10s;
+        proxy_read_timeout 60s;
+        proxy_send_timeout 60s;
+    }
+
+    # OpenCADStudio v2026.52 web build (GPL-3.0-or-later), served at its native
+    # /app/ path and the /opencadstudio/ alias. It carries its own CSP meta tag,
+    # so AeroForge's single-file CSP is intentionally NOT applied here.
+    location = /app {
+        return 308 /app/;
+    }
+    location = /opencadstudio {
+        return 308 /opencadstudio/;
+    }
+    location ^~ /app/ {
+        alias /usr/share/nginx/opencadstudio/;
+        index index.html;
+        autoindex off;
+        add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header Cross-Origin-Resource-Policy "same-origin" always;
+    }
+    location ^~ /opencadstudio/ {
+        alias /usr/share/nginx/opencadstudio/;
+        index index.html;
+        autoindex off;
+        add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header Cross-Origin-Resource-Policy "same-origin" always;
+    }
+
+    # Do not expose static-host metadata from the release build.
+    location = /_headers {
+        return 404;
+    }
+    location = /vercel.json {
+        return 404;
+    }
+
+    # Single-file production app. The include carries the build-specific CSP
+    # hashes and security headers rendered from dist-production/_headers.
+    location / {
+        try_files $uri $uri/ /index.html;
+        include /etc/nginx/snippets/aeroforge-security-headers.conf;
+    }
+}
