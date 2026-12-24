@@ -73,6 +73,9 @@ describe('CADJobPanel job service wiring', () => {
     expect(html).toContain('data-testid="cad-drawing-number"');
     expect(html).toContain('data-testid="cad-drawing-revision"');
     expect(html).toContain('data-testid="cad-drawing-material"');
+    expect(html).toContain('data-testid="cad-drawing-project"');
+    expect(html).toContain('data-testid="cad-drawing-approved-by"');
+    expect(html).toContain('data-testid="cad-drawing-notes"');
     expect(html).toContain('data-testid="cad-drawing-sheet-size"');
     expect(html).toContain('value="A0"');
     expect(html).toContain('value="A1"');
@@ -80,6 +83,7 @@ describe('CADJobPanel job service wiring', () => {
     expect(html).toContain('value="A3"');
     expect(html).toContain('value="A4"');
     expect(html).toContain('A0 landscape');
+    expect(html).toContain('including wedge');
     expect(html).toContain('Drawing sheet metadata (optional)');
   });
 
@@ -99,6 +103,10 @@ describe('CADJobPanel job service wiring', () => {
     expect(html).toContain('Contour 5-axis (A + C)');
     expect(html).not.toContain('data-testid="cad-cam-stock-thickness"');
     expect(html).toContain('Feature-tree parameters');
+    expect(html).toContain('data-testid="cad-structured-editor"');
+    expect(html).toContain('Feature tree editor');
+    expect(html).toContain('data-testid="cad-feature-0"');
+    expect(html).toContain('data-testid="cad-feature-add"');
     expect(html).toContain('mirror');
     expect(html).toContain('linear_pattern');
     expect(html).toContain('circular_pattern');
@@ -106,6 +114,10 @@ describe('CADJobPanel job service wiring', () => {
     expect(html).toContain('hole');
     expect(html).toContain('direction (x or y)');
     expect(html).toContain('ball_end_mill');
+    expect(html).toContain('min_clearance_mm');
+    expect(html).toContain('max_tool_length_mm');
+    expect(html).toContain('max_rotary_speed_deg_min');
+    expect(html).toContain('rapid-clearance');
   });
 
   it('renders STEP upload and base64 fields for step-import-3d', () => {
@@ -125,7 +137,11 @@ describe('CADJobPanel job service wiring', () => {
     const html = renderToStaticMarkup(<CADJobPanel initialTemplate="assembly-3d" />);
     expect(html).toContain('data-testid="cad-advanced-parameters"');
     expect(html).toContain('Assembly parameters');
-    expect(html).toContain('coincident or distance mates');
+    expect(html).toContain('coincident, distance, or angle mates');
+    expect(html).toContain('data-testid="cad-structured-editor"');
+    expect(html).toContain('Assembly component and mate editor');
+    expect(html).toContain('data-testid="cad-assembly-name"');
+    expect(html).toContain('data-testid="cad-mate-add"');
     expect(html).toContain('data-testid="cad-advanced-machine"');
     expect(html).not.toContain('data-testid="cad-step-file"');
   });

@@ -184,9 +184,13 @@ describe('CAD job request builders', () => {
       drawing_number: 'AF-2001',
       revision: 'C',
       material: 'Steel 304',
+      project: 'AF-Program',
+      approved_by: 'J. Smith',
+      notes: 'Deburr all edges',
       sheet_size: 'A4',
     };
     const requests = [
+      buildWedgeCadJob(WEDGE_DEFAULT_THETA_DEG, undefined, drawing),
       buildBracketCadJob(BRACKET_DEFAULT_MM, undefined, drawing),
       buildFlangeCadJob(FLANGE_DEFAULT_MM, undefined, drawing),
       buildAdvancedCadJob(
@@ -215,8 +219,9 @@ describe('CAD job request builders', () => {
     expect(validateDrawingConfig({ title: 'Pump \u00d8' })).not.toBeNull();
     expect(validateDrawingConfig({ drawing_number: 'AF..01' })).not.toBeNull();
     expect(validateDrawingConfig({ revision: 'A-1' })).not.toBeNull();
-    expect(() => buildWedgeCadJob(WEDGE_DEFAULT_THETA_DEG, undefined, drawing)).toThrow(/not supported for wedge-2d/);
-    expect(() => buildWedgeCadJob(WEDGE_DEFAULT_THETA_DEG, undefined, {})).toThrow(/not supported for wedge-2d/);
+    expect(buildWedgeCadJob(WEDGE_DEFAULT_THETA_DEG, undefined, drawing).parameters.drawing).toEqual(drawing);
+    expect(buildWedgeCadJob(WEDGE_DEFAULT_THETA_DEG, undefined, {}).parameters).not.toHaveProperty('drawing');
+    expect(() => buildWedgeCadJob(WEDGE_DEFAULT_THETA_DEG, undefined, { project: 'x'.repeat(41) })).toThrow(/at most 40/);
     expect(() => buildBracketCadJob(BRACKET_DEFAULT_MM, undefined, { drawing_number: '' })).toThrow();
     expect(() => buildFlangeCadJob(FLANGE_DEFAULT_MM, undefined, { title: ' padded ' })).toThrow();
     expect(() => buildBracketCadJob(BRACKET_DEFAULT_MM, undefined, null)).toThrow(/JSON object/);

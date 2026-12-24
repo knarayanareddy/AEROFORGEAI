@@ -376,6 +376,28 @@ class GeneralCadTests(unittest.TestCase):
                 self.assertGreaterEqual(metadata["solid_count"], 1)
                 self.assertTrue((outdir / "model.step").is_file())
 
+    def test_through_hole_cuts_entire_solid_from_center_position(self):
+        box_volume = 0.10 * 0.08 * 0.04
+        request = general_request(
+            [
+                box_feature(),
+                {
+                    "type": "hole",
+                    "diameter_m": 0.02,
+                    "position_m": [0.0, 0.0, 0.0],
+                    "through": True,
+                },
+            ]
+        )
+        outdir = self.tmp / "through-hole-centered"
+        metadata = build_cad(request, outdir)
+        expected_volume = box_volume - math.pi * 0.01 * 0.01 * 0.04
+        self.assertAlmostEqual(
+            metadata["expected_volume_m3"], expected_volume, delta=expected_volume * 1e-4
+        )
+        self.assertTrue(metadata["qa"]["passed"])
+        self.assertTrue((outdir / "model.step").is_file())
+
     def test_new_feature_validation_and_non_intersecting_cut_fail_closed(self):
         box = box_feature()
         invalid = (
@@ -770,6 +792,22 @@ class GeneralCadTests(unittest.TestCase):
                 self.assertAlmostEqual(measurements[("front", "FRONT WIDTH")], 40.0, places=3)
                 self.assertAlmostEqual(measurements[("front", "FRONT HEIGHT")], 8.0, places=3)
 
+    def test_step_import_rejects_surface_only_step(self):
+        cq = _require_cadquery()
+        source = self.tmp / "surface-only.step"
+        _export_step(cq, cq.Face.makePlane(10.0, 10.0), source)
+        encoded = base64.b64encode(source.read_bytes()).decode("ascii")
+        outdir = self.tmp / "surface-only-import"
+        request = {
+            "template": "step-import-3d",
+            "parameters": {"step_base64": encoded, "name": "surface"},
+        }
+        validate_cad_request(request)
+        with self.assertRaisesRegex(ValueError, "no solids"):
+            build_cad(request, outdir)
+        self.assertFalse((outdir / "imported.step").exists())
+        self.assertFalse((outdir / "faces.json").exists())
+
     def test_step_import_preserves_multi_solid_compound(self):
         cq = _require_cadquery()
         compound = cq.Compound.makeCompound(
@@ -1065,6 +1103,224 @@ class GeneralCadTests(unittest.TestCase):
         self.assertEqual(mate_record["axis"], [1.0, 0.0, 0.0])
         self.assertEqual(mate_record["offset_m"], 0.03)
 
+    def test_assembly_angle_mate_rotates_real_geometry_and_metadata(self):
+        box = box_feature()
+        target = {
+            "name": "plate",
+            "features": [box],
+            "translation_m": [-0.12, 0.0, 0.0],
+        }
+        arm_feature = {
+            "type": "box",
+            "length_m": 0.10,
+            "width_m": 0.04,
+            "height_m": 0.02,
+        }
+        axis_cases = {
+            "x": {
+                "expected_rotation": [90.0, 0.0, 0.0],
+                "expected_bounds": {
+                    "x": [0.03, 0.13],
+                    "y": [-0.01, 0.01],
+                    "z": [-0.02, 0.02],
+                },
+            },
+            "y": {
+                "expected_rotation": [0.0, 90.0, 0.0],
+                "expected_bounds": {
+                    "x": [0.07, 0.09],
+                    "y": [-0.02, 0.02],
+                    "z": [-0.05, 0.05],
+                },
+            },
+            "z": {
+                "expected_rotation": [0.0, 0.0, 90.0],
+                "expected_bounds": {
+                    "x": [0.06, 0.10],
+                    "y": [-0.05, 0.05],
+                    "z": [-0.01, 0.01],
+                },
+            },
+        }
+        for axis, expected in axis_cases.items():
+            with self.subTest(axis=axis):
+                outdir = self.tmp / f"angle-mate-{axis}"
+                metadata = build_cad(
+                    {
+                        "template": "assembly-3d",
+                        "parameters": {
+                            "components": [
+                                target,
+                                {
+                                    "name": "arm",
+                                    "features": [arm_feature],
+                                    "translation_m": [0.08, 0.0, 0.0],
+                                    "rotation_deg": [0.0, 0.0, 15.0],
+                                },
+                            ],
+                            "mates": [
+                                {
+                                    "type": "angle",
+                                    "component": "arm",
+                                    "target": "plate",
+                                    "axis": axis,
+                                    "angle_deg": 90.0,
+                                }
+                            ],
+                        },
+                    },
+                    outdir,
+                )
+                self.assertTrue(metadata["qa"]["passed"])
+                self.assertTrue((outdir / "assembly.step").is_file())
+                components = {
+                    item["name"]: item for item in metadata["assembly"]["components"]
+                }
+                self.assertEqual(
+                    components["arm"]["rotation_deg"], expected["expected_rotation"]
+                )
+                self.assertEqual(
+                    components["arm"]["translation_m"], [0.08, 0.0, 0.0]
+                )
+                for bound_axis, pair in expected["expected_bounds"].items():
+                    for actual, wanted in zip(
+                        components["arm"]["bounds_m"][bound_axis], pair
+                    ):
+                        self.assertAlmostEqual(actual, wanted, delta=1e-9)
+                mate = metadata["assembly"]["mates"][0]
+                self.assertEqual(mate["type"], "angle")
+                self.assertEqual(mate["axis"], axis)
+                self.assertEqual(mate["angle_deg"], 90.0)
+                self.assertEqual(
+                    mate["resolved_rotation_deg"], expected["expected_rotation"]
+                )
+                self.assertEqual(
+                    mate["resolved_translation_m"], [0.08, 0.0, 0.0]
+                )
+
+        composition_dir = self.tmp / "angle-mate-composed"
+        composition = build_cad(
+            {
+                "template": "assembly-3d",
+                "parameters": {
+                    "components": [
+                        {
+                            "name": "plate",
+                            "features": [box],
+                            "translation_m": [-0.12, 0.0, 0.0],
+                            "rotation_deg": [0.0, 0.0, 30.0],
+                        },
+                        {
+                            "name": "arm",
+                            "features": [arm_feature],
+                            "translation_m": [0.08, 0.0, 0.0],
+                        },
+                    ],
+                    "mates": [
+                        {
+                            "type": "angle",
+                            "component": "arm",
+                            "target": "plate",
+                            "axis": "z",
+                            "angle_deg": 90.0,
+                        }
+                    ],
+                },
+            },
+            composition_dir,
+        )
+        self.assertTrue(composition["qa"]["passed"])
+        arm = {
+            item["name"]: item for item in composition["assembly"]["components"]
+        }["arm"]
+        self.assertEqual(arm["rotation_deg"], [0.0, 0.0, 120.0])
+        angle = math.radians(120.0)
+        half_x = abs(math.cos(angle)) * 0.05 + abs(math.sin(angle)) * 0.02
+        half_y = abs(math.sin(angle)) * 0.05 + abs(math.cos(angle)) * 0.02
+        for actual, wanted in zip(arm["bounds_m"]["x"], [0.08 - half_x, 0.08 + half_x]):
+            self.assertAlmostEqual(actual, wanted, delta=1e-9)
+        for actual, wanted in zip(arm["bounds_m"]["y"], [-half_y, half_y]):
+            self.assertAlmostEqual(actual, wanted, delta=1e-9)
+        faces = json.loads((composition_dir / "faces.json").read_text(encoding="utf-8"))
+        self.assertEqual(faces["assembly"]["mates"][0]["resolved_rotation_deg"], [0.0, 0.0, 120.0])
+
+    def test_feature_history_is_ordered_and_redacted(self):
+        general_dir = self.tmp / "general-history"
+        metadata = build_cad(
+            general_request(
+                [
+                    box_feature(),
+                    {
+                        "type": "hole",
+                        "diameter_m": 0.02,
+                        "position_m": [0.0, 0.0, 0.0],
+                        "through": True,
+                    },
+                    {"type": "translate", "vector_m": [0.01, 0.0, 0.0]},
+                ]
+            ),
+            general_dir,
+        )
+        history = metadata["feature_history"]
+        self.assertEqual([item["index"] for item in history], [0, 1, 2])
+        self.assertEqual([item["type"] for item in history], ["box", "hole", "translate"])
+        self.assertEqual(history[0]["solid_count"], 1)
+        self.assertGreater(history[0]["volume_m3"], history[1]["volume_m3"])
+        self.assertEqual(history[1]["summary"]["through"], True)
+        self.assertEqual(history[2]["summary"]["vector_m"], [0.01, 0.0, 0.0])
+        self.assertGreater(history[2]["bounds_m"]["x"][0], history[0]["bounds_m"]["x"][0])
+        faces = json.loads((general_dir / "faces.json").read_text(encoding="utf-8"))
+        self.assertEqual(faces["feature_history"], history)
+
+        assembly_dir = self.tmp / "assembly-history"
+        assembly = build_cad(
+            {
+                "template": "assembly-3d",
+                "parameters": {
+                    "components": [
+                        {
+                            "name": "base",
+                            "features": [box_feature(), {"type": "translate", "vector_m": [0.0, 0.0, 0.02]}],
+                        },
+                        {
+                            "name": "pin",
+                            "features": [{"type": "cylinder", "radius_m": 0.01, "height_m": 0.02}],
+                            "translation_m": [0.12, 0.0, 0.0],
+                        },
+                    ],
+                },
+            },
+            assembly_dir,
+        )
+        assembly_history = assembly["feature_history"]
+        self.assertEqual(
+            [item["component"] for item in assembly_history], ["base", "pin"]
+        )
+        self.assertEqual([item["type"] for item in assembly_history], ["component", "component"])
+        self.assertEqual(
+            [item["type"] for item in assembly_history[0]["features"]],
+            ["box", "translate"],
+        )
+        self.assertEqual(assembly_history[1]["bounds_m"]["x"], [0.11, 0.13])
+        assembly_faces = json.loads((assembly_dir / "faces.json").read_text(encoding="utf-8"))
+        self.assertEqual(assembly_faces["feature_history"], assembly_history)
+
+        cq = _require_cadquery()
+        source = self.tmp / "history-source.step"
+        _export_step(cq, cq.Workplane("XY").box(0.04, 0.03, 0.02).val(), source)
+        encoded = base64.b64encode(source.read_bytes()).decode("ascii")
+        imported_dir = self.tmp / "import-history"
+        imported = build_cad(
+            {
+                "template": "step-import-3d",
+                "parameters": {"step_base64": encoded, "name": "secret-free"},
+            },
+            imported_dir,
+        )
+        self.assertNotIn("feature_history", imported)
+        self.assertNotIn(encoded, (imported_dir / "faces.json").read_text(encoding="utf-8"))
+        self.assertNotIn(encoded, json.dumps(metadata))
+
     def test_assembly_mates_validation_rejects_bad_graphs_and_payloads(self):
         box = box_feature()
         components = [
@@ -1092,6 +1348,52 @@ class GeneralCadTests(unittest.TestCase):
             {
                 "components": components,
                 "mates": [{"type": "angle", "component": "a", "target": "b"}],
+            },
+            {
+                "components": components,
+                "mates": [
+                    {"type": "angle", "component": "a", "target": "b", "axis": "w", "angle_deg": 90}
+                ],
+            },
+            {
+                "components": components,
+                "mates": [
+                    {"type": "angle", "component": "a", "target": "b", "axis": [1, 0, 0], "angle_deg": 90}
+                ],
+            },
+            {
+                "components": components,
+                "mates": [{"type": "angle", "component": "a", "target": "b", "axis": "z"}],
+            },
+            {
+                "components": components,
+                "mates": [
+                    {"type": "angle", "component": "a", "target": "b", "axis": "z", "angle_deg": True}
+                ],
+            },
+            {
+                "components": components,
+                "mates": [
+                    {"type": "angle", "component": "a", "target": "b", "axis": "z", "angle_deg": 361}
+                ],
+            },
+            {
+                "components": components,
+                "mates": [
+                    {"type": "angle", "component": "a", "target": "b", "axis": "z", "angle_deg": 90, "offset_m": 0.01}
+                ],
+            },
+            {
+                "components": components,
+                "mates": [
+                    {"type": "angle", "component": "a", "target": "b", "axis": "z", "angle_deg": 90, "component_point_m": [0, 0, 0]}
+                ],
+            },
+            {
+                "components": components,
+                "mates": [
+                    {"type": "coincident", "component": "a", "target": "b", "angle_deg": 90}
+                ],
             },
             {
                 "components": components,

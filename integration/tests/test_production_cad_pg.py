@@ -60,6 +60,36 @@ BRACKET_REQUEST = {
         "corner_radius_m": 0.004,
     },
 }
+MACHINE_3AXIS = {
+    "name": "production-test-3axis-surface",
+    "axes": 3,
+    "max_travel_mm": {"x": 500.0, "y": 500.0, "z": 200.0},
+    "max_feed_mm_min": 2000.0,
+    "max_spindle_rpm": 12000.0,
+    "supports_tool_change": False,
+}
+
+
+def surface_cam(x_bounds: tuple[float, float], y_bounds: tuple[float, float]) -> dict:
+    return {
+        "process": "surface_3d",
+        "process_parameters": {
+            "surface": {
+                "x_mm": [x_bounds[0], 0.0, x_bounds[1]],
+                "y_mm": [y_bounds[0], 0.0, y_bounds[1]],
+                "z_mm": [
+                    [-10.0, 0.0, 10.0],
+                    [-10.0, 0.0, 10.0],
+                    [-10.0, 0.0, 10.0],
+                ],
+            },
+            "tool_diameter_mm": 2.0,
+            "stepover_mm": 1.0,
+            "spindle_rpm": 8000.0,
+            "feed_mm_min": 500.0,
+        },
+        "machine": MACHINE_3AXIS,
+    }
 
 
 class LocalSolverPodExecutor:
@@ -429,6 +459,117 @@ class ProductionCadEndToEndTests(unittest.TestCase):
         if any(name in descriptors for name in ("part.msh", "mesh-gate.json")):
             self.assertTrue({"part.msh", "mesh-gate.json"}.issubset(descriptors), descriptors)
         self.assertGreaterEqual(self.artifact_count(job_id), 5)
+
+    def test_general_3d_cad_job_runs_through_api_worker_and_downloads(self):
+        request = {
+            "schema": "aeroforge.cad-request.v1",
+            "template": "general-3d",
+            "units": "m",
+            "parameters": {
+                "features": [
+                    {
+                        "type": "box",
+                        "length_m": 0.08,
+                        "width_m": 0.04,
+                        "height_m": 0.02,
+                    }
+                ]
+            },
+            "cam": surface_cam((-40.0, 40.0), (-20.0, 20.0)),
+        }
+        receipt = self.submit(request)
+        job_id = receipt["id"]
+        worker = self.make_worker()
+        self.assertEqual(worker.run(max_jobs=1), 1)
+
+        state = self.get_job(job_id)
+        self.assertEqual(state["status"], "succeeded", state.get("error_detail"))
+        descriptors = self.assert_published_artifacts_downloadable(job_id)
+        self.assertTrue(
+            {
+                "model.step",
+                "model.stl",
+                "model.gcode",
+                "model.msh",
+                "mesh-gate.json",
+                "drawing.svg",
+                "drawing.dxf",
+                "drawing.pdf",
+                "drawing.json",
+            }.issubset(descriptors),
+            descriptors,
+        )
+        manifest = json.loads(self.download(job_id, "manifest.json").content.decode("utf-8"))
+        self.assertEqual(manifest["template"], "general-3d")
+        self.assertEqual(manifest["cam"]["gcode"], "model.gcode")
+        self.assertTrue(manifest["drawing"]["passed"])
+        self.assertTrue(self.download(job_id, "drawing.pdf").content.startswith(b"%PDF"))
+        faces = json.loads(self.download(job_id, "faces.json").content.decode("utf-8"))
+        self.assertEqual(faces["template"], "general-3d")
+        self.assertEqual(faces["solid_count"], 1)
+        self.assertEqual(faces["provenance"], "CADQUERY_GENERATED")
+
+    def test_assembly_cad_job_runs_through_api_worker_and_downloads(self):
+        component = {
+            "type": "box",
+            "length_m": 0.04,
+            "width_m": 0.04,
+            "height_m": 0.02,
+        }
+        request = {
+            "schema": "aeroforge.cad-request.v1",
+            "template": "assembly-3d",
+            "units": "m",
+            "parameters": {
+                "name": "plate-pair",
+                "components": [
+                    {
+                        "name": "left-plate",
+                        "features": [component],
+                        "translation_m": [-0.025, 0.0, 0.0],
+                    },
+                    {
+                        "name": "right-plate",
+                        "features": [component],
+                        "translation_m": [0.025, 0.0, 0.0],
+                    },
+                ],
+            },
+            "cam": surface_cam((-45.0, 45.0), (-20.0, 20.0)),
+        }
+        receipt = self.submit(request)
+        job_id = receipt["id"]
+        worker = self.make_worker()
+        self.assertEqual(worker.run(max_jobs=1), 1)
+
+        state = self.get_job(job_id)
+        self.assertEqual(state["status"], "succeeded", state.get("error_detail"))
+        descriptors = self.assert_published_artifacts_downloadable(job_id)
+        self.assertTrue(
+            {
+                "assembly.step",
+                "assembly.stl",
+                "assembly.gcode",
+                "assembly.msh",
+                "mesh-gate.json",
+                "drawing.svg",
+                "drawing.dxf",
+                "drawing.pdf",
+                "drawing.json",
+            }.issubset(descriptors),
+            descriptors,
+        )
+        manifest = json.loads(self.download(job_id, "manifest.json").content.decode("utf-8"))
+        self.assertEqual(manifest["template"], "assembly-3d")
+        self.assertEqual(manifest["cam"]["gcode"], "assembly.gcode")
+        self.assertTrue(manifest["drawing"]["passed"])
+        self.assertTrue(self.download(job_id, "drawing.pdf").content.startswith(b"%PDF"))
+        faces = json.loads(self.download(job_id, "faces.json").content.decode("utf-8"))
+        self.assertEqual(faces["template"], "assembly-3d")
+        self.assertEqual(faces["solid_count"], 2)
+        self.assertEqual(faces["component_count"], 2)
+        self.assertEqual(faces["assembly"]["name"], "plate-pair")
+        self.assertEqual(faces["provenance"], "CADQUERY_ASSEMBLY_GENERATED")
 
     def test_failed_cad_build_publishes_no_artifacts(self):
         receipt = self.submit(WEDGE_REQUEST)

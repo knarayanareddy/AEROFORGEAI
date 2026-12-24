@@ -47,32 +47,33 @@ The useful comparison is therefore split:
 | Capability | CADAM | Current AeroForge | New independent CAD-CAM studio |
 | --- | --- | --- | --- |
 | CAD sketching | No sketch/constraint editor; OpenSCAD source is the model | Original browser 2D sketch editor: lines, polylines, rectangles, circles, arcs, text, dimensions, layers, snap, undo/redo, DXF/SVG/JSON | Reuses the browser 2D sketch document as the part profile input for CAM |
-| 3D/B-rep modeling | CSG mesh through OpenSCAD WASM; no B-rep, NURBS, STEP, or constraints | Server CadQuery 2.5.2/OpenCASCADE templates: fixed `wedge-2d`, `mounting-bracket-3d`, `flange-3d`; `general-3d` JSON feature tree with torus, hole, extrude/revolve/sweep/loft/shell/mirror and linear/circular patterns; meter-declared STEP export and base64 `step-import-3d` with redacted manifest metadata; multi-solid `assembly-3d` with translation-only coincident/distance mates, resolved placement/bounds metadata; STEP re-import QA, STL, tagged Gmsh mesh requiring passed QA; 3-D job drawings (A0–A4 sheets, paper-space layout, custom title blocks, six native DXF dimensions, SVG/DXF/PDF) | Server template pipeline remains the B-rep/drawing path with an explicit feature language and compound assemblies (no angle/rotation mates, visual associative feature tree, or browser B-rep kernel) |
+| 3D/B-rep modeling | CSG mesh through OpenSCAD WASM; no B-rep, NURBS, STEP, or constraints | Server CadQuery 2.5.2/OpenCASCADE templates: fixed `wedge-2d`, `mounting-bracket-3d`, `flange-3d`; `general-3d` JSON feature tree with torus, hole, extrude/revolve/sweep/loft/shell/mirror and linear/circular patterns; meter-declared STEP export and base64 `step-import-3d` with redacted manifest metadata; multi-solid `assembly-3d` with coincident/distance/angle mates, resolved placement/bounds metadata and ordered feature_history; STEP re-import QA, STL, tagged Gmsh mesh requiring passed QA; drawing sheets for all templates including wedge (A0–A4 sheets, paper-space layout, custom title blocks, six native linear plus automatic circular diameter DXF dimensions, SVG/DXF/PDF) | Server template pipeline remains the B-rep/drawing path with an explicit feature language and compound assemblies; the CAD Job panel has a structured feature-tree and assembly editor (not an associative sketch-driven or browser B-rep kernel) |
 | Prompt-driven modeling | LLM writes OpenSCAD source; parameter sliders update locally; agent self-review renders views | Deterministic local drafting prompt parser and server template prompt parser; no LLM and no generated code | Studio stays deterministic/local; no LLM text-to-CAD claim yet |
 | Stock definition | None | Server CAM derives stock from template parameters plus margin, with optional `cam` overrides | Editable stock origin, width, height, thickness in `cam-studio.v1` project |
-| Tool library | None | Fixed profile end mill, diameter-matched drill, and advanced CAM process tools; optional stock/tool/feed/spindle overrides and declarative machine profile | Editable end-mill and drill tools with diameter, flutes, feed, plunge, and spindle fields; persisted in project (no ball-mill type) |
-| Machining operations | None | Server 2.5-D outer profile, bracket/flange drilling, and center-bore pocket; advanced general-template `turning` (2-axis profile with optional finish allowance), `surface_3d` (3-axis heightfield raster finish with direction/tool type), `indexed_4_axis` (indexed drilling), `indexed_5_axis` (indexed A/C drilling), and `contour_5_axis` (linear A/C 5-axis contour path with ball-end mill); machine-limit validation on G-code including A/C rotary limits, G95 feed, and G2/G3 arc extents | Browser-local `facing`, `profile`, `pocket`, and `drill` operations with depth, stepdown, stepover, tool selection, tool-type checks, and stock-bound failures; closed-polyline pockets use inward offsets and bounded core clearing |
+| Tool library | None | Fixed profile end mill, diameter-matched drill, and advanced CAM process tools; optional stock/tool/feed/spindle overrides and declarative machine profile | Editable end-mill, drill, ball-end, and bull-end tools with diameter, corner radius, flutes, feed, plunge, and spindle fields; persisted in project |
+| Machining operations | None | Server 2.5-D outer profile, bracket/flange drilling, and center-bore pocket; advanced general-template `turning` (2-axis profile with optional finish allowance), `surface_3d` (3-axis heightfield raster finish with direction/tool type), `indexed_4_axis` (indexed drilling), `indexed_5_axis` (indexed A/C drilling), and `contour_5_axis` (linear A/C 5-axis contour path with ball-end mill); machine-limit validation on G-code including A/C rotary limits, G95 feed, and G2/G3 arc extents | Browser-local `facing`, `profile`, `pocket`, and `drill` operations with depth, stepdown, stepover, tool selection, tool-type checks, and stock-bound failures; closed-polyline pockets use inward offsets and bounded core clearing; a declared machine-profile gate blocks exports on travel/feed/spindle/tool-change/clearance failures, and operations can be reordered or duplicated |
 | Post-processors | None | Deterministic G-code per process with declarative machine-profile limit checks (not collision simulation or controller certification) | Selectable deterministic post settings (`grbl`, `linuxcnc`, `fanuc`) with unit, work-offset, safe-Z, tool-change, spindle, and footer output; GRBL multi-tool plans fail explicitly |
 | Toolpath preview | None (mesh viewer only) | JSON/G-code artifacts downloadable; no interactive toolpath preview | SVG toolpath preview with stock bounds, operation colors, pass and hole display |
 | Stock-removal simulation | None | None | Lightweight 2D coverage simulation and toolpath playback screen; reports removed area ratio, warnings, and out-of-stock/gouge sample count; stock overruns are plan errors |
 | G-code export | None | `wedge.gcode`/`part.gcode`/`flange.gcode`/`model.gcode`/`imported.gcode`/`assembly.gcode` and `cam-plan.json` through job manifest; advanced plans include machine validation | Local `.gcode` download from the browser plus setup-sheet export; server template G-code remains hash-verified through jobs |
 | Setup sheet | None | CAM summary in `cam-plan.json` and UI gate | Generated setup sheet: stock, tools, operations, estimates, warnings, disclaimer |
 | Offline/local independence | Browser compile, but depends on project backend/Supabase and AI providers for generation | CAD Studio runs offline; server CAD jobs need connected same-origin service | Core browser sketch + CAM plan + preview + simulation + G-code run offline with no server or LLM |
-| Import/export | STL/SCAD/DXF input/output, images, GLB/OBJ/FBX for mesh mode | Browser DXF/SVG/JSON with structurally valid R2000 native DIMENSION entities (round-trip tested); DXF import converts `$INSUNITS` to mm and LWPOLYLINE plus old-style POLYLINE/VERTEX bulges to arcs; server STEP upload validates and normalizes declared units to metres and exports STEP/DXF/STL/MSH/G-code/drawing SVG/DXF/PDF/JSON with A0–A4 sheets, paper-space layout, custom title blocks, six native DXF dimensions, and optional DWG through a configured licensed external converter (none bundled) | Studio project JSON import/export, G-code, setup sheet, path/SVG preview helpers; reuses sketch DXF/SVG/JSON |
+| Import/export | STL/SCAD/DXF input/output, images, GLB/OBJ/FBX for mesh mode | Browser DXF/SVG/JSON with structurally valid R2000 native DIMENSION entities (round-trip tested); DXF import converts `$INSUNITS` to mm and LWPOLYLINE plus old-style POLYLINE/VERTEX bulges to arcs; server STEP upload validates and normalizes declared units to metres and exports STEP/DXF/STL/MSH/G-code/drawing SVG/DXF/PDF/JSON with A0–A4 sheets, paper-space layout, custom title blocks, six native linear plus automatic circular diameter DXF dimensions, and optional DWG through a configured external converter (none bundled) | Studio project JSON import/export, G-code, setup sheet, toolpath SVG, and dimension-free R12 DXF preview; reuses sketch DXF/SVG/JSON |
 | Persistence | Supabase conversations, messages, images, meshes, media storage | Browser localStorage for sketch/latest job; server job store | Browser localStorage for studio project plus project JSON export/import; no multi-user editing |
 | Auth/jobs | Supabase auth, conversation sharing, provider-backed AI jobs | Local bearer harness and fail-closed OIDC production job API with manifest artifacts | Studio remains local; server paths keep existing OIDC/project membership and fail-closed job boundaries |
-| Licenses and dependencies | GPL-3.0 app, bundled GPL OpenSCAD WASM, BSD/LGPL SCAD libraries | Original AeroForge code; CadQuery/Gmsh/SU2 pinned Python stack; no OpenCADStudio/CADAM runtime dependency | Original TypeScript/Python code; no new runtime dependency for the browser studio and no CADAM/OpenSCAD WASM code |
+| Licenses and dependencies | GPL-3.0 app, bundled GPL OpenSCAD WASM, BSD/LGPL SCAD libraries | Original AeroForge code; CadQuery/Gmsh/SU2 pinned Python stack; vendored CADAM/OpenSCAD WASM for browser 3-D modelling; optional OpenCADStudio DWG engine (not bundled) | Original TypeScript/Python CAM code; vendored CADAM/OpenSCAD WASM and Solidcraft render-catalog excerpts (see `docs/asset-provenance.md`) |
 
-## 3. Independence and license statement
+## 3. Asset and license record
 
-The new studio is original AeroForge code. It does not copy CADAM source, does
-not bundle or load OpenSCAD WASM, does not call CADAM or OpenCADStudio at
-runtime or build time, and adds no dependency on either project. The cloned
-CADAM repository under `/tmp/cadam-research` is a research reference only and
-stays outside the workspace. No CADAM code, assets, benchmarks, or vendored
-OpenSCAD binaries are included. Future work must keep the same boundary: use
-the reference for product comparison, not for copied implementation or runtime
-bindings.
+The owner states that a license agreement has been reached with the CADAM and
+OpenCADStudio maintainers and instructed that their assets and engines may be
+used. The current tree vendors CADAM's unmodified OpenSCAD WASM for local
+browser 3-D modelling, uses an optional OpenCADStudio executable for real DWG
+conversion, and uses small MIT OR Apache-2.0 Solidcraft render-catalog excerpts
+for STL preview themes. Details, hashes, notices, and limits are in
+`docs/asset-provenance.md`. No OpenCADStudio binary or Solidcraft brand asset is
+committed. The root AeroForge `LICENSE` for original code remains an owner
+choice.
 
 ## 4. Architecture of the new studio
 
@@ -148,9 +149,9 @@ interface CamStudioProject {
   units: 'mm';
   sketch: CadSketchDocument; // existing aeroforge.cad-sketch.v1
   stock: { originXMm; originYMm; widthMm; heightMm; thicknessMm };
-  tools: ToolDefinition[]; // id, name, type end_mill|drill,
-                           // diameterMm, flutes, feedMmMin, plungeMmMin,
-                           // spindleRpm
+  tools: ToolDefinition[]; // id, name, type end_mill|drill|ball_end_mill|bull_end_mill,
+                           // diameterMm, cornerRadiusMm (bull), flutes,
+                           // feedMmMin, plungeMmMin, spindleRpm
   operations: CamOperation[]; // id, name, enabled, type
                               // facing|profile|pocket|drill, toolId,
                               // targetEntityId|null, depthMm, stepdownMm,
@@ -158,6 +159,8 @@ interface CamStudioProject {
   postId: 'grbl' | 'linuxcnc' | 'fanuc';
   safeZMm: number;
   workOffset: string; // e.g. G54
+  machine?: { name; axes: 3|4|5; travelXMm; travelYMm; travelZMm;
+              maxFeedMmMin; maxSpindleRpm; supportsToolChange; clearanceMm };
 }
 ```
 
@@ -180,6 +183,7 @@ interface CamStudioPlan {
   bounds: Bounds | null;
   estimatedCutLengthMm: number;
   estimatedTimeSec: number;
+  machineValidation: { passed: boolean; checks; errors: string[] };
 }
 ```
 
@@ -211,30 +215,43 @@ interface CamStudioPlan {
   linear/circular patterns, transforms, fillet/chamfer, shell, and boolean
   operations), meter-declared `step-import-3d` (base64 STEP upload, redacted in
   manifests), and `assembly-3d` (named multi-solid compound with assembly name,
-  optional translation-only coincident/distance mates, resolved mates, overall
-  bounds/solid count, and per-component placement/bounds metadata). It is not a
-  visual associative feature tree, an angle/rotation mate modeler, arbitrary
-  scripted CAD, or general B-rep editing. Browser CAD remains a 2.5-D sketch
-  workspace.
-- Drawings are generated for 3-D server jobs: hidden-line projected front, top,
-  right, and isometric views on A0–A4 landscape sheets with border/title block
-  settings, SVG, DXF R2018 with six native linear dimensions and a paper-space
+  optional coincident/distance/angle mates, resolved mates, feature_history,
+  overall bounds/solid count, and per-component placement/bounds metadata). The
+  `angle` mate schema is `{type:"angle", component, target, axis:"x"|"y"|"z", angle_deg}`
+  and composes the target orientation with a target-frame axis rotation;
+  component rotation is overridden. It is not an associative sketch-driven
+  feature tree, arbitrary-geometry constraint solver, arbitrary scripted CAD, or
+  general B-rep editing. The browser CAD Job panel has a structured
+  feature-tree and assembly editor over JSON; browser CAD Studio remains a
+  2.5-D sketch workspace.
+- Drawings are generated for every server CAD job including `wedge-2d`:
+  hidden-line projected front, top, right, and isometric views on A0–A4
+  landscape sheets with border/title block settings (`title`, `drawing_number`,
+  `revision`, `material`, `project`, `approved_by`, `notes`, `sheet_size`),
+  SVG, DXF R2018 with six native linear dimensions, automatic full-circle
+  diameter callouts emitted as native DXF diameter dimensions, and a paper-space
   `Sheet` layout, PDF with Info metadata, and JSON. Unit scale is parsed
   fail-closed from the STEP declaration; the span heuristic was removed. DWG is
-  optional through a configured licensed external converter (ODA File
-  Converter or GNU LibreDWG); no converter is bundled, real conversion is
-  unverified, and the job fails closed when a configured converter is missing or
-  fails, removing all drawing outputs. Associative dimensions, editable
-  paper-space layouts, GD&T, and 2-D drawing generation for the wedge are not
-  implemented.
+  optional through a configured external converter (ODA File Converter, GNU
+  LibreDWG, or OpenCADStudio); no converter is bundled. OpenCADStudio and ODA
+  DXF-to-DWG-to-DXF round trips are verified; real GNU LibreDWG R2000 conversion
+  is verified, with a readback limitation on rotated vertical dimensions.
+  `scripts/setup-dwg-engines.sh` installs the optional ODA and LibreDWG tools.
+  The job fails closed when a configured converter is missing or fails, removing
+  all drawing outputs. Partial-arc callouts, associative dimensions, editable
+  paper-space layouts, GD&T, and tolerance analysis are not implemented.
 - Server CAM adds 2-axis turning (optional finish allowance), 3-axis heightfield
   surface finishing (optional direction/tool type), indexed 4-axis drilling,
   indexed 5-axis A/C drilling, and linear `contour_5_axis` A/C contour paths.
   There is no arbitrary B-rep surface strategy, kinematic singularity or
   collision simulation, adaptive/HSM roughing, turning simulation, tabs,
   lead-in/out, rest machining, fixture avoidance, or tool holder/shank collision
-  simulation. Machine validation checks declared travel/rotary/feed/spindle/
-  axis/tool-change limits only, including G95 turning feed and G2/G3 arc extents.
+  simulation. Machine validation checks declared travel/rotary/feed/spindle/axis/tool-change
+  limits plus rapid clearance (`min_clearance_mm`), tool reach
+  (`max_tool_length_mm`), and simultaneous rotary rate
+  (`max_rotary_speed_deg_min`), including active-feed tracking and G95 turning
+  feed. These are safety screens, not full collision simulation or machine
+  certification.
 - Simulation is a 2-D coverage screen for planning and teaching, not a
   full voxel/dexel material-removal or machine collision proof.
 - Posts are small deterministic dialect presets, not certified controller
@@ -263,27 +280,33 @@ interface CamStudioPlan {
   features, assembly bounds/solid-count metadata, drawing request config and A4
   output, indexed 5-axis A/C G-code and rotary-limit rejection, browser
   closed-polyline pocket clearing, and native DXF round-trip with ezdxf audit.
-- Still not verified: real ODA/LibreDWG conversion, production PostgreSQL DSN
-  and worker, real Kubernetes cluster, deployed OIDC/same-origin service, or
-  physical machining.
+- Not verified at that stage: a real Kubernetes cluster, a deployed
+  OIDC/same-origin service, or physical machining. The production PostgreSQL
+  durable API/worker path was verified separately on 2026-12-23 (**38 tests
+  OK**; see `docs/production-postgres-verification.md`), and ODA/LibreDWG
+  conversion was verified on 2026-12-24 (below).
 
 ### Next work packages
 
-1. **Associative CAD and browser modeling:** visual associative feature tree,
-   angle/rotation mates and broader constraint solving, editable sketch-to-solid
-   workflow, and optional browser B-rep/STEP viewer. Translation-only
-   coincident/distance mates now exist server-side.
-2. **DWG and drawing depth:** deploy a licensed ODA File Converter (or
-   GPL-compliant LibreDWG) on workers and validate a real DWG round-trip;
-   associative dimensions, editable paper-space layouts, GD&T, and editable
-   drawing sheets. Generated A0–A4 sheets with a `Sheet` paper-space layout and
-   six native DXF dimensions now exist.
-3. **CAM depth:** arbitrary B-rep surface machining strategies, kinematic and
-   collision-aware simultaneous 5-axis motion, adaptive clearing, turning
+1. **Associative CAD and browser modeling:** associative sketch-driven feature
+   tree, broader arbitrary-geometry constraint solving (mates now include
+   coincident, distance, and angle on target X/Y/Z axes), editable
+   sketch-to-solid workflow, and optional browser B-rep/STEP viewer. A
+   structured feature-tree and assembly editor now exists in the CAD Job panel.
+2. **DWG and drawing depth:** use the configured ODA File Converter or
+   LibreDWG backend on workers (real conversion verified on 2026-12-24); the
+   remaining work is partial-arc callouts, associative dimensions, editable
+   paper-space layouts, GD&T, and editable drawing sheets. Generated A0–A4
+   sheets for all templates including wedge, with a `Sheet` paper-space layout,
+   six native linear dimensions, and automatic circular diameter dimensions
+   now exist.
+3. **CAM depth:** arbitrary B-rep surface machining strategies, full kinematic
+   and collision-aware simultaneous 5-axis motion, adaptive clearing, turning
    simulation, tabs, lead-in/lead-out, G2/G3 plan output, rest machining,
    fixture/holder collision, and material-aware feeds/speeds. A linear
-   `contour_5_axis` path now exists; G2/G3 arc geometry is validated for
-   external/rendered G-code.
+   `contour_5_axis` path now exists; G2/G3 arc geometry, rapid clearance, tool
+   reach, and simultaneous rotary-rate limits are checked as deterministic
+   safety screens.
 4. **Post framework:** declarative post editor, controller-specific validation,
    backlash/acceleration modeling, and backplot checks.
 5. **Import/viewer parity:** named assembly structure metadata, STEP/BREP
@@ -303,8 +326,9 @@ Checks run on 2026-12-23 in the workspace:
   `CADStudioPanel`, `CADJobPanel`, `cadJobRequest`, panel render, `cadSketch`,
   `cadStudioAgent`).
 - `npm run check:production-profile`, `npm run check:production-bundle`, and
-  `npm run build:production`: passed. The production build contains the studio
-  in the `cad-agent` section and no CADAM/OpenCADStudio runtime.
+  `npm run build:production`: passed. The production build contains the browser
+  studio and vendored CADAM/OpenSCAD WASM runtime in the `cad-agent` section;
+  no OpenCADStudio binary is bundled.
 - Live browser check on the demo dev server (cloud preview): loaded CAD Studio,
   added a 120 × 80 mm rectangle and a Ø8 mm circle through the CAD Studio host
   API, and saw the CAM panel sync to 2 entities and 2 closed targets. Added
@@ -369,9 +393,10 @@ Checks run after the advanced integration:
   were updated to match these verified facts.
 - Not run in this pass: full GitHub Actions CI, production PostgreSQL CAD tests
   (DSN unset), real Kubernetes cluster execution, conversion with a real
-  ODA/LibreDWG binary (only fake converter CLIs were tested), and live browser
-  interaction for the new advanced templates. These remain pending
-  gates; do not treat this pass as production certification.
+  ODA/LibreDWG binary (only fake converter CLIs were tested at that stage;
+  real ODA and LibreDWG conversion passed on 2026-12-24), and live browser
+  interaction for the new advanced templates. These remain pending gates; do
+  not treat this pass as production certification.
 
 Source index:
 
@@ -389,3 +414,92 @@ Source index:
   `src/lib/camStudio.ts`, `src/components/cad/CadCamStudioPanel.tsx`,
   `integration/aeroforge_integration/cam_adapter.py`,
   `integration/aeroforge_integration/cad_runner.py`
+
+### Update 2026-12-23 — parallel agent hardening pass
+
+- Full Python integration suite: **340 tests OK (29 skipped)** after updating
+  the mated-assembly drawing test for six linear plus three circular native DXF
+  dimensions. New Python coverage includes assembly `angle` mates and real
+  geometry rotation, ordered `feature_history`, through-hole positioning,
+  surface-only STEP rejection, Gmsh solid-count mismatch, wedge drawing sheets,
+  title-block `project`/`approved_by`/`notes`, circular diameter callouts,
+  machine `min_clearance_mm`/`max_tool_length_mm`/`max_rotary_speed_deg_min`,
+  rapid-clearance/tool-reach/simultaneous-rotary checks, active-feed G-code
+  validation, indexed rotary retract ordering, STEP unit injection defenses,
+  intent path/unit rejection, HTTP body/cursor limits, and deleted-workdir
+  handling.
+- Coordinator verification (2026-12-23): full Python suite **341 tests OK
+  (29 skipped)**; full frontend suite **621 passed, 4 skipped**; typecheck,
+  ESLint, production profile/build/bundle/static-header checks passed. The
+  live demo browser check confirmed the structured feature-tree editor,
+  assembly angle-mate axis control, drawing project/approved-by/notes fields,
+  wedge drawing settings, and machine clearance/tool-length/rotary-rate sample
+  fields with no console messages. All five advanced CAM processes passed on
+  the visible `general-3d` and `assembly-3d` sample defaults after aligning the
+  shared sample geometry and allowing a 0.001 mm CAD kernel bounding-box pad.
+  Browser CAM studio changes were covered by Vitest and production build
+  checks; a live job submission from the structured editors was not run.
+- Remaining limits are unchanged where not explicitly superseded: no
+  associative sketch-driven B-rep modeler, no partial-arc or GD&T drawing
+  support, and no full collision/kinematic machine simulation or machine
+  certification.
+
+### Update 2026-12-23 — engine and asset integration
+
+- **CADAM browser 3-D modelling:** vendored unmodified OpenSCAD WASM under
+  `public/vendor/cadam/` and added the `CAD Studio — 3-D modelling` panel with
+  block, bracket, and flange examples. A real production-bundle Chromium run
+  under the CSP compiled the block (12 triangles, 40 × 30 × 10 mm), bracket
+  (272 triangles, 60 × 32 × 8 mm), and flange (1,560 triangles, 90 × 90 × 8 mm);
+  STL download and SCAD export worked; there were no CSP or console errors.
+- **Solidcraft shaded preview:** replaced the faint wireframe STL viewer with a
+  Canvas-2D shaded viewer (per-face normals, two-sided Lambert/Blinn-Phong,
+  orbit, zoom, reset, bounded sampling) using small MIT OR Apache-2.0
+  Solidcraft render-catalog excerpts as theme metadata. Focused tests passed
+  (16); a live browser check showed the shaded bracket with a through hole.
+- **OpenCADStudio real DWG engine:** added the optional `opencadstudio` backend.
+  The installed v2026.52 AppImage converted the adapter DXF (78,388 bytes) to a
+  31,470-byte R2018 DWG (`AC1032`) and read it back to a 150,514-byte DXF while
+  preserving dimensions, text, entity counts, layers, and layouts. The binary
+  is not committed; the workflow downloads and checks it in CI.
+- **Production PostgreSQL verification:** a disposable PostgreSQL 16.2 cluster
+  ran migrations `001`–`004` and all five gated suites: **38 tests OK, 0 failed,
+  0 skipped**. New durable E2E tests cover `general-3d` and `assembly-3d`
+  through authenticated API, worker, real CAD runner, and artifact store.
+- **Touching assembly mesh fix:** Gmsh now pairs coincident faces one-to-one
+  when the metadata and Gmsh duplicate counts match and their geometry is
+  equal; it still rejects unmatched or extra faces. The default touching-box
+  `assembly-3d` sample now meshes and completes with its default `surface_3d`
+  CAM through the live browser flow.
+- **Live structured-editor browser flow:** Playwright drove the default
+  `general-3d` feature tree and default `assembly-3d` assembly through the
+  real local API. Both jobs succeeded with STEP QA, mesh, CAM, drawings, and
+  hash-verified downloads, and the Geometry panel loaded both real STL viewers
+  with no console, page, or network errors.
+- **Final local checks (2026-12-23):** full Python suite **347 tests OK, 31
+  skipped** with the real OpenCADStudio test running; full frontend suite **645
+  passed, 4 skipped** across 52 files; `npx tsc --noEmit`, `npx eslint .`, and
+  `git diff --check` passed; production build, CSP headers, release staging,
+  checksum verification, and bundle checks passed; production Playwright **2
+  passed** including OpenSCAD compilation under CSP; live structured-editor
+  Playwright **1 passed** for default `general-3d` and `assembly-3d`.
+- **Still unverified:** a Kubernetes cluster, a deployed OIDC provider and
+  same-origin proxy, S3-compatible object storage, physical machining, collision
+  simulation, and machine certification. The root AeroForge `LICENSE` choice
+  remains an owner decision.
+
+### Update 2026-12-24 — real ODA and GNU LibreDWG verification
+
+- **ODA File Converter 27.11** (AppImage SHA-256
+  `1a6dfa8e944ff544957df73b752db32129721a98fc7897f272783634a47760ce`) converted
+  the real hole-plate drawing DXF to a 22,530-byte R2018 DWG (`AC1032`), and
+  the adapter readback matched dimensions (7), texts (30), entity counts,
+  layers, and layouts with zero audit errors.
+- **GNU LibreDWG 0.15** built from source converted the same drawing to a
+  30,576-byte R2000 DWG (`AC1015`). Readback preserved texts, entity counts,
+  layers, layouts, and dimension block labels, but lost the rotation angle of
+  three vertical linear dimensions. Full content parity is not claimed.
+- `scripts/setup-dwg-engines.sh` installs both optional tools and
+  `docs/dwg-export.md` records commands, hashes, and limits. Focused tests
+  passed **28 tests in 8.479 s**, with 1 skipped (OpenCADStudio was not present
+  in the fresh sandbox).

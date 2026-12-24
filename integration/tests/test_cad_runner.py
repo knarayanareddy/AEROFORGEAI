@@ -103,6 +103,10 @@ class CadRunnerTests(unittest.TestCase):
                     "wedge.msh",
                     "wedge.su2",
                     "wedge.gcode",
+                    "drawing.svg",
+                    "drawing.dxf",
+                    "drawing.pdf",
+                    "drawing.json",
                     "faces.json",
                     "geometry-qa.json",
                     "mesh-gate.json",
@@ -127,12 +131,23 @@ class CadRunnerTests(unittest.TestCase):
                     "wedge.msh",
                     "wedge.su2",
                     "wedge.gcode",
+                    "drawing.svg",
+                    "drawing.dxf",
+                    "drawing.pdf",
+                    "drawing.json",
                     "faces.json",
                     "geometry-qa.json",
                     "mesh-gate.json",
                     "cam-plan.json",
                 },
             )
+            self.assertTrue(manifest["drawing"]["passed"])
+            self.assertEqual(manifest["drawing"]["sheet"], "drawing.pdf")
+            self.assertEqual(manifest["drawing"]["formats"], ["pdf", "dxf", "svg", "json"])
+            self.assertFalse(manifest["drawing"]["dwg_supported"])
+            self.assertEqual(manifest["drawing"]["title_block"]["project"], "AEROFORGE")
+            self.assertTrue((workdir / "wedge.dxf").is_file())
+            self.assertTrue((workdir / "drawing.pdf").read_bytes().startswith(b"%PDF"))
             for item in published.values():
                 self.assertTrue(item["required"])
                 self.assertGreater(item["bytes"], 0)
@@ -215,6 +230,9 @@ class CadRunnerTests(unittest.TestCase):
             "drawing_number": "AF-CUSTOM-01",
             "revision": "C",
             "material": "STEEL 304",
+            "project": "AEROFORGE CUSTOM",
+            "approved_by": "J DOE",
+            "notes": "DEBURR ALL EDGES",
             "sheet_size": "A4",
         }
         request = {**BRACKET_REQUEST, "drawing": drawing}
@@ -236,6 +254,40 @@ class CadRunnerTests(unittest.TestCase):
             self.assertEqual(drawing_json["sheet_size"], "A4")
             for key, value in drawing.items():
                 self.assertEqual(drawing_json["title_block"][key], value)
+            self.assertEqual(title_block["date"], "2026-12-23")
+            svg = (workdir / "drawing.svg").read_text(encoding="utf-8")
+            self.assertIn("AEROFORGE CUSTOM", svg)
+            self.assertIn("J DOE", svg)
+            self.assertIn("DEBURR ALL EDGES", svg)
+
+    def test_runner_generates_wedge_drawing_with_custom_title_block(self):
+        request = {
+            **WEDGE_REQUEST,
+            "drawing": {
+                "title": "WEDGE 10 DEG",
+                "drawing_number": "AF-WEDGE-10",
+                "project": "AEROFORGE WEDGE",
+                "approved_by": "A SMITH",
+                "notes": "REFERENCE ONLY",
+                "sheet_size": "A4",
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            outcome = run_cad_engine(make_context(workdir, request))
+            self.assertEqual(outcome.status, "succeeded", outcome.error_detail)
+            manifest, artifacts = load_publication_artifacts(
+                workdir,
+                expect_engine=ENGINE_ID,
+                expect_engine_version=ENGINE_VERSION,
+            )
+            self.assertIn("wedge.dxf", {artifact.name for artifact in artifacts})
+            self.assertEqual(manifest["drawing"]["sheet_size"], "A4")
+            title_block = manifest["drawing"]["title_block"]
+            for key, value in request["drawing"].items():
+                self.assertEqual(title_block[key], value)
+            self.assertTrue((workdir / "drawing.pdf").read_bytes().startswith(b"%PDF"))
+            self.assertIn("WEDGE 10 DEG", (workdir / "drawing.svg").read_text(encoding="utf-8"))
 
     def test_runner_clears_stale_artifacts_before_validation_failure(self):
         with tempfile.TemporaryDirectory() as tmp:

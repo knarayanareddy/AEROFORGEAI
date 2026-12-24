@@ -37,6 +37,9 @@ export interface MachineProfileInput {
   supports_tool_change: boolean;
   max_a_deg?: number | null;
   max_c_deg?: number | null;
+  min_clearance_mm?: number;
+  max_tool_length_mm?: number | null;
+  max_rotary_speed_deg_min?: number | null;
 }
 
 export interface AdvancedCamInput {
@@ -53,6 +56,9 @@ export interface DrawingConfigInput {
   drawing_number?: string;
   revision?: string;
   material?: string;
+  project?: string;
+  approved_by?: string;
+  notes?: string;
   sheet_size?: DrawingSheetSize;
 }
 
@@ -88,6 +94,7 @@ const MAX_LINEAR_MM = 1_000_000;
 const MAX_FEED = 1_000_000;
 const MAX_SPINDLE_RPM = 1_000_000;
 const MAX_ROTARY_DEG = 360_000;
+const MAX_ROTARY_SPEED_DEG_MIN = 1_000_000;
 const MAX_SURFACE_GRID = 200;
 const MAX_SURFACE_SAMPLES = 50_000;
 const MAX_TURNING_POINTS = 200;
@@ -170,6 +177,9 @@ export function validateMachineProfile(value: unknown): string | null {
     'supports_tool_change',
     'max_a_deg',
     'max_c_deg',
+    'min_clearance_mm',
+    'max_tool_length_mm',
+    'max_rotary_speed_deg_min',
   ]);
   const extra = Object.keys(value).filter((key) => !allowed.has(key));
   if (extra.length > 0) return `Machine profile has unexpected fields: ${extra.join(', ')}.`;
@@ -204,6 +214,22 @@ export function validateMachineProfile(value: unknown): string | null {
     const problem = positiveProblem(value.max_c_deg, 'Machine max_c_deg', MAX_ROTARY_DEG);
     if (problem) return problem;
   }
+  if (value.min_clearance_mm !== undefined) {
+    const problem = positiveProblem(value.min_clearance_mm, 'Machine min_clearance_mm');
+    if (problem) return problem;
+  }
+  if (value.max_tool_length_mm !== undefined && value.max_tool_length_mm !== null) {
+    const problem = positiveProblem(value.max_tool_length_mm, 'Machine max_tool_length_mm');
+    if (problem) return problem;
+  }
+  if (value.max_rotary_speed_deg_min !== undefined && value.max_rotary_speed_deg_min !== null) {
+    const problem = positiveProblem(
+      value.max_rotary_speed_deg_min,
+      'Machine max_rotary_speed_deg_min',
+      MAX_ROTARY_SPEED_DEG_MIN,
+    );
+    if (problem) return problem;
+  }
   return null;
 }
 
@@ -222,6 +248,9 @@ const DRAWING_FIELD_RULES: Array<{
   },
   { key: 'revision', label: 'Drawing revision', maxLength: 8, pattern: /^[A-Za-z0-9]+$/ },
   { key: 'material', label: 'Drawing material', maxLength: 40 },
+  { key: 'project', label: 'Drawing project', maxLength: 40 },
+  { key: 'approved_by', label: 'Drawing approved by', maxLength: 40 },
+  { key: 'notes', label: 'Drawing notes', maxLength: 80 },
 ];
 
 function printableAsciiProblem(text: string): string | null {
@@ -242,6 +271,9 @@ export function validateDrawingConfig(value: unknown): string | null {
     'drawing_number',
     'revision',
     'material',
+    'project',
+    'approved_by',
+    'notes',
     'sheet_size',
   ]);
   const extra = Object.keys(value).filter((key) => !allowed.has(key));
@@ -284,6 +316,9 @@ export function buildDrawingConfig(value?: DrawingConfigInput | null): DrawingCo
   if (value.drawing_number !== undefined) config.drawing_number = value.drawing_number;
   if (value.revision !== undefined) config.revision = value.revision;
   if (value.material !== undefined) config.material = value.material;
+  if (value.project !== undefined) config.project = value.project;
+  if (value.approved_by !== undefined) config.approved_by = value.approved_by;
+  if (value.notes !== undefined) config.notes = value.notes;
   if (value.sheet_size !== undefined) config.sheet_size = value.sheet_size;
   return Object.keys(config).length > 0 ? config : undefined;
 }
@@ -895,11 +930,11 @@ export function validateAdvancedTemplateParameters(
           mate,
           label,
           ['type', 'component', 'target'],
-          ['component_point_m', 'target_point_m', 'axis', 'offset_m'],
+          ['component_point_m', 'target_point_m', 'axis', 'offset_m', 'angle_deg'],
         );
         if (mateKeys) return mateKeys;
-        if (mate.type !== 'coincident' && mate.type !== 'distance') {
-          return `${label}.type must be one of coincident, distance.`;
+        if (mate.type !== 'coincident' && mate.type !== 'distance' && mate.type !== 'angle') {
+          return `${label}.type must be one of coincident, distance, angle.`;
         }
         if (typeof mate.component !== 'string' || !exactNames.has(mate.component)) {
           return `${label}.component must name an existing component.`;
@@ -912,25 +947,41 @@ export function validateAdvancedTemplateParameters(
         if (componentKey === targetKey) {
           return `${label}.component and target must differ.`;
         }
-        for (const pointKey of ['component_point_m', 'target_point_m'] as const) {
-          if (mate[pointKey] !== undefined) {
-            const problem = vector3Problem(mate[pointKey], `${label}.${pointKey}`, -MAX_TRANSLATE_M, MAX_TRANSLATE_M);
-            if (problem) return problem;
+        if (mate.type === 'angle') {
+          const forbidden = (['component_point_m', 'target_point_m', 'offset_m'] as const).filter(
+            (key) => key in mate,
+          );
+          if (forbidden.length > 0) {
+            return `${label}: angle mates must not set ${forbidden.join(', ')}.`;
           }
-        }
-        if (mate.type === 'distance') {
-          if (!('axis' in mate)) return `${label}.axis is required for a distance mate.`;
-          const axisProblem = vector3Problem(mate.axis, `${label}.axis`, -MAX_TRANSLATE_M, MAX_TRANSLATE_M);
-          if (axisProblem) return axisProblem;
-          const axis = mate.axis as number[];
-          if (Math.hypot(axis[0], axis[1], axis[2]) <= 1e-12) {
-            return `${label}.axis must be a non-zero vector.`;
+          if (typeof mate.axis !== 'string' || !['x', 'y', 'z'].includes(mate.axis)) {
+            return `${label}.axis must be one of x, y, z for an angle mate.`;
           }
-          if (!('offset_m' in mate)) return `${label}.offset_m is required for a distance mate.`;
-          const offsetProblem = numberRangeProblem(mate.offset_m, `${label}.offset_m`, -MAX_TRANSLATE_M, MAX_TRANSLATE_M);
-          if (offsetProblem) return offsetProblem;
-        } else if ('axis' in mate || 'offset_m' in mate) {
-          return `${label}: coincident mates must not set axis or offset_m.`;
+          if (!('angle_deg' in mate)) return `${label}.angle_deg is required for an angle mate.`;
+          const angleProblem = numberRangeProblem(mate.angle_deg, `${label}.angle_deg`, -MAX_ANGLE_DEG, MAX_ANGLE_DEG);
+          if (angleProblem) return angleProblem;
+        } else {
+          for (const pointKey of ['component_point_m', 'target_point_m'] as const) {
+            if (mate[pointKey] !== undefined) {
+              const problem = vector3Problem(mate[pointKey], `${label}.${pointKey}`, -MAX_TRANSLATE_M, MAX_TRANSLATE_M);
+              if (problem) return problem;
+            }
+          }
+          if (mate.type === 'distance') {
+            if (!('axis' in mate)) return `${label}.axis is required for a distance mate.`;
+            const axisProblem = vector3Problem(mate.axis, `${label}.axis`, -MAX_TRANSLATE_M, MAX_TRANSLATE_M);
+            if (axisProblem) return axisProblem;
+            const axis = mate.axis as number[];
+            if (Math.hypot(axis[0], axis[1], axis[2]) <= 1e-12) {
+              return `${label}.axis must be a non-zero vector.`;
+            }
+            if (!('offset_m' in mate)) return `${label}.offset_m is required for a distance mate.`;
+            const offsetProblem = numberRangeProblem(mate.offset_m, `${label}.offset_m`, -MAX_TRANSLATE_M, MAX_TRANSLATE_M);
+            if (offsetProblem) return offsetProblem;
+            if ('angle_deg' in mate) return `${label}: distance mates must not set angle_deg.`;
+          } else if ('axis' in mate || 'offset_m' in mate || 'angle_deg' in mate) {
+            return `${label}: coincident mates must not set axis, offset_m, or angle_deg.`;
+          }
         }
         const existingTargets = dependencies.get(componentKey);
         if (existingTargets === undefined) {
@@ -1313,8 +1364,8 @@ export const SAMPLE_GENERAL_PARAMETERS: Record<string, unknown> = {
   features: [
     {
       type: 'box',
-      length_m: 0.04,
-      width_m: 0.02,
+      length_m: 0.029,
+      width_m: 0.029,
       height_m: 0.006,
     },
     {
@@ -1336,13 +1387,13 @@ export const SAMPLE_ASSEMBLY_PARAMETERS: Record<string, unknown> = {
   components: [
     {
       name: 'left',
-      features: [{ type: 'box', length_m: 0.02, width_m: 0.02, height_m: 0.004 }],
-      translation_m: [-0.01, 0, 0],
+      features: [{ type: 'box', length_m: 0.0145, width_m: 0.029, height_m: 0.006 }],
+      translation_m: [-0.00725, 0, 0],
     },
     {
       name: 'right',
-      features: [{ type: 'box', length_m: 0.02, width_m: 0.02, height_m: 0.004 }],
-      translation_m: [0.01, 0, 0],
+      features: [{ type: 'box', length_m: 0.0145, width_m: 0.029, height_m: 0.006 }],
+      translation_m: [0.00725, 0, 0],
     },
   ],
   mates: [
@@ -1350,20 +1401,20 @@ export const SAMPLE_ASSEMBLY_PARAMETERS: Record<string, unknown> = {
       type: 'coincident',
       component: 'right',
       target: 'left',
-      component_point_m: [-0.01, 0, 0],
-      target_point_m: [0.01, 0, 0],
+      component_point_m: [-0.00725, 0, 0],
+      target_point_m: [0.00725, 0, 0],
     },
   ],
 };
 
 export const SAMPLE_SURFACE_PARAMETERS: Record<string, unknown> = {
   surface: {
-    x_mm: [-20, 0, 20],
-    y_mm: [-10, 0, 10],
+    x_mm: [-14.5, 0, 14.5],
+    y_mm: [-14.5, 0, 14.5],
     z_mm: [
-      [-2, 0, 2],
-      [-2, 0, 2],
-      [-2, 0, 2],
+      [-3, 0, 3],
+      [-3, 0, 3],
+      [-3, 0, 3],
     ],
   },
   direction: 'y',
@@ -1376,21 +1427,21 @@ export const SAMPLE_SURFACE_PARAMETERS: Record<string, unknown> = {
 
 export const SAMPLE_TURNING_PARAMETERS: Record<string, unknown> = {
   profile: [
-    { z_mm: 15, diameter_mm: 20 },
-    { z_mm: 0, diameter_mm: 30 },
-    { z_mm: -15, diameter_mm: 30 },
+    { z_mm: 3, diameter_mm: 20 },
+    { z_mm: 0, diameter_mm: 20 },
+    { z_mm: -3, diameter_mm: 29 },
   ],
-  stock_diameter_mm: 40,
+  stock_diameter_mm: 35,
   feed_mm_per_rev: 0.2,
   spindle_rpm: 2000,
-  depth_of_cut_mm: 5,
+  depth_of_cut_mm: 2,
   finish_allowance_mm: 0.5,
 };
 
 export const SAMPLE_INDEXED_PARAMETERS: Record<string, unknown> = {
   holes: [
-    { angle_deg: 0, x_mm: -20, y_mm: -10, depth_mm: 4 },
-    { angle_deg: 90, x_mm: 20, y_mm: 10, depth_mm: 4 },
+    { angle_deg: 0, x_mm: -10, y_mm: -8, depth_mm: 3 },
+    { angle_deg: 90, x_mm: 10, y_mm: 8, depth_mm: 3 },
   ],
   spindle_rpm: 3000,
   feed_mm_min: 400,
@@ -1400,8 +1451,8 @@ export const SAMPLE_INDEXED_PARAMETERS: Record<string, unknown> = {
 
 export const SAMPLE_INDEXED_5_AXIS_PARAMETERS: Record<string, unknown> = {
   holes: [
-    { a_deg: 30, c_deg: 0, x_mm: 10, y_mm: 0, depth_mm: 4 },
-    { a_deg: -30, c_deg: 90, x_mm: 0, y_mm: 10, depth_mm: 4 },
+    { a_deg: 30, c_deg: 0, x_mm: 8, y_mm: 0, depth_mm: 3 },
+    { a_deg: -30, c_deg: 90, x_mm: 0, y_mm: 8, depth_mm: 3 },
   ],
   spindle_rpm: 3000,
   feed_mm_min: 400,
@@ -1429,6 +1480,8 @@ export const SAMPLE_MACHINE_PROFILES: Record<AdvancedCamProcess, MachineProfileI
     max_feed_mm_min: 2000,
     max_spindle_rpm: 12000,
     supports_tool_change: false,
+    min_clearance_mm: 1,
+    max_tool_length_mm: 50,
   },
   turning: {
     name: 'bench-lathe',
@@ -1437,6 +1490,8 @@ export const SAMPLE_MACHINE_PROFILES: Record<AdvancedCamProcess, MachineProfileI
     max_feed_mm_min: 2000,
     max_spindle_rpm: 12000,
     supports_tool_change: false,
+    min_clearance_mm: 1,
+    max_tool_length_mm: 50,
   },
   indexed_4_axis: {
     name: 'bench-4axis-indexed',
@@ -1446,6 +1501,8 @@ export const SAMPLE_MACHINE_PROFILES: Record<AdvancedCamProcess, MachineProfileI
     max_spindle_rpm: 12000,
     supports_tool_change: false,
     max_a_deg: 120,
+    min_clearance_mm: 1,
+    max_tool_length_mm: 50,
   },
   indexed_5_axis: {
     name: 'bench-5axis-indexed',
@@ -1456,6 +1513,8 @@ export const SAMPLE_MACHINE_PROFILES: Record<AdvancedCamProcess, MachineProfileI
     supports_tool_change: false,
     max_a_deg: 120,
     max_c_deg: 360,
+    min_clearance_mm: 1,
+    max_tool_length_mm: 50,
   },
   contour_5_axis: {
     name: 'bench-5axis-contour',
@@ -1466,6 +1525,9 @@ export const SAMPLE_MACHINE_PROFILES: Record<AdvancedCamProcess, MachineProfileI
     supports_tool_change: false,
     max_a_deg: 120,
     max_c_deg: 360,
+    min_clearance_mm: 1,
+    max_tool_length_mm: 50,
+    max_rotary_speed_deg_min: 3600,
   },
 };
 

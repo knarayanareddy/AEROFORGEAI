@@ -261,9 +261,10 @@ components:
             The `su2-wedge` request schema is `WedgeJobRequest`. The
             `cad-parametric` request schema is `CadRequest` (deterministic
             CadQuery/OpenCASCADE geometry, STEP re-import QA, tagged exports,
-            tag-driven Gmsh meshing, engineering drawings for 3-D jobs, and
-            CAM/G-code for `wedge-2d`, `mounting-bracket-3d`, `flange-3d`,
-            `general-3d`, `step-import-3d`, and `assembly-3d`).
+            tag-driven Gmsh meshing, engineering drawings for all CAD templates
+            including `wedge-2d`, and CAM/G-code for `wedge-2d`,
+            `mounting-bracket-3d`, `flange-3d`, `general-3d`, `step-import-3d`,
+            and `assembly-3d`).
     WedgeJobRequest:
       type: object
       additionalProperties: false
@@ -280,14 +281,17 @@ components:
       description: |
         Typed CAD request validated by `cad_contract.validate_cad_request`.
         Parameters must be in metres and match the selected template.
-        Three-dimensional templates publish STEP/STL, mesh, CAM/G-code, and
-        engineering drawing artifacts (`drawing.svg`, `drawing.dxf`,
-        `drawing.pdf`, `drawing.json`). If the worker has a licensed external
-        DWG converter configured through `AEROFORGE_DWG_CONVERTER` (ODA File
-        Converter or GNU LibreDWG), jobs also publish `drawing.dwg` and report
+        All CAD templates publish STEP, mesh, CAM/G-code, and engineering
+        drawing artifacts (`drawing.svg`, `drawing.dxf`, `drawing.pdf`,
+        `drawing.json`). Drawings include projected views, title block data,
+        linear dimensions, and automatic diameter callouts with native DXF
+        dimensions. If the worker has a licensed external DWG converter
+        configured through `AEROFORGE_DWG_CONVERTER` (ODA File Converter or GNU
+        LibreDWG), jobs also publish `drawing.dwg` and report
         `dwg_supported: true`. With no converter configured, no DWG is created
         and the drawing manifest reports `dwg_supported: false`. Optional
-        `drawing` settings customize the 3-D sheet size (A0–A4 landscape) and title block.
+        `drawing` settings customize the sheet size (A0–A4 landscape) and title
+        block, including wedge-2d.
       properties:
         schema: { type: string, const: aeroforge.cad-request.v1 }
         template:
@@ -335,31 +339,42 @@ components:
             with `features` and optional translation/rotation), optional
             assembly `name`, and optional `mates` (1–24 deterministic
             constraints between named components). Each mate has `type`
-            (`coincident` or `distance`), `component`, `target`, optional
-            `component_point_m` and `target_point_m`, and for `distance` a
-            nonzero `axis` and numeric `offset_m`; `coincident` mates reject
-            `axis` and `offset_m`. Self-mates and dependency cycles fail
-            closed. Mates resolve into component placements before the
-            multi-solid compound is built; `faces.json` records the assembly
-            name, overall bounds and solid count, per-component placement and
-            bounds metadata (`assembly.components`), and resolved mate records
-            (`assembly.mates`). Feature-tree and assembly inputs are an
-            explicit JSON language, not arbitrary scripts.
+            (`coincident`, `distance`, or `angle`), `component`, and `target`.
+            `coincident` accepts optional `component_point_m` and
+            `target_point_m` and rejects `axis`, `offset_m`, and `angle_deg`.
+            `distance` requires a nonzero vector `axis` and numeric `offset_m`
+            and rejects `angle_deg`. `angle` requires `axis` (`x`, `y`, or `z`
+            in the target frame) and `angle_deg` in [-360, 360] and rejects
+            component/target points and `offset_m`; it sets the component
+            orientation to the target orientation composed with the rotation
+            about that axis. Self-mates and dependency cycles fail closed.
+            Mates resolve into component placements before the multi-solid
+            compound is built; `faces.json` and geometry metadata record the
+            assembly name, overall bounds and solid count, per-component
+            placement and bounds metadata (`assembly.components`), resolved
+            mate records (`assembly.mates`), and ordered `feature_history`.
+            Feature-tree and assembly inputs are an explicit JSON language, not
+            arbitrary scripts.
         drawing:
           type: object
           additionalProperties: false
           description: |
             Optional engineering drawing title-block and sheet settings for
-            3-D jobs. All fields are optional; blank fields use runner defaults
-            (`AEROFORGE <TEMPLATE>`, `AF-<TEMPLATE>`, revision `A`, material
-            `NOT SPECIFIED`, sheet size `A3`). `sheet_size` accepts landscape
-            `A0`, `A1`, `A2`, `A3`, or `A4`. Text must be printable ASCII
-            without leading or trailing spaces; unknown fields fail closed.
+            all CAD templates, including `wedge-2d`. All fields are optional;
+            blank fields use runner defaults (`AEROFORGE <TEMPLATE>`,
+            `AF-<TEMPLATE>`, revision `A`, material `NOT SPECIFIED`, project
+            `AEROFORGE`, approved_by `NOT APPROVED`, notes `NONE`, sheet size
+            `A3`). `sheet_size` accepts landscape `A0`, `A1`, `A2`, `A3`, or
+            `A4`. Text must be printable ASCII without leading or trailing
+            spaces; unknown fields fail closed.
           properties:
             title: { type: string, minLength: 1, maxLength: 80 }
             drawing_number: { type: string, minLength: 1, maxLength: 32 }
             revision: { type: string, minLength: 1, maxLength: 8 }
             material: { type: string, minLength: 1, maxLength: 40 }
+            project: { type: string, minLength: 1, maxLength: 40 }
+            approved_by: { type: string, minLength: 1, maxLength: 40 }
+            notes: { type: string, minLength: 1, maxLength: 80 }
             sheet_size: { type: string, enum: [A0, A1, A2, A3, A4] }
         cam:
           type: object
@@ -378,9 +393,11 @@ components:
             raster finishing), `indexed_4_axis` (indexed 4-axis drilling),
             `indexed_5_axis` (indexed 5-axis A/C drilling), or
             `contour_5_axis` (simultaneous 5-axis X/Y/Z/A/C contour path).
-            `process` defaults to `milling_2_5d` on the fixed templates and may
-            not be combined with advanced processes there. Machine validation
-            checks declared limits only; it is not collision simulation or
+            `process` defaults to `milling_2_5d` on the fixed templates and             may not be combined with advanced processes there. Machine validation
+            checks declared limits against rendered G-code and also reports
+            rapid-clearance, tool-reach, and simultaneous 5-axis rotary-rate
+            checks in `cam-plan.json` (`checks` and `toolpath_checks`). It is a
+            deterministic safety screen, not full collision simulation or
             machine certification.
           properties:
             stock_thickness_mm: { type: number, minimum: 1.0, maximum: 250.0 }
@@ -424,10 +441,14 @@ components:
               additionalProperties: false
               required: [name, axes, max_travel_mm, max_feed_mm_min, max_spindle_rpm, supports_tool_change]
               description: |
-                Declarative machine profile used to validate G-code limits.
-                Travel limits are symmetric absolute magnitudes around work
-                zero. This is not collision simulation, machine certification,
-                or physical validation.
+                Declarative machine profile used to validate G-code and
+                toolpath limits. Travel limits are symmetric absolute magnitudes
+                around work zero. `min_clearance_mm` sets the required rapid
+                clearance above the part/stock. `max_tool_length_mm` optionally
+                limits cutting reach from the part top. `max_rotary_speed_deg_min`
+                optionally limits simultaneous 5-axis segment rotary rate. This
+                is a deterministic safety screen, not full collision simulation,
+                machine certification, or physical validation.
               properties:
                 name: { type: string, minLength: 1, maxLength: 64 }
                 axes: { type: integer, minimum: 3, maximum: 5 }
@@ -444,6 +465,21 @@ components:
                 max_feed_mm_min: { type: number, exclusiveMinimum: 0 }
                 max_spindle_rpm: { type: number, exclusiveMinimum: 0 }
                 supports_tool_change: { type: boolean }
+                min_clearance_mm:
+                  type: number
+                  exclusiveMinimum: 0
+                  maximum: 1000000
+                  default: 1.0
+                max_tool_length_mm:
+                  description: Optional tool-reach limit; omitted or null disables the check.
+                  oneOf:
+                    - { type: number, exclusiveMinimum: 0, maximum: 1000000 }
+                    - { type: 'null' }
+                max_rotary_speed_deg_min:
+                  description: Optional simultaneous 5-axis rotary-rate limit; omitted or null disables the check.
+                  oneOf:
+                    - { type: number, exclusiveMinimum: 0, maximum: 1000000 }
+                    - { type: 'null' }
     CadIntentRequest:
       type: object
       additionalProperties: false

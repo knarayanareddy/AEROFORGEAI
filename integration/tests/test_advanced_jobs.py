@@ -538,7 +538,19 @@ class AdvancedJobTests(unittest.TestCase):
             dxf_doc = ezdxf.readfile(workdir / "drawing.dxf")
             self.assertIn("Sheet", dxf_doc.layouts)
             dxf_dimensions = list(dxf_doc.modelspace().query("DIMENSION"))
-            self.assertEqual(len(dxf_dimensions), 6)
+            linear_dxf = [entity for entity in dxf_dimensions if int(entity.dimtype) in (0, 1)]
+            circular_dxf = [entity for entity in dxf_dimensions if int(entity.dimtype) == 3]
+            self.assertEqual(len(linear_dxf), 6)
+            self.assertEqual(len(circular_dxf), 3)
+            self.assertEqual(len(dxf_dimensions), 9)
+            self.assertEqual(
+                len([dim for dim in drawing_json["dimensions"] if dim.get("kind") == "linear"]),
+                6,
+            )
+            self.assertEqual(
+                len([dim for dim in drawing_json["dimensions"] if dim.get("kind") == "diameter"]),
+                3,
+            )
             paper_layout = dxf_doc.layouts.get("Sheet")
             layout_attrs = paper_layout.dxf_layout.dxf
             self.assertEqual(float(layout_attrs.get("paper_width")), 594.0)

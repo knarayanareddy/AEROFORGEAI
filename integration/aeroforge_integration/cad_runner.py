@@ -60,10 +60,9 @@ def _publication_files(
         files.append((stl_name, "model/stl"))
     if (workdir / dxf_name).is_file():
         files.append((dxf_name, "image/vnd.dxf"))
-    if template != "wedge-2d":
-        files.extend(DRAWING_FILES)
-        if (workdir / "drawing.dwg").is_file():
-            files.extend(DRAWING_OPTIONAL_FILES)
+    files.extend(DRAWING_FILES)
+    if (workdir / "drawing.dwg").is_file():
+        files.extend(DRAWING_OPTIONAL_FILES)
     files.extend(
         [
             ("faces.json", "application/json"),
@@ -181,7 +180,12 @@ def run_cad_engine(context: JobContext) -> ExecutionOutcome:
         from .cad_adapter import build_cad
         from .cad_contract import validate_cad_request
         from .cam_adapter import generate_cam
-        from .drawing_adapter import generate_drawings
+        from .drawing_adapter import (
+            DEFAULT_APPROVED_BY,
+            DEFAULT_NOTES,
+            DEFAULT_PROJECT,
+            generate_drawings,
+        )
         from .gmsh_adapter import mesh_step
 
         request = validate_cad_request(context.request)
@@ -194,53 +198,62 @@ def run_cad_engine(context: JobContext) -> ExecutionOutcome:
         if not isinstance(qa, dict) or qa.get("passed") is not True:
             raise RuntimeError("CAD geometry QA did not pass")
         drawing_summary: dict[str, Any] | None = None
-        if int(metadata.get("dimension", 0)) == 3:
-            drawing_options = request.get("drawing")
-            drawing_config = drawing_options if isinstance(drawing_options, dict) else {}
-            title = drawing_config.get("title", f"AEROFORGE {template.upper()}")
-            drawing_number = drawing_config.get("drawing_number", f"AF-{template.upper()}")
-            revision = drawing_config.get("revision", "A")
-            material = drawing_config.get("material", "NOT SPECIFIED")
-            sheet_size = drawing_config.get("sheet_size", "A3")
-            drawing = generate_drawings(
-                workdir / f"{stem}.step",
-                workdir,
-                title=title,
-                drawing_number=drawing_number,
-                revision=revision,
-                material=material,
-                sheet_size=sheet_size,
-            )
-            if not isinstance(drawing, dict) or drawing.get("passed") is not True:
-                raise RuntimeError("drawing gate did not pass")
-            title_block = drawing.get("title_block")
-            if not isinstance(title_block, dict) or drawing.get("sheet_size") != sheet_size:
-                raise RuntimeError("drawing gate returned invalid sheet metadata")
-            if (
-                title_block.get("title") != title
-                or title_block.get("drawing_number") != drawing_number
-                or title_block.get("revision") != revision
-                or title_block.get("material") != material
-                or title_block.get("sheet_size") != sheet_size
-            ):
-                raise RuntimeError("drawing gate did not preserve the requested title block")
-            capabilities = drawing.get("capabilities")
-            dwg = capabilities.get("dwg") if isinstance(capabilities, dict) else None
-            dwg_supported = bool(dwg.get("supported")) if isinstance(dwg, dict) else False
-            if dwg_supported and not (workdir / "drawing.dwg").is_file():
-                raise RuntimeError("drawing gate reported DWG support but drawing.dwg is missing")
-            drawing_formats = ["pdf", "dxf", "svg", "json"]
-            drawing_summary: dict[str, Any] = {
-                "passed": True,
-                "sheet": "drawing.pdf",
-                "sheet_size": sheet_size,
-                "title_block": title_block,
-                "formats": drawing_formats,
-                "dwg_supported": dwg_supported,
-            }
-            if dwg_supported:
-                drawing_formats.append("dwg")
-                drawing_summary["dwg"] = "drawing.dwg"
+        drawing_options = request.get("drawing")
+        drawing_config = drawing_options if isinstance(drawing_options, dict) else {}
+        title = drawing_config.get("title", f"AEROFORGE {template.upper()}")
+        drawing_number = drawing_config.get("drawing_number", f"AF-{template.upper()}")
+        revision = drawing_config.get("revision", "A")
+        material = drawing_config.get("material", "NOT SPECIFIED")
+        project = drawing_config.get("project", DEFAULT_PROJECT)
+        approved_by = drawing_config.get("approved_by", DEFAULT_APPROVED_BY)
+        notes = drawing_config.get("notes", DEFAULT_NOTES)
+        sheet_size = drawing_config.get("sheet_size", "A3")
+        drawing = generate_drawings(
+            workdir / f"{stem}.step",
+            workdir,
+            title=title,
+            drawing_number=drawing_number,
+            revision=revision,
+            material=material,
+            project=project,
+            approved_by=approved_by,
+            notes=notes,
+            sheet_size=sheet_size,
+        )
+        if not isinstance(drawing, dict) or drawing.get("passed") is not True:
+            raise RuntimeError("drawing gate did not pass")
+        title_block = drawing.get("title_block")
+        if not isinstance(title_block, dict) or drawing.get("sheet_size") != sheet_size:
+            raise RuntimeError("drawing gate returned invalid sheet metadata")
+        expected_title_block = {
+            "title": title,
+            "drawing_number": drawing_number,
+            "revision": revision,
+            "material": material,
+            "project": project,
+            "approved_by": approved_by,
+            "notes": notes,
+            "sheet_size": sheet_size,
+        }
+        if any(title_block.get(key) != value for key, value in expected_title_block.items()):
+            raise RuntimeError("drawing gate did not preserve the requested title block")
+        capabilities = drawing.get("capabilities")
+        dwg = capabilities.get("dwg") if isinstance(capabilities, dict) else None
+        dwg_supported = bool(dwg.get("supported")) if isinstance(dwg, dict) else False
+        if dwg_supported and not (workdir / "drawing.dwg").is_file():
+            raise RuntimeError("drawing gate reported DWG support but drawing.dwg is missing")
+        drawing_formats = ["pdf", "dxf", "svg", "json"]
+        drawing_summary = {
+            "passed": True,
+            "sheet": "drawing.pdf",
+            "sheet_size": sheet_size,
+            "title_block": title_block,
+            "formats": drawing_formats,
+            "dwg_supported": dwg_supported,
+        }
+        if dwg_supported:
+            drawing_formats.append("dwg")
+            drawing_summary["dwg"] = "drawing.dwg"
         target_size_m = MESH_TARGET_SIZE_M[template]
         mesh_gate = mesh_step(
             workdir / f"{stem}.step",

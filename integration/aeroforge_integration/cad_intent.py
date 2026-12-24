@@ -53,8 +53,16 @@ _DISALLOWED_PATTERNS = (
     r"`",
     r"\$\(",
     r"\b(?:curl|wget|powershell)\b",
+    r"\bfile://",
+    r"\.\.[/\\]",
+    r"(?:^|\s)/(?:etc|proc|home|root|tmp|var|usr)/",
+    r"\b[a-zA-Z]:\\",
 )
 _NONFINITE_PATTERN = r"\b(?:nan|inf|infinity)\b"
+_WEDGE_UNSUPPORTED_ANGLE_UNIT = re.compile(
+    rf"(?<![A-Za-z0-9.]){_NUM}\s*(?:%|rad(?:ian)?s?\b|grad(?:ian)?s?\b|gon\b)",
+    re.IGNORECASE,
+)
 
 _WEDGE_FIELD_PATTERNS = (
     rf"\b(?:theta(?:_deg)?|ramp\s+angle|wedge\s+angle|angle)\s*(?:=|:|is|of)?\s*"
@@ -82,10 +90,17 @@ _FLANGE_NON_FLANGE_PARAMETER = re.compile(
     re.IGNORECASE,
 )
 
+_DIMENSION_SEPARATOR = r"(?:[x×]|\bby\b)"
 _POSITIONAL_DIMENSIONS = re.compile(
-    rf"(?<![a-zA-Z0-9])(?P<v1>{_NUM})\s*(?P<u1>[a-zA-Z]+)\s*[x×]\s*"
-    rf"(?P<v2>{_NUM})\s*(?P<u2>[a-zA-Z]+)\s*[x×]\s*"
+    rf"(?<![a-zA-Z0-9])(?P<v1>{_NUM})\s*(?P<u1>[a-zA-Z]+)\s*{_DIMENSION_SEPARATOR}\s*"
+    rf"(?P<v2>{_NUM})\s*(?P<u2>[a-zA-Z]+)\s*{_DIMENSION_SEPARATOR}\s*"
     rf"(?P<v3>{_NUM})\s*(?P<u3>[a-zA-Z]+)\b",
+    re.IGNORECASE,
+)
+_POSITIONAL_DIMENSIONS_SHARED_UNIT = re.compile(
+    rf"(?<![a-zA-Z0-9])(?P<v1>{_NUM})\s*{_DIMENSION_SEPARATOR}\s*"
+    rf"(?P<v2>{_NUM})\s*{_DIMENSION_SEPARATOR}\s*"
+    rf"(?P<v3>{_NUM})\s*(?P<unit>[a-zA-Z]+)\b",
     re.IGNORECASE,
 )
 
@@ -109,11 +124,11 @@ def _bracket_field_patterns(field: str) -> tuple[str, ...]:
     }
     patterns = [
         rf"\b{labels[field]}\s*(?:=|:|is|of)?\s*{_NUM_GROUP}\s*{_UNIT_GROUP}\b",
-        rf"{_NUM_GROUP}\s*{_UNIT_GROUP}\s+{suffixes[field]}\b",
+        rf"{_NUM_GROUP}\s*{_UNIT_GROUP}\s+{suffixes[field]}\b(?!\s*(?:=|:))",
     ]
     if field == "hole_diameter_m":
         patterns.append(
-            rf"{_NUM_GROUP}\s*{_UNIT_GROUP}\s+(?:hole\s+)?diameter(?:\s+holes?)?\b"
+            rf"{_NUM_GROUP}\s*{_UNIT_GROUP}\s+(?:hole\s+)?diameter(?:\s+holes?)?\b(?!\s*(?:=|:))"
         )
     return tuple(patterns)
 
@@ -153,7 +168,7 @@ def _flange_field_patterns(field: str) -> tuple[str, ...]:
     }
     return (
         rf"\b{labels[field]}\s*(?:=|:|is|of)?\s*{_NUM_GROUP}\s*{_UNIT_GROUP}\b",
-        rf"{_NUM_GROUP}\s*{_UNIT_GROUP}\s+{suffixes[field]}\b",
+        rf"{_NUM_GROUP}\s*{_UNIT_GROUP}\s+{suffixes[field]}\b(?!\s*(?:=|:))",
     )
 
 
@@ -170,6 +185,7 @@ _FLANGE_PATTERNS = {
 _FLANGE_COUNT_PATTERNS = (
     rf"\b(?:bolt\s+hole\s+count|number\s+of\s+bolt\s+holes?|hole\s+count|bolt\s+holes?)\s*(?:=|:|is|of)?\s*(?P<value>\d+(?:\.\d+)?)(?![\d.])(?!\s*(?:mm|cm|m|millimet(?:er|re)s?|inch(?:es)?|in)\b)",
     r"(?<![\d.])(?P<value>\d+(?:\.\d+)?)\s*(?:x\s+)?(?:bolt\s+holes?|holes?\s+(?:on|around)\s+(?:the\s+)?bolt\s+circle)\b",
+    r"(?<![\d.])(?P<value>\d+(?:\.\d+)?)\s*[x×]\s*(?:M?\d+(?:\.\d+)?\s*(?:(?:mm|cm|m|inch(?:es)?|in)\s*)?)?bolt\s+holes?\b",
 )
 _FLANGE_PROPORTIONAL_DEFAULTS = (
     ("bore_diameter_m", 0.4, "bore diameter"),
@@ -208,19 +224,28 @@ def _collect_field(
     is_angle: bool = False,
     field_label: str = "",
 ) -> tuple[float | None, str]:
-    """Return the one consistent value and its widest matching evidence text."""
+    """Return the one consistent value and its widest matching evidence text.
+
+    Every pattern is scanned so a value stated with a trailing word (for
+    example ``120 mm long``) still conflicts with an explicit label value
+    (for example ``length 150 mm``). A lower-precedence match that overlaps a
+    higher-precedence match is discarded: for example the trailing word in
+    ``W=8cm thickness=6mm`` belongs to the next field label, not to width.
+    Duplicate evidence for the same value is harmless and the longest match
+    becomes the recorded evidence.
+    """
     found: list[tuple[float, str]] = []
-    # Patterns are ordered by specificity: an explicit label (for example
-    # "thickness=6mm") takes precedence over a trailing word pattern (for
-    # example "80 mm thick") so a nearby label's value is never re-read.
+    accepted_spans: list[tuple[int, int]] = []
     for pattern in patterns:
         for match in re.finditer(pattern, prompt, re.IGNORECASE):
+            start, end = match.span()
+            if any(not (end <= left or start >= right) for left, right in accepted_spans):
+                continue
             raw = match.group("value")
             unit = match.group("unit")
             value = _angle_value(raw, unit) if is_angle else _length_factor(unit) * _number(raw)
+            accepted_spans.append((start, end))
             found.append((value, match.group(0).strip()))
-        if found:
-            break
     if not found:
         return None, ""
     distinct = {round(value, 12) for value, _ in found}
@@ -253,6 +278,8 @@ def _validate_prompt(prompt: Any) -> str:
 def _parse_wedge(prompt: str) -> dict[str, Any]:
     if _WEDGE_BRACKET_PARAMETER.search(prompt):
         raise ValueError("wedge prompt contains bracket-only fields; use the mounting bracket template")
+    if _WEDGE_UNSUPPORTED_ANGLE_UNIT.search(prompt):
+        raise ValueError("angle must be in degrees (use deg or °, not percentages or radians)")
     if _BARE_WEDGE_ANGLE.search(prompt):
         raise ValueError("angle must include degrees, deg, or °")
     theta, theta_evidence = _collect_field(
@@ -295,7 +322,7 @@ def _parse_bracket(prompt: str) -> dict[str, Any]:
         values[field] = value
         evidence[field] = matched
 
-    # Positional dimensions: "bracket 12cm x 8cm x 6mm".
+    # Positional dimensions: "bracket 12cm x 8cm x 6mm", "bracket 120 by 80 by 6 mm".
     positional = list(_POSITIONAL_DIMENSIONS.finditer(prompt))
     if positional:
         if len(positional) > 1:
@@ -306,6 +333,23 @@ def _parse_bracket(prompt: str) -> dict[str, Any]:
             ("width_m", match.group("v2"), match.group("u2")),
             ("thickness_m", match.group("v3"), match.group("u3")),
         )
+        positional_evidence = match.group(0).strip()
+    else:
+        shared = list(_POSITIONAL_DIMENSIONS_SHARED_UNIT.finditer(prompt))
+        if len(shared) > 1:
+            raise ValueError("multiple positional dimension groups are ambiguous")
+        match = shared[0] if shared else None
+        positional_values = ()
+        if match is not None:
+            positional_values = (
+                ("length_m", match.group("v1"), match.group("unit")),
+                ("width_m", match.group("v2"), match.group("unit")),
+                ("thickness_m", match.group("v3"), match.group("unit")),
+            )
+            positional_evidence = match.group(0).strip()
+        else:
+            positional_evidence = ""
+    if positional_values:
         for field, raw, unit in positional_values:
             parsed = _length_factor(unit) * _number(raw)
             existing = values[field]
@@ -313,9 +357,9 @@ def _parse_bracket(prompt: str) -> dict[str, Any]:
                 raise ValueError(f"conflicting values for {field}: {existing:g} and {parsed:g}")
             if existing is None:
                 values[field] = parsed
-                evidence[field] = match.group(0).strip()
+                evidence[field] = positional_evidence
             else:
-                evidence[field] = max(evidence[field], match.group(0).strip(), key=len)
+                evidence[field] = max(evidence[field], positional_evidence, key=len)
 
     for field in ("length_m", "width_m", "thickness_m"):
         if values[field] is None:

@@ -57,6 +57,9 @@ class CadContractTests(unittest.TestCase):
             CAD_REQUEST_SCHEMA["properties"]["drawing"]["properties"]["sheet_size"]["enum"],
             ["A0", "A1", "A2", "A3", "A4"],
         )
+        drawing_properties = CAD_REQUEST_SCHEMA["properties"]["drawing"]["properties"]
+        for field in ("project", "approved_by", "notes"):
+            self.assertIn(field, drawing_properties)
 
     def test_wedge_request_normalises_numbers(self):
         self.assertEqual(
@@ -330,14 +333,41 @@ class CadContractTests(unittest.TestCase):
                     {**base, "drawing": {"sheet_size": sheet_size}}
                 )
                 self.assertEqual(sized["drawing"], {"sheet_size": sheet_size})
-        with self.assertRaisesRegex(ValueError, "not available for wedge-2d"):
-            validate_cad_request(
-                {
-                    "template": "wedge-2d",
-                    "parameters": {"theta_deg": 10.0},
-                    "drawing": {},
-                }
-            )
+        wedge = validate_cad_request(
+            {
+                "template": "wedge-2d",
+                "parameters": {"theta_deg": 10.0},
+                "drawing": {
+                    "title": "WEDGE",
+                    "drawing_number": "AF-WEDGE-1",
+                    "project": "AEROFORGE",
+                    "approved_by": "J DOE",
+                    "notes": "REMOVE BURRS",
+                },
+            }
+        )
+        self.assertEqual(wedge["drawing"]["title"], "WEDGE")
+        self.assertEqual(wedge["drawing"]["project"], "AEROFORGE")
+        self.assertEqual(wedge["drawing"]["approved_by"], "J DOE")
+        self.assertEqual(wedge["drawing"]["notes"], "REMOVE BURRS")
+        extended = validate_cad_request(
+            {
+                **base,
+                "drawing": {
+                    "project": "AEROFORGE PROPULSION",
+                    "approved_by": "J DOE",
+                    "notes": "DEBURR ALL EDGES",
+                },
+            }
+        )
+        self.assertEqual(
+            extended["drawing"],
+            {
+                "project": "AEROFORGE PROPULSION",
+                "approved_by": "J DOE",
+                "notes": "DEBURR ALL EDGES",
+            },
+        )
 
     def test_advanced_cam_accepts_indexed_5_axis_process(self):
         result = validate_cad_request(
@@ -444,7 +474,7 @@ class CadContractTests(unittest.TestCase):
             ([{"type": "coincident", "component": "boss", "target": "boss"}], "must differ"),
             (
                 [{"type": "coincident", "component": "boss", "target": "base", "offset_m": 0.01}],
-                "must not set axis or offset_m",
+                "must not set axis",
             ),
             ([{"type": "distance", "component": "boss", "target": "base"}], "require axis and offset_m"),
             (
@@ -506,6 +536,16 @@ class CadContractTests(unittest.TestCase):
             ({"material": ""}, "must not be empty"),
             ({"material": "AL\n6061"}, "printable ASCII"),
             ({"material": "M" * 41}, "at most 40"),
+            ({"project": ""}, "must not be empty"),
+            ({"project": "P" * 41}, "at most 40"),
+            ({"project": "BAD\nPROJECT"}, "printable ASCII"),
+            ({"approved_by": ""}, "must not be empty"),
+            ({"approved_by": " PADDED "}, "leading or trailing"),
+            ({"approved_by": "A" * 41}, "at most 40"),
+            ({"notes": ""}, "must not be empty"),
+            ({"notes": "N" * 81}, "at most 80"),
+            ({"notes": "TWO\nLINES"}, "printable ASCII"),
+            ({"project": 5}, "must be a string"),
             ({"sheet_size": "A5"}, "must be A0, A1, A2, A3, or A4"),
             ({"sheet_size": "a3"}, "must be A0, A1, A2, A3, or A4"),
             ({"sheet_size": " A3"}, "must be A0, A1, A2, A3, or A4"),

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy as _copy_module
 import hashlib
 import math
 import re
@@ -77,7 +78,8 @@ _MIRROR_PLANES = ("xy", "xz", "yz")
 _PATTERN_AXES = ("x", "y", "z")
 _HOLE_AXES = ("x", "y", "z")
 _HOLE_DIRECTIONS = ("positive", "negative")
-_MATE_TYPES = ("coincident", "distance")
+_MATE_TYPES = ("coincident", "distance", "angle")
+_MATE_AXES = ("x", "y", "z")
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _-]{0,31}$")
 
 
@@ -902,6 +904,7 @@ def _normalize_mates(
                 "target_point_m",
                 "axis",
                 "offset_m",
+                "angle_deg",
             },
             context=label,
         )
@@ -916,6 +919,37 @@ def _normalize_mates(
             raise ValueError(f"{label}.target must name an existing component")
         if component == target:
             raise ValueError(f"{label}: component and target must differ")
+        if mate_type == "angle":
+            forbidden = sorted(
+                set(raw) & {"component_point_m", "target_point_m", "offset_m"}
+            )
+            if forbidden:
+                raise ValueError(
+                    f"{label}: angle mates must not set {', '.join(forbidden)}"
+                )
+            if "axis" not in raw or "angle_deg" not in raw:
+                raise ValueError(f"{label}: angle mates require axis and angle_deg")
+            axis = raw["axis"]
+            if not isinstance(axis, str) or axis not in _MATE_AXES:
+                raise ValueError(
+                    f"{label}.axis must be one of {', '.join(_MATE_AXES)}"
+                )
+            angle_deg = _number(
+                raw["angle_deg"],
+                f"{label}.angle_deg",
+                low=-MAX_ANGLE_DEG,
+                high=MAX_ANGLE_DEG,
+            )
+            normalized.append(
+                {
+                    "type": "angle",
+                    "component": component,
+                    "target": target,
+                    "axis": axis,
+                    "angle_deg": angle_deg,
+                }
+            )
+            continue
         component_point = _vector3(
             raw["component_point_m"] if "component_point_m" in raw else [0.0, 0.0, 0.0],
             f"{label}.component_point_m",
@@ -936,11 +970,13 @@ def _normalize_mates(
             "target_point_m": target_point,
         }
         if mate_type == "coincident":
-            if "axis" in raw or "offset_m" in raw:
+            if "axis" in raw or "offset_m" in raw or "angle_deg" in raw:
                 raise ValueError(
-                    f"{label}: coincident mates must not set axis or offset_m"
+                    f"{label}: coincident mates must not set axis, offset_m, or angle_deg"
                 )
         else:
+            if "angle_deg" in raw:
+                raise ValueError(f"{label}: distance mates must not set angle_deg")
             if "axis" not in raw or "offset_m" not in raw:
                 raise ValueError(f"{label}: distance mates require axis and offset_m")
             axis = _vector3(
@@ -1009,6 +1045,54 @@ def _rotation_matrix(rotation_deg: list[float]) -> list[list[float]]:
     return _matmul(rot_z, _matmul(rot_y, rot_x))
 
 
+def _axis_rotation_matrix(axis: str, angle_deg: float) -> list[list[float]]:
+    angle = math.radians(float(angle_deg))
+    cosine, sine = math.cos(angle), math.sin(angle)
+    if axis == "x":
+        return [[1.0, 0.0, 0.0], [0.0, cosine, -sine], [0.0, sine, cosine]]
+    if axis == "y":
+        return [[cosine, 0.0, sine], [0.0, 1.0, 0.0], [-sine, 0.0, cosine]]
+    if axis == "z":
+        return [[cosine, -sine, 0.0], [sine, cosine, 0.0], [0.0, 0.0, 1.0]]
+    raise ValueError(f"unsupported rotation axis: {axis!r}")
+
+
+def _rotation_deg_from_matrix(matrix: list[list[float]]) -> list[float]:
+    """Return canonical XYZ Euler degrees for ``Rz * Ry * Rx == matrix``.
+
+    Angles are normalised to (-180, 180]. Gimbal lock uses rx=0, which still
+    reproduces the same orientation. This matches CadQuery's sequential
+    X-then-Y-then-Z rotation in ``_apply_transform``.
+    """
+    if (
+        len(matrix) != 3
+        or any(len(row) != 3 for row in matrix)
+        or not all(math.isfinite(float(value)) for row in matrix for value in row)
+    ):
+        raise ValueError("rotation matrix must be a finite 3x3 matrix")
+    sy = max(-1.0, min(1.0, -float(matrix[2][0])))
+    ry = math.asin(sy)
+    cy = math.cos(ry)
+    if abs(cy) > 1e-9:
+        rx = math.atan2(float(matrix[2][1]), float(matrix[2][2]))
+        rz = math.atan2(float(matrix[1][0]), float(matrix[0][0]))
+    elif sy > 0.0:
+        rx = 0.0
+        rz = -math.atan2(float(matrix[0][1]), float(matrix[0][2]))
+    else:
+        rx = 0.0
+        rz = math.atan2(-float(matrix[0][1]), -float(matrix[0][2]))
+
+    def normalize(radians: float) -> float:
+        degrees = math.degrees(radians)
+        degrees = ((degrees + 180.0) % 360.0) - 180.0
+        if abs(degrees + 180.0) < 1e-9:
+            degrees = 180.0
+        return _clean(degrees)
+
+    return [normalize(rx), normalize(ry), normalize(rz)]
+
+
 def _resolve_assembly_mates(
     components: list[dict[str, Any]], mates: list[dict[str, Any]]
 ) -> tuple[dict[str, dict[str, list[float]]], list[dict[str, Any]]]:
@@ -1041,6 +1125,32 @@ def _resolve_assembly_mates(
         for mate in mates_by_component[name]:
             resolve(mate["target"])
             target_placement = placements[mate["target"]]
+            if mate["type"] == "angle":
+                # Angle mate: component orientation is target orientation
+                # composed with a rotation about the target-frame axis. The
+                # component's configured translation is preserved until a
+                # later coincident/distance mate changes it.
+                composed = _matmul(
+                    _rotation_matrix(target_placement["rotation_deg"]),
+                    _axis_rotation_matrix(mate["axis"], mate["angle_deg"]),
+                )
+                placement["rotation_deg"] = _rotation_deg_from_matrix(composed)
+                resolved.append(
+                    {
+                        "type": "angle",
+                        "component": mate["component"],
+                        "target": mate["target"],
+                        "axis": mate["axis"],
+                        "angle_deg": _clean(mate["angle_deg"]),
+                        "resolved_translation_m": [
+                            _clean(value) for value in placement["translation_m"]
+                        ],
+                        "resolved_rotation_deg": [
+                            _clean(value) for value in placement["rotation_deg"]
+                        ],
+                    }
+                )
+                continue
             rotation = _rotation_matrix(placement["rotation_deg"])
             target_rotation = _rotation_matrix(target_placement["rotation_deg"])
             component_point_world = [
@@ -1079,6 +1189,9 @@ def _resolve_assembly_mates(
                 ],
                 "resolved_translation_m": [
                     _clean(value) for value in placement["translation_m"]
+                ],
+                "resolved_rotation_deg": [
+                    _clean(value) for value in placement["rotation_deg"]
                 ],
             }
             if mate["type"] == "distance":
@@ -1328,29 +1441,91 @@ def _build_primitive(cq: Any, feature: dict[str, Any], context: str) -> Any:
         raise ValueError(f"{context} failed to build: {type(exc).__name__}: {exc}") from exc
 
 
-def _assert_shape(shape: Any, context: str) -> None:
+def _assert_shape(shape: Any, context: str) -> dict[str, Any]:
     if shape is None:
         raise ValueError(f"{context} produced no shape")
     try:
         valid = bool(shape.isValid())
-        solid_count = len(shape.Solids())
-        volume = float(shape.Volume())
-        area = float(shape.Area())
+        solids = list(shape.Solids())
+        solid_count = len(solids)
     except Exception as exc:  # noqa: BLE001
         raise ValueError(f"{context} produced an unreadable shape: {exc}") from exc
     if not valid:
         raise ValueError(f"{context} produced an invalid shape")
     if solid_count < 1:
         raise ValueError(f"{context} is empty (no solids)")
+    try:
+        volume = float(shape.Volume())
+        area = float(shape.Area())
+        bounds = shape.BoundingBox()
+        bounds_values = (
+            float(bounds.xmin),
+            float(bounds.xmax),
+            float(bounds.ymin),
+            float(bounds.ymax),
+            float(bounds.zmin),
+            float(bounds.zmax),
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"{context} produced an unreadable shape: {exc}") from exc
     if not math.isfinite(volume) or volume <= 0.0:
         raise ValueError(f"{context} has zero or non-finite volume")
     if not math.isfinite(area) or area <= 0.0:
         raise ValueError(f"{context} has zero or non-finite area")
+    if any(not math.isfinite(value) for value in bounds_values):
+        raise ValueError(f"{context} has non-finite bounds")
+    if any(bounds_values[index] > bounds_values[index + 1] for index in (0, 2, 4)):
+        raise ValueError(f"{context} has inverted bounds")
+    solid_volumes: list[float] = []
+    for index, solid in enumerate(solids):
+        try:
+            solid_valid = bool(solid.isValid())
+            solid_volume = float(solid.Volume())
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(
+                f"{context} solid {index} is unreadable: {exc}"
+            ) from exc
+        if not solid_valid:
+            raise ValueError(f"{context} solid {index} is invalid")
+        if not math.isfinite(solid_volume) or solid_volume <= 0.0:
+            raise ValueError(
+                f"{context} solid {index} has zero or non-finite volume"
+            )
+        solid_volumes.append(solid_volume)
+    volume_tolerance = max(1e-12, abs(volume) * 1e-6)
+    if abs(sum(solid_volumes) - volume) > volume_tolerance:
+        raise ValueError(
+            f"{context} solid volumes do not match the total shape volume"
+        )
+    return {
+        "solid_count": solid_count,
+        "volume_m3": _clean(volume),
+        "area_m2": _clean(area),
+        "bounds_m": {
+            "x": [round(_clean(bounds_values[0]), 12), round(_clean(bounds_values[1]), 12)],
+            "y": [round(_clean(bounds_values[2]), 12), round(_clean(bounds_values[3]), 12)],
+            "z": [round(_clean(bounds_values[4]), 12), round(_clean(bounds_values[5]), 12)],
+        },
+    }
 
 
-def _build_feature_tree(cq: Any, features: list[dict[str, Any]], context: str) -> Any:
+def _build_feature_tree(
+    cq: Any,
+    features: list[dict[str, Any]],
+    context: str,
+    history: list[dict[str, Any]] | None = None,
+) -> Any:
     workplane = _build_primitive(cq, features[0], f"{context}[0]")
-    _assert_shape(workplane.val(), f"{context}[0]")
+    first_stats = _assert_shape(workplane.val(), f"{context}[0]")
+    if history is not None:
+        history.append(
+            {
+                "index": 0,
+                "type": features[0]["type"],
+                "summary": _copy_module.deepcopy(features[0]),
+                **first_stats,
+            }
+        )
     for index, feature in enumerate(features[1:], start=1):
         label = f"{context}[{index}]"
         feature_type = feature["type"]
@@ -1378,20 +1553,15 @@ def _build_feature_tree(cq: Any, features: list[dict[str, Any]], context: str) -
                 bounds = shape.BoundingBox()
                 axis_index = _HOLE_AXES.index(feature["axis"])
                 sign = 1.0 if feature["direction"] == "positive" else -1.0
+                hole_start = list(feature["position_m"])
                 if feature["through"]:
-                    diagonal = math.sqrt(
-                        (bounds.xmax - bounds.xmin) ** 2
-                        + (bounds.ymax - bounds.ymin) ** 2
-                        + (bounds.zmax - bounds.zmin) ** 2
-                    )
                     axis_min = (bounds.xmin, bounds.ymin, bounds.zmin)[axis_index]
                     axis_max = (bounds.xmax, bounds.ymax, bounds.zmax)[axis_index]
-                    start_coord = feature["position_m"][axis_index]
-                    if sign > 0:
-                        needed = max(0.0, axis_max + 1.0 - start_coord)
-                    else:
-                        needed = max(0.0, start_coord - (axis_min - 1.0))
-                    length = _clean(max(diagonal + 2.0, needed))
+                    # A through hole must cut the whole solid regardless of
+                    # where along the axis the requested position sits. Start
+                    # 1 m beyond one face and pass 1 m beyond the other.
+                    hole_start[axis_index] = axis_min - 1.0 if sign > 0 else axis_max + 1.0
+                    length = _clean((axis_max - axis_min) + 2.0)
                 else:
                     length = feature["depth_m"]
                 tool_axis = [0.0, 0.0, 0.0]
@@ -1399,7 +1569,7 @@ def _build_feature_tree(cq: Any, features: list[dict[str, Any]], context: str) -
                 hole_solid = cq.Solid.makeCylinder(
                     feature["diameter_m"] / 2.0,
                     length,
-                    pnt=cq.Vector(*feature["position_m"]),
+                    pnt=cq.Vector(*hole_start),
                     dir=cq.Vector(*tool_axis),
                 )
                 tool = cq.Workplane("XY").newObject([hole_solid])
@@ -1470,7 +1640,16 @@ def _build_feature_tree(cq: Any, features: list[dict[str, Any]], context: str) -
             raise ValueError(
                 f"{label} ({feature_type}) failed: {type(exc).__name__}: {exc}"
             ) from exc
-        _assert_shape(workplane.val(), label)
+        stats = _assert_shape(workplane.val(), label)
+        if history is not None:
+            history.append(
+                {
+                    "index": index,
+                    "type": feature_type,
+                    "summary": _copy_module.deepcopy(feature),
+                    **stats,
+                }
+            )
     return workplane
 
 
@@ -1512,10 +1691,15 @@ def build_general_shape(
 ) -> tuple[Any, dict[str, Any]]:
     """Build one validated general template and return ``(shape, expected)``."""
     if template == "general-3d":
-        workplane = _build_feature_tree(cq, parameters["features"], "features")
+        history: list[dict[str, Any]] = []
+        workplane = _build_feature_tree(
+            cq, parameters["features"], "features", history=history
+        )
         shape = workplane.val()
         _assert_shape(shape, "general-3d")
-        return shape, _expected_metadata(shape, stem="model")
+        return shape, _expected_metadata(
+            shape, stem="model", extra={"feature_history": history}
+        )
 
     if template == "step-import-3d":
         data = decode_step_bytes(parameters)
@@ -1548,11 +1732,16 @@ def build_general_shape(
         )
         component_shapes: list[Any] = []
         component_metadata: list[dict[str, Any]] = []
+        feature_history: list[dict[str, Any]] = []
         for index, component in enumerate(parameters["components"]):
             name = component["name"]
             placement = placements[name]
+            component_history: list[dict[str, Any]] = []
             workplane = _build_feature_tree(
-                cq, component["features"], f"component {name!r} features"
+                cq,
+                component["features"],
+                f"component {name!r} features",
+                history=component_history,
             )
             workplane = _apply_transform(
                 cq,
@@ -1561,7 +1750,7 @@ def build_general_shape(
                 placement["rotation_deg"],
             )
             shape = workplane.val()
-            _assert_shape(shape, f"component {name!r}")
+            component_stats = _assert_shape(shape, f"component {name!r}")
             bounds = shape.BoundingBox()
             component_metadata.append(
                 {
@@ -1578,6 +1767,27 @@ def build_general_shape(
                         "y": [round(_clean(bounds.ymin), 12), round(_clean(bounds.ymax), 12)],
                         "z": [round(_clean(bounds.zmin), 12), round(_clean(bounds.zmax), 12)],
                     },
+                }
+            )
+            feature_history.append(
+                {
+                    "index": index,
+                    "component": name,
+                    "type": "component",
+                    "summary": {
+                        "name": name,
+                        "translation_m": [
+                            _clean(value) for value in placement["translation_m"]
+                        ],
+                        "rotation_deg": [
+                            _clean(value) for value in placement["rotation_deg"]
+                        ],
+                        "feature_count": len(component_history),
+                    },
+                    "solid_count": component_stats["solid_count"],
+                    "volume_m3": component_stats["volume_m3"],
+                    "bounds_m": component_stats["bounds_m"],
+                    "features": component_history,
                 }
             )
             component_shapes.extend(list(shape.Solids()))
@@ -1608,6 +1818,7 @@ def build_general_shape(
             extra={
                 "component_count": len(parameters["components"]),
                 "assembly": assembly_metadata,
+                "feature_history": feature_history,
             },
         )
 

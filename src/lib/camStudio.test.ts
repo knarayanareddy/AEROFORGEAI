@@ -12,6 +12,11 @@ import {
   POSTS,
   addCamOperation,
   createDefaultCamProject,
+  createDefaultMachineProfile,
+  duplicateCamOperation,
+  exportCamToolpathDxf,
+  exportCamToolpathSvg,
+  moveCamOperation,
   parseCamStudioProject,
   planCamOperations,
   removeCamOperation,
@@ -99,11 +104,65 @@ describe('CAM studio project model', () => {
     expect(project.postId).toBe('grbl');
     expect(project.safeZMm).toBe(10);
     expect(project.workOffset).toBe('G54');
+    expect(project.machine).toEqual({
+      name: 'Generic 3-axis mill', axes: 3, travelXMm: 300, travelYMm: 200, travelZMm: 120,
+      maxFeedMmMin: 5000, maxSpindleRpm: 24000, supportsToolChange: true, clearanceMm: 1,
+    });
+    expect(createDefaultMachineProfile()).toEqual(project.machine);
     expect(POSTS.map((post) => post.id)).toEqual(['grbl', 'linuxcnc', 'fanuc']);
     expect(validateCamStudioProject(project)).toEqual({ ok: true, project });
     const json = serializeCamStudioProject(project);
     expect(json.endsWith('\n')).toBe(true);
     expect(parseCamStudioProject(json)).toEqual(project);
+  });
+
+  it('loads legacy projects without a machine profile with defaults', () => {
+    const project = createDefaultCamProject();
+    const legacy = JSON.parse(JSON.stringify(project)) as Record<string, unknown>;
+    delete legacy.machine;
+    const parsed = parseCamStudioProject(JSON.stringify(legacy));
+    expect(parsed.machine).toEqual(createDefaultMachineProfile());
+    expect(parsed).toEqual(project);
+  });
+
+  it('validates machine profile fields fail-closed', () => {
+    const base = createDefaultCamProject();
+    const badMachines: unknown[] = [
+      null,
+      {},
+      { ...base.machine, extra: true },
+      { ...base.machine, name: '' },
+      { ...base.machine, axes: 2 },
+      { ...base.machine, axes: 6 },
+      { ...base.machine, axes: 3.5 },
+      { ...base.machine, travelXMm: 0 },
+      { ...base.machine, travelYMm: -10 },
+      { ...base.machine, travelZMm: Number.NaN },
+      { ...base.machine, maxFeedMmMin: 0 },
+      { ...base.machine, maxSpindleRpm: -1 },
+      { ...base.machine, supportsToolChange: 'yes' },
+      { ...base.machine, clearanceMm: 0 },
+    ];
+    for (const machine of badMachines) {
+      expect(validateCamStudioProject({ ...base, machine }).ok, JSON.stringify(machine)).toBe(false);
+    }
+  });
+
+  it('validates end-mill, ball-end, bull-end, and drill tool types', () => {
+    const base = createDefaultCamProject();
+    const ball = { ...base.tools[0], type: 'ball_end_mill' };
+    expect(validateCamStudioProject({ ...base, tools: [ball] }).ok).toBe(true);
+    const bull = { ...base.tools[0], type: 'bull_end_mill', cornerRadiusMm: 1 };
+    expect(validateCamStudioProject({ ...base, tools: [bull] }).ok).toBe(true);
+    for (const badTool of [
+      { ...base.tools[0], type: 'ball_end_mill', cornerRadiusMm: 1 },
+      { ...base.tools[0], type: 'bull_end_mill' },
+      { ...base.tools[0], type: 'bull_end_mill', cornerRadiusMm: 0 },
+      { ...base.tools[0], type: 'bull_end_mill', cornerRadiusMm: 4 },
+      { ...base.tools[0], type: 'drill', cornerRadiusMm: 1 },
+    ]) {
+      expect(validateCamStudioProject({ ...base, tools: [badTool] }).ok, JSON.stringify(badTool)).toBe(false);
+    }
   });
 
   it('uses a provided sketch and keeps it independent from the input object', () => {
@@ -200,6 +259,22 @@ describe('CAM studio project model', () => {
     expect(removed.operations.map((item) => item.id)).toEqual(['op-1', 'op-3', 'op-4']);
     expect(addCamOperation(removed, 'facing').operations.map((item) => item.id)).toEqual(['op-1', 'op-3', 'op-4', 'op-5']);
     expect(JSON.stringify(base)).toBe(baseSnapshot);
+  });
+
+  it('moves and duplicates operations deterministically without mutating the input', () => {
+    let project = addCamOperation(projectWithSketch(rectangleSketch()), 'facing');
+    project = addCamOperation(project, 'profile');
+    const snapshot = JSON.stringify(project);
+    const movedUp = moveCamOperation(project, 'op-2', 'up');
+    expect(movedUp.operations.map((item) => item.id)).toEqual(['op-2', 'op-1']);
+    expect(moveCamOperation(movedUp, 'op-2', 'up').operations.map((item) => item.id)).toEqual(['op-2', 'op-1']);
+    expect(moveCamOperation(movedUp, 'op-2', 'down').operations.map((item) => item.id)).toEqual(['op-1', 'op-2']);
+    expect(moveCamOperation(movedUp, 'missing', 'up').operations.map((item) => item.id)).toEqual(['op-2', 'op-1']);
+    const duplicated = duplicateCamOperation(project, 'op-1');
+    expect(duplicated.operations.map((item) => item.id)).toEqual(['op-1', 'op-3', 'op-2']);
+    expect(duplicated.operations[1]).toMatchObject({ id: 'op-3', name: 'Facing copy', type: 'facing', toolId: 'tool-endmill-6' });
+    expect(duplicateCamOperation(project, 'missing')).toEqual(project);
+    expect(JSON.stringify(project)).toBe(snapshot);
   });
 });
 
@@ -572,13 +647,21 @@ describe('CAM toolpath planning', () => {
     const sheet = renderSetupSheet(project, first);
     expect(sheet).toContain('# CAM Setup Sheet — Untitled CAD-CAM project');
     expect(sheet).toContain('130.000 × 90.000 × 6.000 mm');
+    expect(sheet).toContain('Machine: Generic 3-axis mill (3 declared axes)');
+    expect(sheet).toContain('Declared travel: X ±300.000, Y ±200.000, Z ±120.000 mm');
+    expect(sheet).toContain('Declared max feed: 5000.000 mm/min; max spindle: 24000 rpm');
     expect(sheet).toContain('Post: linuxcnc');
-    expect(sheet).toContain('Automatic tool change: supported by post');
+    expect(sheet).toContain('Post automatic tool change: supported by post');
+    expect(sheet).toContain('Machine limit gate');
+    expect(sheet).toContain('Gate result: PASSED');
+    expect(sheet).toContain('Safe-Z clearance: PASS');
     expect(sheet).toContain('tool-endmill-6');
+    expect(sheet).toContain('(end_mill)');
     expect(sheet).toContain('**Facing** (`op-1`, facing) — enabled');
     expect(sheet).toContain('**Outer profile** (`op-2`, profile) — enabled');
     expect(sheet).toContain('Plan status: PASSED');
-    expect(sheet).toContain('not machine-validated or certified');
+    expect(sheet).toContain('checked only against the declared machine profile limits');
+    expect(sheet).toContain('not machine-certified');
     expect(sheet).toBe(renderSetupSheet(project, second));
   });
 });
@@ -602,7 +685,7 @@ describe('CAM G-code posts', () => {
     const linuxcnc = renderCamGcode(richProject('linuxcnc'));
     const fanuc = renderCamGcode(richProject('fanuc'));
     for (const gcode of [grbl, linuxcnc, fanuc]) {
-      for (const token of ['G21', 'G90', 'G94', 'G17', 'G40', 'G49', 'G54', 'G0 Z10.000', 'G1 Z', 'M30', '(STARTING PLAN - NOT MACHINE VALIDATED)']) {
+      for (const token of ['G21', 'G90', 'G94', 'G17', 'G40', 'G49', 'G54', 'G0 Z10.000', 'G1 Z', 'M30', '(STARTING PLAN - DECLARED MACHINE LIMITS ONLY, NOT CERTIFIED)']) {
         expect(gcode).toContain(token);
       }
       expect(gcode).not.toMatch(/\b(?:NaN|Infinity)\b/);
@@ -700,5 +783,146 @@ describe('CAM stock-removal simulation', () => {
     expect(first.cols).toBe(24);
     expect(first.rows).toBe(17);
     expect(first.removedRatio).toBeGreaterThan(0);
+  });
+});
+
+describe('CAM machine profile gate, tool types, and path exports', () => {
+  function withFirstTool(project: CamStudioProject, patch: Partial<CamStudioProject['tools'][number]>): CamStudioProject {
+    return { ...project, tools: project.tools.map((tool, index) => (index === 0 ? { ...tool, ...patch } : tool)) };
+  }
+
+  it('supports ball-end and bull-end facing with bounded stepover and depth', () => {
+    const ballProject = withFirstTool(projectWithSketch(rectangleSketch()), { type: 'ball_end_mill' });
+    const ballFacing = addCamOperation(ballProject, 'facing');
+    const tooWide = planCamOperations(ballFacing);
+    expect(tooWide.passed).toBe(false);
+    expect(tooWide.errors.join(' ')).toMatch(/Ball-end facing stepover/i);
+    const bounded = updateCamOperation(ballFacing, 'op-1', { stepoverPercent: 40, stepdownMm: 0.25 });
+    const boundedPlan = planCamOperations(bounded);
+    expect(boundedPlan.passed).toBe(true);
+    expect(boundedPlan.operations[0].warnings.join(' ')).toMatch(/cusp height/i);
+    expect(boundedPlan.warnings.join(' ')).toMatch(/cusp height/i);
+    expect(simulateStockRemoval(bounded, boundedPlan, 20)).toMatchObject({
+      machineGatePassed: true,
+      toolTypes: ['ball_end_mill'],
+    });
+    const tooDeep = updateCamOperation(bounded, 'op-1', { stepdownMm: 4, depthMm: 4 });
+    expect(planCamOperations(tooDeep).errors.join(' ')).toMatch(/stepdown.*radius/i);
+
+    const bullProject = withFirstTool(projectWithSketch(rectangleSketch()), { type: 'bull_end_mill', cornerRadiusMm: 1 });
+    const bullFacing = addCamOperation(bullProject, 'facing');
+    const bullPlan = planCamOperations(bullFacing);
+    expect(bullPlan.passed).toBe(true);
+    expect(bullPlan.operations[0].warnings.join(' ')).toMatch(/scallop height/i);
+    const bullTooWide = planCamOperations(updateCamOperation(bullFacing, 'op-1', { stepoverPercent: 65 }));
+    expect(bullTooWide.passed).toBe(false);
+    expect(bullTooWide.errors.join(' ')).toMatch(/Bull-end facing stepover/i);
+
+    const ballProfile = updateCamOperation(addCamOperation(ballProject, 'profile'), 'op-1', { toolId: 'tool-endmill-6' });
+    expect(planCamOperations(ballProfile).errors.join(' ')).toMatch(/Profile operation requires an end_mill tool type/i);
+    const ballPocket = updateCamOperation(addCamOperation(ballProject, 'pocket'), 'op-1', { toolId: 'tool-endmill-6' });
+    expect(planCamOperations(ballPocket).errors.join(' ')).toMatch(/Pocket operation requires an end_mill tool type/i);
+  });
+
+  it('fails closed when a plan exceeds declared machine limits', () => {
+    const facing = addCamOperation(projectWithSketch(rectangleSketch()), 'facing');
+    expect(planCamOperations(facing).passed).toBe(true);
+    const withMachine = (patch: Partial<CamStudioProject['machine']>) => ({
+      ...facing,
+      machine: { ...facing.machine, ...patch },
+    });
+
+    const feedLimited = planCamOperations(withMachine({ maxFeedMmMin: 500 }));
+    expect(feedLimited.passed).toBe(false);
+    expect(feedLimited.errors.join(' ')).toMatch(/cutting feed 600\.000 mm\/min exceeds machine max feed 500\.000/i);
+    expect(feedLimited.machineValidation.passed).toBe(false);
+    expect(feedLimited.machineValidation.maxCuttingFeedMmMin).toBe(600);
+    expect(feedLimited.machineValidation.checks.find((check) => check.id === 'feed')).toMatchObject({ passed: false });
+
+    const spindleLimited = planCamOperations(withMachine({ maxSpindleRpm: 10000 }));
+    expect(spindleLimited.errors.join(' ')).toMatch(/spindle 12000 rpm exceeds machine max spindle 10000/i);
+    expect(spindleLimited.machineValidation.checks.find((check) => check.id === 'spindle')).toMatchObject({ passed: false });
+
+    const shortTravel = planCamOperations(withMachine({ travelXMm: 100 }));
+    expect(shortTravel.errors.join(' ')).toMatch(/machine travel: op-1: X 122\.000 mm exceeds declared machine travel/i);
+    expect(shortTravel.machineValidation.checks.find((check) => check.id === 'travel')).toMatchObject({ passed: false });
+    const shortZTravel = planCamOperations(withMachine({ travelZMm: 5 }));
+    expect(shortZTravel.errors.join(' ')).toMatch(/Z 10\.000 mm exceeds declared machine travel/i);
+
+    const lowClearance = planCamOperations(withMachine({ clearanceMm: 11 }));
+    expect(lowClearance.errors.join(' ')).toMatch(/safe Z 10\.000 mm is below declared clearance 11\.000 mm/i);
+    expect(lowClearance.machineValidation.checks.find((check) => check.id === 'clearance')).toMatchObject({ passed: false });
+
+    expect(() => renderCamGcode(withMachine({ maxFeedMmMin: 500 }))).toThrow(/CAM plan has errors/);
+    const bypassed = { ...feedLimited, errors: [], passed: true };
+    expect(() => renderCamGcode(withMachine({ maxFeedMmMin: 500 }), bypassed)).toThrow(/CAM machine limit gate failed/i);
+
+    const sheet = renderSetupSheet(withMachine({ maxSpindleRpm: 10000 }), spindleLimited);
+    expect(sheet).toContain('Gate result: FAILED');
+    expect(sheet).toContain('Spindle limit: FAIL');
+    expect(simulateStockRemoval(withMachine({ maxFeedMmMin: 500 }), feedLimited, 20).machineGatePassed).toBe(false);
+  });
+
+  it('requires both machine and post automatic tool change support for multi-tool plans', () => {
+    let project = projectWithSketch(rectangleSketch());
+    project = addCamOperation(project, 'facing');
+    project = addCamOperation(project, 'profile');
+    project = { ...project, postId: 'linuxcnc' };
+    expect(planCamOperations(project).passed).toBe(true);
+
+    const noAtc = { ...project, machine: { ...project.machine, supportsToolChange: false } };
+    const noAtcPlan = planCamOperations(noAtc);
+    expect(noAtcPlan.passed).toBe(false);
+    expect(noAtcPlan.errors.join(' ')).toMatch(/requires automatic tool change.*supportsToolChange=false/i);
+    expect(noAtcPlan.machineValidation.checks.find((check) => check.id === 'tool_change')).toMatchObject({ passed: false });
+    expect(() => renderCamGcode(noAtc, { ...noAtcPlan, errors: [], passed: true })).toThrow(/CAM machine limit gate failed/i);
+
+    const grblPlan = planCamOperations({ ...project, postId: 'grbl' });
+    expect(grblPlan.passed).toBe(false);
+    expect(grblPlan.errors.join(' ')).toMatch(/grbl cannot execute automatic tool changes/i);
+    expect(grblPlan.machineValidation.checks.find((check) => check.id === 'tool_change')).toMatchObject({ passed: false });
+  });
+
+  it('exports deterministic SVG and dimension-free R12 DXF toolpath previews', () => {
+    const sketch = sketchWith([
+      { op: 'add_rectangle', origin: { x: 0, y: 0 }, width: 120, height: 80 },
+      { op: 'add_circle', center: { x: 60, y: 40 }, radius: 4 },
+    ]);
+    let project = projectWithSketch(sketch);
+    project = addCamOperation(project, 'facing');
+    project = addCamOperation(project, 'profile');
+    project = addCamOperation(project, 'drill');
+    project = { ...project, postId: 'linuxcnc' };
+    const plan = planCamOperations(project);
+    expect(plan.passed).toBe(true);
+
+    const svg = exportCamToolpathSvg(project, plan);
+    expect(svg.startsWith('<?xml version="1.0" encoding="UTF-8"?>')).toBe(true);
+    expect(svg).toContain('<svg xmlns="http://www.w3.org/2000/svg"');
+    expect(svg).toContain('data-operation="op-1"');
+    expect(svg).toContain('data-type="drill"');
+    expect(svg).toContain('data-stock="true"');
+    expect(svg).toContain('Machine limit gate: PASSED');
+    expect(svg).toContain('<polyline');
+    expect(svg).toContain('<circle');
+    expect(svg).not.toMatch(/NaN|Infinity/);
+    expect(exportCamToolpathSvg(project, plan)).toBe(svg);
+
+    const dxf = exportCamToolpathDxf(project, plan);
+    expect(dxf).toContain('\n$ACADVER\n1\nAC1009\n');
+    expect(dxf).toContain('\n$INSUNITS\n70\n4\n');
+    expect(dxf).toContain('\n2\nSTOCK\n');
+    expect(dxf).toContain('\n2\nTOOLPATH\n');
+    expect(dxf).toContain('\n2\nHOLES\n');
+    expect(dxf).toContain('\n0\nLINE\n');
+    expect(dxf).toContain('\n0\nCIRCLE\n');
+    expect(dxf).not.toContain('DIMENSION');
+    expect(dxf.endsWith('0\nEOF\n')).toBe(true);
+    expect(exportCamToolpathDxf(project, plan)).toBe(dxf);
+
+    expect(() => exportCamToolpathSvg(createDefaultCamProject())).toThrow(/no toolpaths/i);
+    expect(() => exportCamToolpathDxf({ ...project, name: '' })).toThrow(/Invalid CAM studio project/i);
+    const failed = planCamOperations({ ...project, postId: 'grbl' });
+    expect(() => exportCamToolpathSvg(project, failed)).toThrow(/CAM plan has errors/i);
   });
 });

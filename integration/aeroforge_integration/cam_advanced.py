@@ -14,9 +14,11 @@ processes:
 
 It also validates a declarative machine profile and checks rendered G-code
 against the declared travel, rotary, feed, spindle, axis, and tool-change
-limits. It does not execute G-code, simulate collisions, certify a machine, or
-claim physical validation. All generated output is a deterministic starting
-plan; an operator must review it before machining.
+limits. Optional profile limits add rapid-clearance, tool-reach, and
+simultaneous 5-axis rotary-rate checks. It does not execute G-code, simulate
+full collisions, certify a machine, or claim physical validation. All generated
+output is a deterministic starting plan; an operator must review it before
+machining.
 """
 from __future__ import annotations
 
@@ -56,6 +58,7 @@ _MAX_LINEAR_MM = 1_000_000.0
 _MAX_FEED = 1_000_000.0
 _MAX_SPINDLE_RPM = 1_000_000.0
 _MAX_ROTARY_DEG = 360_000.0
+_MAX_ROTARY_SPEED_DEG_MIN = 1_000_000.0
 _MAX_SURFACE_GRID = 200
 _MAX_SURFACE_SAMPLES = 50_000
 _MAX_TURNING_POINTS = 200
@@ -163,7 +166,13 @@ def validate_machine_profile(profile: Any) -> dict[str, Any]:
             "max_spindle_rpm",
             "supports_tool_change",
         ),
-        optional=("max_a_deg", "max_c_deg"),
+        optional=(
+            "max_a_deg",
+            "max_c_deg",
+            "min_clearance_mm",
+            "max_tool_length_mm",
+            "max_rotary_speed_deg_min",
+        ),
     )
     name = profile["name"]
     if (
@@ -210,6 +219,28 @@ def validate_machine_profile(profile: Any) -> dict[str, Any]:
             "max_c_deg",
             maximum=_MAX_ROTARY_DEG,
         )
+    min_clearance_mm = _positive(
+        profile.get("min_clearance_mm", 1.0),
+        "min_clearance_mm",
+        maximum=_MAX_LINEAR_MM,
+    )
+    max_tool_length_mm: float | None = None
+    if "max_tool_length_mm" in profile and profile["max_tool_length_mm"] is not None:
+        max_tool_length_mm = _positive(
+            profile["max_tool_length_mm"],
+            "max_tool_length_mm",
+            maximum=_MAX_LINEAR_MM,
+        )
+    max_rotary_speed_deg_min: float | None = None
+    if (
+        "max_rotary_speed_deg_min" in profile
+        and profile["max_rotary_speed_deg_min"] is not None
+    ):
+        max_rotary_speed_deg_min = _positive(
+            profile["max_rotary_speed_deg_min"],
+            "max_rotary_speed_deg_min",
+            maximum=_MAX_ROTARY_SPEED_DEG_MIN,
+        )
     max_feed = _positive(profile["max_feed_mm_min"], "max_feed_mm_min", maximum=_MAX_FEED)
     max_spindle = _positive(
         profile["max_spindle_rpm"], "max_spindle_rpm", maximum=_MAX_SPINDLE_RPM
@@ -226,6 +257,9 @@ def validate_machine_profile(profile: Any) -> dict[str, Any]:
         "max_feed_mm_min": max_feed,
         "max_spindle_rpm": max_spindle,
         "supports_tool_change": supports_tool_change,
+        "min_clearance_mm": min_clearance_mm,
+        "max_tool_length_mm": max_tool_length_mm,
+        "max_rotary_speed_deg_min": max_rotary_speed_deg_min,
     }
 
 
@@ -246,6 +280,7 @@ def _default_machine(process: str) -> dict[str, Any]:
         "max_feed_mm_min": 5000.0,
         "max_spindle_rpm": 30000.0,
         "supports_tool_change": False,
+        "min_clearance_mm": 1.0,
     }
     if process == "indexed_4_axis":
         profile["max_a_deg"] = 360.0
@@ -396,6 +431,8 @@ def validate_gcode_against_machine(gcode: Any, machine: Any) -> dict[str, Any]:
     saw_m30 = False
     plane = "G17"
     feed_mode = "G94"
+    active_feed: float | None = None
+    motion_mode: int | None = None
     current_spindle: float | None = None
     current_position: dict[str, float | None] = {"X": None, "Y": None, "Z": None}
     if normalized_lines[0][1] != "%":
@@ -478,6 +515,8 @@ def validate_gcode_against_machine(gcode: Any, machine: Any) -> dict[str, Any]:
                     plane = f"G{code}"
                 if code in (94, 95):
                     feed_mode = f"G{code}"
+                if code in (0, 1, 2, 3):
+                    motion_mode = code
             elif letter == "M":
                 if not value.is_integer():
                     violations.append(f"line {line_number}: M code must be a whole number")
@@ -587,6 +626,32 @@ def validate_gcode_against_machine(gcode: Any, machine: Any) -> dict[str, Any]:
                             f"line {line_number}: G95 feed F{_format(line_feed)} at S{_format(current_spindle)} "
                             f"({_format(effective_feed)} mm/min) exceeds max_feed_mm_min {_format(max_feed)}"
                         )
+            if line_feed > 0.0 and math.isfinite(line_feed):
+                active_feed = line_feed
+
+        is_cutting_move = motion_mode in (1, 2, 3) and bool(line_axes)
+        if is_cutting_move and line_feed is None:
+            max_feed = normalized["max_feed_mm_min"]
+            if active_feed is None:
+                violations.append(
+                    f"line {line_number}: cutting move requires an active feed rate F"
+                )
+            elif feed_mode == "G95":
+                if current_spindle is None or current_spindle <= 0.0:
+                    violations.append(
+                        f"line {line_number}: G95 cutting move requires a positive spindle speed S before feed-rate validation"
+                    )
+                else:
+                    effective_feed = active_feed * current_spindle
+                    if not math.isfinite(effective_feed) or effective_feed > max_feed:
+                        violations.append(
+                            f"line {line_number}: G95 feed F{_format(active_feed)} at S{_format(current_spindle)} "
+                            f"({_format(effective_feed)} mm/min) exceeds max_feed_mm_min {_format(max_feed)}"
+                        )
+            elif active_feed > max_feed:
+                violations.append(
+                    f"line {line_number}: active feed F{_format(active_feed)} exceeds max_feed_mm_min {_format(max_feed)}"
+                )
 
         has_arc_g_code = any(code in (2, 3) for code in line_g_codes)
         arc_syntax_ok = False
@@ -715,6 +780,273 @@ def _expected_bounds_mm(metadata: dict[str, Any]) -> dict[str, tuple[float, floa
     return result
 
 
+def _milling_rapid_clearance_check(
+    gcode: Any, required_z_mm: float
+) -> dict[str, Any]:
+    """Check every rapid XY/A/C reposition stays above a required Z height.
+
+    This is a conservative safety screen for G-code generated by AeroForge.
+    It tracks modal G0/G1/G2/G3 motion, starting Z, and target Z. A rapid move
+    that changes X, Y, A, or C must have both its starting and ending Z at or
+    above ``required_z_mm``. Malformed lines are left for the main G-code
+    validator to reject; they are not silently treated as safe.
+    """
+    violations: list[str] = []
+    if not isinstance(gcode, str):
+        return {
+            "checked": True,
+            "passed": False,
+            "required_z_mm": _clean(float(required_z_mm)),
+            "violations": ["G-code must be a string for rapid-clearance validation"],
+        }
+    if not math.isfinite(float(required_z_mm)):
+        return {
+            "checked": True,
+            "passed": False,
+            "required_z_mm": None,
+            "violations": ["required rapid-clearance Z must be finite"],
+        }
+    current: dict[str, float | None] = {"X": None, "Y": None, "Z": None, "A": None, "C": None}
+    motion_mode: int | None = None
+    for line_number, raw_line in enumerate(gcode.splitlines(), start=1):
+        text = _strip_line(raw_line)
+        if not text:
+            continue
+        tokens: list[tuple[str, float]] = []
+        position = 0
+        malformed = False
+        for match in _TOKEN_RE.finditer(text):
+            if text[position : match.start()].strip():
+                malformed = True
+                break
+            try:
+                value = float(match.group(2))
+            except ValueError:
+                malformed = True
+                break
+            if not math.isfinite(value):
+                malformed = True
+                break
+            tokens.append((match.group(1).upper(), value))
+            position = match.end()
+        if malformed or text[position:].strip():
+            continue
+        g_codes: list[int] = []
+        axes: dict[str, float] = {}
+        for letter, value in tokens:
+            if letter == "G" and value.is_integer():
+                g_codes.append(int(value))
+            elif letter in ("X", "Y", "Z", "A", "C"):
+                axes[letter] = value
+        for code in g_codes:
+            if code in (0, 1, 2, 3):
+                motion_mode = code
+        if motion_mode == 0 and axes:
+            start_z = current["Z"]
+            target_z = axes.get("Z", start_z)
+            horizontal_axes: list[str] = []
+            for axis in ("X", "Y", "A", "C"):
+                if axis not in axes:
+                    continue
+                prior = current[axis]
+                if prior is None or abs(axes[axis] - prior) > 1e-12:
+                    horizontal_axes.append(axis)
+            if horizontal_axes:
+                moved = "".join(horizontal_axes)
+                if start_z is None or target_z is None:
+                    violations.append(
+                        f"line {line_number}: rapid {moved} reposition has no Z height for clearance check"
+                    )
+                elif min(start_z, target_z) < required_z_mm - 1e-6:
+                    violations.append(
+                        f"line {line_number}: rapid {moved} reposition at Z {_format(min(start_z, target_z))} mm "
+                        f"is below required clearance Z {_format(required_z_mm)} mm"
+                    )
+        for axis in ("X", "Y", "Z", "A", "C"):
+            if axis in axes:
+                current[axis] = axes[axis]
+    return {
+        "checked": True,
+        "passed": not violations,
+        "required_z_mm": _clean(required_z_mm),
+        "violations": violations,
+    }
+
+
+def _turning_rapid_clearance_check(
+    plan: dict[str, Any], gcode: Any, machine: dict[str, Any]
+) -> dict[str, Any]:
+    """Check turning retracts clear the stock/profile envelope."""
+    min_clearance = float(machine["min_clearance_mm"])
+    settings = plan["settings"]
+    stock_diameter = float(settings["stock_diameter_mm"])
+    safe_x = float(settings["safe_x_mm"])
+    clearance_z = float(settings["clearance_z_mm"])
+    passes = plan["operations"][0]["passes"]
+    max_abs_z = max(
+        abs(float(point[1]))
+        for path_pass in passes
+        for point in path_pass["points_mm"]
+    )
+    radial_gap = safe_x / 2.0 - stock_diameter / 2.0
+    z_gap = clearance_z - max_abs_z
+    tolerance = max(1e-6, max(abs(safe_x), abs(clearance_z), stock_diameter, 1.0) * 1e-9)
+    violations: list[str] = []
+    if radial_gap < min_clearance - tolerance:
+        violations.append(
+            f"turning safe_x_mm {_format(safe_x)} leaves radial clearance {_format(radial_gap)} mm "
+            f"above the {_format(stock_diameter)} mm stock, below required {_format(min_clearance)} mm"
+        )
+    if z_gap < min_clearance - tolerance:
+        violations.append(
+            f"turning clearance_z_mm {_format(clearance_z)} leaves Z clearance {_format(z_gap)} mm "
+            f"beyond profile extreme, below required {_format(min_clearance)} mm"
+        )
+    safe_retract_seen = False
+    if isinstance(gcode, str):
+        for raw_line in gcode.splitlines():
+            text = _strip_line(raw_line)
+            if not text:
+                continue
+            tokens = [
+                (match.group(1).upper(), float(match.group(2)))
+                for match in _TOKEN_RE.finditer(text)
+            ]
+            if not any(letter == "G" and value.is_integer() and int(value) == 0 for letter, value in tokens):
+                continue
+            axes = {letter: value for letter, value in tokens if letter in ("X", "Z")}
+            if (
+                "X" in axes
+                and "Z" in axes
+                and abs(axes["X"] - safe_x) <= 1e-6
+                and abs(axes["Z"] - clearance_z) <= 1e-6
+            ):
+                safe_retract_seen = True
+                break
+    if not safe_retract_seen:
+        violations.append(
+            "turning G-code does not contain a rapid retract to safe_x_mm and clearance_z_mm"
+        )
+    return {
+        "checked": True,
+        "passed": not violations,
+        "min_clearance_mm": _clean(min_clearance),
+        "radial_clearance_mm": _clean(radial_gap),
+        "z_clearance_mm": _clean(z_gap),
+        "violations": violations,
+    }
+
+
+def _tool_reach_check(
+    process: str,
+    plan: dict[str, Any],
+    metadata: dict[str, Any],
+    machine: dict[str, Any],
+) -> dict[str, Any]:
+    """Compare deepest cutting extent with optional max_tool_length_mm."""
+    limit = machine.get("max_tool_length_mm")
+    bounds = _expected_bounds_mm(metadata)
+    required_reach: float | None = None
+    violations: list[str] = []
+    operation = plan["operations"][0]
+    if process == "turning":
+        finish = next(
+            (path_pass for path_pass in operation["passes"] if path_pass["kind"] == "finish"),
+            operation["passes"][-1],
+        )
+        min_diameter = min(float(point[0]) for point in finish["points_mm"])
+        stock_diameter = float(plan["settings"]["stock_diameter_mm"])
+        required_reach = max(0.0, (stock_diameter - min_diameter) / 2.0)
+    else:
+        if bounds is None:
+            if limit is not None:
+                violations.append(
+                    "geometry metadata has no valid expected_bounds_m for tool-reach validation"
+                )
+        else:
+            part_top_mm = bounds["z"][1]
+            if process == "surface_3d":
+                min_cut_z = min(
+                    float(point[2])
+                    for path_pass in operation["passes"]
+                    for point in path_pass["points_mm"]
+                )
+            elif process in ("indexed_4_axis", "indexed_5_axis"):
+                min_cut_z = min(float(hole["depth_mm"]) for hole in operation["holes"])
+            else:
+                min_cut_z = min(float(point["z_mm"]) for point in operation["points"])
+            required_reach = max(0.0, part_top_mm - min_cut_z)
+    if (
+        limit is not None
+        and required_reach is not None
+        and required_reach > float(limit) + 1e-6
+    ):
+        violations.append(
+            f"required tool reach {_format(required_reach)} mm exceeds max_tool_length_mm {_format(float(limit))} mm"
+        )
+    return {
+        "checked": limit is not None,
+        "passed": not violations,
+        "required_reach_mm": None if required_reach is None else _clean(required_reach),
+        "max_tool_length_mm": None if limit is None else _clean(float(limit)),
+        "violations": violations,
+    }
+
+
+def _simultaneous_rotary_rate_check(
+    process: str, plan: dict[str, Any], machine: dict[str, Any]
+) -> dict[str, Any]:
+    """Check simultaneous 5-axis segment rotary rates against a machine limit."""
+    limit = machine.get("max_rotary_speed_deg_min")
+    if process != "contour_5_axis" or limit is None:
+        return {
+            "checked": False,
+            "passed": True,
+            "max_rotary_speed_deg_min": None if limit is None else _clean(float(limit)),
+            "max_rate_deg_min": None,
+            "violations": [],
+        }
+    points = plan["operations"][0]["points"]
+    feed_mm_min = float(plan["settings"]["feed_mm_min"])
+    max_rate = 0.0
+    violations: list[str] = []
+    for index in range(1, len(points)):
+        previous = points[index - 1]
+        current = points[index]
+        linear = math.sqrt(
+            sum(
+                (float(current[axis]) - float(previous[axis])) ** 2
+                for axis in ("x_mm", "y_mm", "z_mm")
+            )
+        )
+        max_rotary = max(
+            abs(float(current["a_deg"]) - float(previous["a_deg"])),
+            abs(float(current["c_deg"]) - float(previous["c_deg"])),
+        )
+        if linear <= 1e-12:
+            if max_rotary > 1e-9:
+                violations.append(
+                    f"segment {index}: zero-length linear path has {_format(max_rotary)} deg rotary motion"
+                )
+            continue
+        if max_rotary <= 1e-12:
+            continue
+        time_min = linear / feed_mm_min
+        rate = max_rotary / time_min
+        max_rate = max(max_rate, rate)
+        if rate > float(limit) + 1e-9:
+            violations.append(
+                f"segment {index}: simultaneous rotary rate {_format(rate)} deg/min exceeds max_rotary_speed_deg_min {_format(float(limit))} deg/min"
+            )
+    return {
+        "checked": True,
+        "passed": not violations,
+        "max_rotary_speed_deg_min": _clean(float(limit)),
+        "max_rate_deg_min": _clean(max_rate),
+        "violations": violations,
+    }
+
+
 def _bounds_match(derived_mm: dict[str, list[float]], metadata: dict[str, Any]) -> bool:
     expected = _expected_bounds_mm(metadata)
     if expected is None:
@@ -723,7 +1055,10 @@ def _bounds_match(derived_mm: dict[str, list[float]], metadata: dict[str, Any]) 
         exp_low, exp_high = expected[axis]
         low, high = derived_mm[axis]
         scale = max(abs(low), abs(high), abs(exp_low), abs(exp_high), 1.0)
-        tolerance = max(1e-6, scale * 1e-5)
+        # CAD kernel bounding boxes include a small tolerance pad (about
+        # 0.0001 mm per side). Allow 0.001 mm so nominal toolpath bounds still
+        # match the padded metadata without accepting real size mismatches.
+        tolerance = max(1e-3, scale * 1e-5)
         if abs(low - exp_low) > tolerance or abs(high - exp_high) > tolerance:
             return False
     return True
@@ -1370,8 +1705,11 @@ def _turning_plan(
     rough_target_diameter = max_profile_diameter + finish_allowance_mm
     min_z = min(z_values)
     max_z = max(z_values)
-    clearance_z_mm = _clean(max(abs(min_z), abs(max_z)) + 5.0)
-    safe_x_mm = _clean(stock_diameter_mm + max(5.0, depth_of_cut_mm))
+    clearance_gap_mm = max(
+        5.0, depth_of_cut_mm, float(machine["min_clearance_mm"])
+    )
+    clearance_z_mm = _clean(max(abs(min_z), abs(max_z)) + clearance_gap_mm)
+    safe_x_mm = _clean(stock_diameter_mm + 2.0 * clearance_gap_mm)
 
     rough_diameters: list[float] = []
     current_diameter = stock_diameter_mm
@@ -1471,7 +1809,7 @@ def _turning_plan(
     }
     safety = [
         "Deterministic 2-axis turning starting plan; roughing is straight turning to the maximum profile diameter before the finish profile pass.",
-        "Machine validation checks only declared travel, feed, spindle, axes, and tool-change limits; it is not collision simulation or machine certification.",
+        "Machine validation includes declared limits, rapid-clearance, tool-reach, and configured rotary-rate checks; it is not full collision simulation, dynamics, or machine certification.",
         "Verify tooling, work holding, feeds, speeds, and controller dialect before machining.",
     ]
     plan: dict[str, Any] = {
@@ -1684,7 +2022,7 @@ def _surface_plan(
     }
     limitations = [
         "Deterministic 3-axis heightfield surface finish starting plan using bilinear interpolation; it does not generate arbitrary B-rep surface strategies or rest machining.",
-        "Machine validation checks only declared travel, feed, spindle, axes, and tool-change limits; it is not collision simulation or machine certification.",
+        "Machine validation includes declared limits, rapid-clearance, tool-reach, and configured rotary-rate checks; it is not full collision simulation, dynamics, or machine certification.",
         "Verify tooling, work holding, feeds, speeds, and controller dialect before machining.",
     ]
     plan: dict[str, Any] = {
@@ -1798,10 +2136,12 @@ def _indexed_4_axis_plan(
     ]
     current_angle: float | None = None
     for hole in operation_holes:
+        # Retract before indexing the rotary axis so the tool cannot drag or
+        # collide with the part during an A-axis move.
+        lines.append(f"G0 Z{_format(safe_z_mm)}")
         if current_angle is None or abs(hole["angle_deg"] - current_angle) > 1e-12:
             lines.append(f"G0 A{_format(hole['angle_deg'])}")
             current_angle = hole["angle_deg"]
-        lines.append(f"G0 Z{_format(safe_z_mm)}")
         lines.append(f"G0 X{_format(hole['x_mm'])} Y{_format(hole['y_mm'])}")
         lines.append(f"G1 Z{_format(hole['depth_mm'])} F{_format(plunge_mm_min)}")
     lines.extend(
@@ -1823,7 +2163,7 @@ def _indexed_4_axis_plan(
     }
     limitations = [
         "Deterministic indexed 4-axis drilling starting plan; it does not generate simultaneous 5-axis motion or collision simulation.",
-        "Machine validation checks only declared travel, rotary, feed, spindle, axes, and tool-change limits; it is not machine certification.",
+        "Machine validation includes declared travel, rotary, feed, spindle, axes, tool-change limits, rapid-clearance, tool-reach, and configured rotary-rate checks; it is not full collision simulation, dynamics, or machine certification.",
         "Verify tooling, work holding, feeds, speeds, and controller dialect before machining.",
     ]
     plan: dict[str, Any] = {
@@ -1941,6 +2281,8 @@ def _indexed_5_axis_plan(
     current_a: float | None = None
     current_c: float | None = None
     for hole in operation_holes:
+        # Retract before indexing A/C so rotary motion occurs at safe height.
+        lines.append(f"G0 Z{_format(safe_z_mm)}")
         if (
             current_a is None
             or current_c is None
@@ -1952,7 +2294,6 @@ def _indexed_5_axis_plan(
             )
             current_a = hole["a_deg"]
             current_c = hole["c_deg"]
-        lines.append(f"G0 Z{_format(safe_z_mm)}")
         lines.append(f"G0 X{_format(hole['x_mm'])} Y{_format(hole['y_mm'])}")
         lines.append(f"G1 Z{_format(hole['depth_mm'])} F{_format(plunge_mm_min)}")
     lines.extend(
@@ -1974,7 +2315,7 @@ def _indexed_5_axis_plan(
     }
     limitations = [
         "Deterministic indexed 5-axis drilling starting plan with A and C rotary indexing; it does not generate simultaneous 5-axis contouring or collision simulation.",
-        "Machine validation checks only declared travel, rotary, feed, spindle, axes, and tool-change limits; it is not machine certification.",
+        "Machine validation includes declared travel, rotary, feed, spindle, axes, tool-change limits, rapid-clearance, tool-reach, and configured rotary-rate checks; it is not full collision simulation, dynamics, or machine certification.",
         "Verify tooling, work holding, feeds, speeds, and controller dialect before machining.",
     ]
     plan: dict[str, Any] = {
@@ -2131,7 +2472,7 @@ def _contour_5_axis_plan(
     }
     limitations = [
         "Deterministic simultaneous 5-axis contour starting plan interpolates linearly between supplied X/Y/Z/A/C poses; it is not a collision-checked, singularity-aware, or controller-certified 5-axis plan.",
-        "Machine validation checks only declared travel, rotary, feed, spindle, axes, and tool-change limits; it is not collision simulation or machine certification.",
+        "Machine validation includes declared travel, rotary, feed, spindle, axes, tool-change limits, rapid-clearance, tool-reach, and configured rotary-rate checks; it is not full collision simulation, dynamics, or machine certification.",
         "Verify tooling, work holding, feeds, speeds, post-processor kinematics, and controller dialect before machining.",
     ]
     plan: dict[str, Any] = {
@@ -2239,6 +2580,46 @@ def generate_advanced_cam(
     machine_validation = validate_gcode_against_machine(gcode_text, normalized_machine)
     plan["checks"]["machine_validation"] = bool(machine_validation["passed"])
     plan["machine_validation"] = machine_validation
+
+    if process == "turning":
+        rapid_check = _turning_rapid_clearance_check(
+            plan, gcode_text, normalized_machine
+        )
+    else:
+        bounds = _expected_bounds_mm(geometry_metadata)
+        if bounds is None:
+            rapid_check = {
+                "checked": True,
+                "passed": False,
+                "required_z_mm": None,
+                "violations": [
+                    "geometry metadata has no valid expected_bounds_m for rapid-clearance validation"
+                ],
+            }
+        else:
+            required_clearance_z = _clean(
+                bounds["z"][1] + float(normalized_machine["min_clearance_mm"])
+            )
+            rapid_check = _milling_rapid_clearance_check(
+                gcode_text, required_clearance_z
+            )
+    reach_check = _tool_reach_check(
+        process, plan, geometry_metadata, normalized_machine
+    )
+    rotary_rate_check = _simultaneous_rotary_rate_check(
+        process, plan, normalized_machine
+    )
+    plan["toolpath_checks"] = {
+        "rapid_clearance": rapid_check,
+        "tool_reach": reach_check,
+        "simultaneous_rotary_rate": rotary_rate_check,
+    }
+    plan["checks"]["rapid_clearance"] = bool(rapid_check["passed"])
+    plan["checks"]["tool_reach"] = bool(reach_check["passed"])
+    if process == "contour_5_axis":
+        plan["checks"]["simultaneous_rotary_rate"] = bool(
+            rotary_rate_check["passed"]
+        )
 
     gcode_bytes = gcode_text.encode("utf-8")
     gcode_path.write_bytes(gcode_bytes)

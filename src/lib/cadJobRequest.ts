@@ -222,9 +222,6 @@ export function buildWedgeCadJob(
 ): RegisteredEngineJobV1 {
   const problem = validateWedgeTheta(thetaDeg);
   if (problem) throw new Error(problem);
-  if (drawing !== undefined && drawing !== null) {
-    throw new Error('Drawing settings are not supported for wedge-2d; use a 3D template for drawing sheets.');
-  }
   const cam = buildCamOverrides(camSettings);
   const drawingConfig = buildDrawingConfig(drawing);
   const parameters: Record<string, unknown> = {

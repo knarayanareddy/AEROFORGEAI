@@ -157,6 +157,10 @@ describe('advanced CAD/CAM request helpers', () => {
     expect(assemblyJson).toContain('"mates"');
     expect(assemblyJson).toContain('"coincident"');
     expect(validateAdvancedTemplateParameters('assembly-3d', SAMPLE_ASSEMBLY_PARAMETERS)).toBeNull();
+    const machineJson = JSON.stringify(SAMPLE_MACHINE_PROFILES);
+    expect(machineJson).toContain('"min_clearance_mm"');
+    expect(machineJson).toContain('"max_tool_length_mm"');
+    expect(machineJson).toContain('"max_rotary_speed_deg_min"');
     expect(JSON.stringify(SAMPLE_TURNING_PARAMETERS)).toContain('"finish_allowance_mm"');
     expect(validateProcessParameters('turning', SAMPLE_TURNING_PARAMETERS)).toBeNull();
     expect(JSON.stringify(SAMPLE_SURFACE_PARAMETERS)).toContain('"direction"');
@@ -379,11 +383,50 @@ describe('advanced CAD/CAM request helpers', () => {
     expect(validateAdvancedTemplateParameters('assembly-3d', {
       ...SAMPLE_ASSEMBLY_PARAMETERS,
       mates: [{ type: 'coincident', component: 'right', target: 'left', axis: [1, 0, 0] }],
-    })).toMatch(/must not set axis or offset_m/);
+    })).toMatch(/must not set axis, offset_m, or angle_deg/);
     expect(validateAdvancedTemplateParameters('assembly-3d', {
       ...SAMPLE_ASSEMBLY_PARAMETERS,
       mates: [{ type: 'coincident', component: 'right', target: 'left', offset_m: 0 }],
-    })).toMatch(/must not set axis or offset_m/);
+    })).toMatch(/must not set axis, offset_m, or angle_deg/);
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{ type: 'angle', component: 'right', target: 'left', axis: 'z', angle_deg: 90 }],
+    })).toBeNull();
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{ type: 'angle', component: 'right', target: 'left', axis: 'z', angle_deg: -360 }],
+    })).toBeNull();
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{ type: 'angle', component: 'right', target: 'left', axis: 'z' }],
+    })).toMatch(/angle_deg is required/);
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{ type: 'angle', component: 'right', target: 'left', axis: 'w', angle_deg: 90 }],
+    })).toMatch(/axis must be one of x, y, z for an angle mate/);
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{ type: 'angle', component: 'right', target: 'left', axis: 'z', angle_deg: 361 }],
+    })).toMatch(/angle_deg/);
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{
+        type: 'angle', component: 'right', target: 'left', axis: 'z', angle_deg: 90,
+        component_point_m: [0, 0, 0],
+      }],
+    })).toMatch(/angle mates must not set component_point_m/);
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{ type: 'angle', component: 'right', target: 'left', axis: 'z', angle_deg: 90, offset_m: 0 }],
+    })).toMatch(/angle mates must not set offset_m/);
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{ type: 'distance', component: 'right', target: 'left', axis: [1, 0, 0], offset_m: 0, angle_deg: 30 }],
+    })).toMatch(/distance mates must not set angle_deg/);
+    expect(validateAdvancedTemplateParameters('assembly-3d', {
+      ...SAMPLE_ASSEMBLY_PARAMETERS,
+      mates: [{ type: 'coincident', component: 'right', target: 'left', angle_deg: 30 }],
+    })).toMatch(/must not set axis, offset_m, or angle_deg/);
     expect(validateAdvancedTemplateParameters('assembly-3d', {
       ...SAMPLE_ASSEMBLY_PARAMETERS,
       mates: [{ type: 'coincident', component: 'right', target: 'left', component_point_m: [21, 0, 0] }],
@@ -614,6 +657,24 @@ describe('advanced CAD/CAM request helpers', () => {
     ).toMatch(/true or false/);
     expect(validateMachineProfile({ ...SAMPLE_MACHINE_PROFILES.surface_3d, max_a_deg: 0 })).toMatch(/max_a_deg/);
     expect(validateMachineProfile({ ...SAMPLE_MACHINE_PROFILES.surface_3d, max_c_deg: 0 })).toMatch(/max_c_deg/);
+    expect(validateMachineProfile({
+      ...SAMPLE_MACHINE_PROFILES.surface_3d,
+      min_clearance_mm: 2.5,
+      max_tool_length_mm: 40,
+      max_rotary_speed_deg_min: 1800,
+    })).toBeNull();
+    expect(validateMachineProfile({
+      ...SAMPLE_MACHINE_PROFILES.contour_5_axis,
+      max_tool_length_mm: null,
+      max_rotary_speed_deg_min: null,
+    })).toBeNull();
+    expect(validateMachineProfile({ ...SAMPLE_MACHINE_PROFILES.surface_3d, min_clearance_mm: 0 })).toMatch(/min_clearance_mm/);
+    expect(validateMachineProfile({ ...SAMPLE_MACHINE_PROFILES.surface_3d, min_clearance_mm: null })).toMatch(/min_clearance_mm/);
+    expect(validateMachineProfile({ ...SAMPLE_MACHINE_PROFILES.surface_3d, min_clearance_mm: 1_000_001 })).toMatch(/at most/);
+    expect(validateMachineProfile({ ...SAMPLE_MACHINE_PROFILES.surface_3d, max_tool_length_mm: 0 })).toMatch(/max_tool_length_mm/);
+    expect(validateMachineProfile({ ...SAMPLE_MACHINE_PROFILES.surface_3d, max_tool_length_mm: 1_000_001 })).toMatch(/at most/);
+    expect(validateMachineProfile({ ...SAMPLE_MACHINE_PROFILES.contour_5_axis, max_rotary_speed_deg_min: 0 })).toMatch(/max_rotary_speed_deg_min/);
+    expect(validateMachineProfile({ ...SAMPLE_MACHINE_PROFILES.contour_5_axis, max_rotary_speed_deg_min: 1_000_001 })).toMatch(/at most/);
     expect(validateMachineProfile({ ...SAMPLE_MACHINE_PROFILES.indexed_5_axis, max_c_deg: 360 })).toBeNull();
     expect(validateMachineProfile({ ...SAMPLE_MACHINE_PROFILES.surface_3d, extra: 1 })).toMatch(/unexpected fields/);
     expect(validateMachineProfile({ ...SAMPLE_MACHINE_PROFILES.surface_3d, name: 'bad.name' })).toBeNull();
@@ -831,6 +892,9 @@ describe('advanced CAD/CAM request helpers', () => {
       drawing_number: 'AF-1001',
       revision: 'B',
       material: 'Aluminium 6061',
+      project: 'AF-Program',
+      approved_by: 'J. Smith',
+      notes: 'Deburr all edges',
       sheet_size: 'A4',
     })).toBeNull();
     expect(validateDrawingConfig({ title: '' })).toMatch(/non-empty/);
@@ -845,6 +909,13 @@ describe('advanced CAD/CAM request helpers', () => {
     expect(validateDrawingConfig({ revision: 'A-1' })).toMatch(/unsupported characters/);
     expect(validateDrawingConfig({ material: 'x'.repeat(41) })).toMatch(/at most 40/);
     expect(validateDrawingConfig({ material: 4 })).toMatch(/must be a string/);
+    expect(validateDrawingConfig({ project: 'x'.repeat(41) })).toMatch(/at most 40/);
+    expect(validateDrawingConfig({ project: ' padded ' })).toMatch(/leading or trailing/);
+    expect(validateDrawingConfig({ approved_by: 'x'.repeat(41) })).toMatch(/at most 40/);
+    expect(validateDrawingConfig({ approved_by: 'bad\u00d8name' })).toMatch(/printable ASCII/);
+    expect(validateDrawingConfig({ notes: 'x'.repeat(81) })).toMatch(/at most 80/);
+    expect(validateDrawingConfig({ notes: 'bad\nnote' })).toMatch(/control characters/);
+    expect(validateDrawingConfig({ notes: 7 })).toMatch(/must be a string/);
     for (const sheetSize of ['A0', 'A1', 'A2', 'A3', 'A4']) {
       expect(validateDrawingConfig({ sheet_size: sheetSize })).toBeNull();
     }
@@ -865,6 +936,9 @@ describe('advanced CAD/CAM request helpers', () => {
         drawing_number: 'AF-1001',
         revision: 'B',
         material: 'Aluminium 6061',
+        project: 'AF-Program',
+        approved_by: 'J. Smith',
+        notes: 'Deburr all edges',
         sheet_size: 'A4',
       },
     );
@@ -873,6 +947,9 @@ describe('advanced CAD/CAM request helpers', () => {
       drawing_number: 'AF-1001',
       revision: 'B',
       material: 'Aluminium 6061',
+      project: 'AF-Program',
+      approved_by: 'J. Smith',
+      notes: 'Deburr all edges',
       sheet_size: 'A4',
     });
     expect(buildAdvancedCadJob('general-3d', SAMPLE_GENERAL_PARAMETERS, cam('surface_3d'), {}).parameters)

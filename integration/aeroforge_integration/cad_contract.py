@@ -65,12 +65,15 @@ CAD_REQUEST_SCHEMA: dict[str, Any] = {
         "drawing": {
             "type": "object",
             "additionalProperties": False,
-            "description": "Optional engineering drawing title block and sheet settings for 3-D jobs that generate a drawing sheet.",
+            "description": "Optional engineering drawing title block and sheet settings for jobs that generate a drawing sheet, including wedge-2d.",
             "properties": {
                 "title": {"type": "string", "minLength": 1, "maxLength": 80},
                 "drawing_number": {"type": "string", "minLength": 1, "maxLength": 32},
                 "revision": {"type": "string", "minLength": 1, "maxLength": 8},
                 "material": {"type": "string", "minLength": 1, "maxLength": 40},
+                "project": {"type": "string", "minLength": 1, "maxLength": 40},
+                "approved_by": {"type": "string", "minLength": 1, "maxLength": 40},
+                "notes": {"type": "string", "minLength": 1, "maxLength": 80},
                 "sheet_size": {"type": "string", "enum": ["A0", "A1", "A2", "A3", "A4"]},
             },
         },
@@ -78,12 +81,24 @@ CAD_REQUEST_SCHEMA: dict[str, Any] = {
 }
 
 _TOP_LEVEL_KEYS = {"schema", "template", "parameters", "units", "cam", "drawing"}
-_DRAWING_KEYS = {"title", "drawing_number", "revision", "material", "sheet_size"}
+_DRAWING_KEYS = {
+    "title",
+    "drawing_number",
+    "revision",
+    "material",
+    "project",
+    "approved_by",
+    "notes",
+    "sheet_size",
+}
 _DRAWING_TEXT_RULES = {
     "title": (80, None),
     "drawing_number": (32, r"[A-Za-z0-9][A-Za-z0-9._/-]*"),
     "revision": (8, r"[A-Za-z0-9]+"),
     "material": (40, None),
+    "project": (40, None),
+    "approved_by": (40, None),
+    "notes": (80, None),
 }
 _SHEET_SIZES = ("A0", "A1", "A2", "A3", "A4")
 _CAM_KEYS = {
@@ -185,7 +200,15 @@ def validate_drawing_config(raw: Any) -> dict[str, str]:
     if extra:
         raise ValueError(f"unexpected drawing fields: {', '.join(sorted(extra))}")
     normalized: dict[str, str] = {}
-    for key in ("title", "drawing_number", "revision", "material"):
+    for key in (
+        "title",
+        "drawing_number",
+        "revision",
+        "material",
+        "project",
+        "approved_by",
+        "notes",
+    ):
         if key not in raw:
             continue
         value = raw[key]
@@ -240,8 +263,6 @@ def validate_cad_request(request: Any) -> dict[str, Any]:
     template = request["template"]
     if not isinstance(template, str) or template not in CAD_TEMPLATES:
         raise ValueError(f"unknown CAD template: {template!r}")
-    if template == "wedge-2d" and normalized_drawing is not None:
-        raise ValueError("drawing config is not available for wedge-2d")
     if template in _GENERAL_TEMPLATES and "cam" not in request:
         raise ValueError(
             f"{template} requires explicit cam.process, cam.process_parameters, and cam.machine"

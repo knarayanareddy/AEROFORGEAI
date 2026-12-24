@@ -8,8 +8,11 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   CheckCircle,
   Circle,
+  Copy,
   Download,
   FileText,
   Info,
@@ -37,6 +40,10 @@ import {
   POSTS,
   addCamOperation,
   createDefaultCamProject,
+  duplicateCamOperation,
+  exportCamToolpathDxf,
+  exportCamToolpathSvg,
+  moveCamOperation,
   parseCamStudioProject,
   planCamOperations,
   removeCamOperation,
@@ -46,6 +53,7 @@ import {
   simulateStockRemoval,
   updateCamOperation,
   validateCamStudioProject,
+  type CamMachineProfile,
   type CamOperation,
   type CamOperationType,
   type CamStudioPlan,
@@ -53,6 +61,7 @@ import {
   type PostId,
   type StockSimulation,
   type ToolDefinition,
+  type ToolType,
 } from '../../lib/camStudio';
 
 const OP_META: Record<CamOperationType, { label: string; color: string; buttonTestId: string }> = {
@@ -64,6 +73,12 @@ const OP_META: Record<CamOperationType, { label: string; color: string; buttonTe
 
 const OPERATION_TYPES: CamOperationType[] = ['facing', 'profile', 'pocket', 'drill'];
 const WORK_OFFSETS = ['G54', 'G55', 'G56', 'G57', 'G58', 'G59'] as const;
+const TOOL_TYPE_LABELS: Record<ToolType, string> = {
+  end_mill: 'END MILL',
+  ball_end_mill: 'BALL END MILL',
+  bull_end_mill: 'BULL END MILL',
+  drill: 'DRILL',
+};
 const MAX_GCODE_PREVIEW_LINES = 200;
 const MAX_SIMULATION_HEATMAP_CELLS = 2000;
 const ARC_SEGMENTS_VIEW = 48;
@@ -77,7 +92,7 @@ interface CamStudioHostApi {
   state: () => CamStudioProject;
   plan: () => CamStudioPlan;
   gcode: () => string;
-  export: (format: 'gcode' | 'setup' | 'project') => string;
+  export: (format: 'gcode' | 'setup' | 'project' | 'svg' | 'dxf') => string;
   load: (json: string) => CamStudioProject;
 }
 
@@ -381,6 +396,20 @@ export const CadCamStudioPanel: React.FC = () => {
       export: (format) => {
         if (format === 'gcode') return gcodeState.text;
         if (format === 'setup') return setupSheet ?? '';
+        if (format === 'svg') {
+          try {
+            return exportCamToolpathSvg(project, plan);
+          } catch {
+            return '';
+          }
+        }
+        if (format === 'dxf') {
+          try {
+            return exportCamToolpathDxf(project, plan);
+          } catch {
+            return '';
+          }
+        }
         return serializeCamStudioProject(project);
       },
       load: (json) => {
@@ -400,10 +429,28 @@ export const CadCamStudioPanel: React.FC = () => {
     setProject((previous) => ({ ...previous, stock: { ...previous.stock, [key]: value } }));
   };
 
+  const updateMachine = <K extends keyof CamMachineProfile,>(key: K, value: CamMachineProfile[K]): void => {
+    setProject((previous) => ({ ...previous, machine: { ...previous.machine, [key]: value } }));
+  };
+
   const updateTool = (index: number, patch: Partial<ToolDefinition>): void => {
     setProject((previous) => ({
       ...previous,
-      tools: previous.tools.map((tool, toolIndex) => (toolIndex === index ? { ...tool, ...patch, id: tool.id } : tool)),
+      tools: previous.tools.map((tool, toolIndex) => {
+        if (toolIndex !== index) return tool;
+        const next: ToolDefinition = { ...tool, ...patch, id: tool.id };
+        if (next.type === 'bull_end_mill') {
+          const radius = Number.isFinite(next.diameterMm) && next.diameterMm > 0 ? next.diameterMm / 2 : null;
+          const fallback = radius === null ? 1 : Math.max(0.000001, radius / 2);
+          const requested = next.cornerRadiusMm !== undefined && Number.isFinite(next.cornerRadiusMm) && next.cornerRadiusMm > 0
+            ? next.cornerRadiusMm
+            : fallback;
+          next.cornerRadiusMm = radius === null ? requested : Math.min(requested, radius);
+        } else {
+          delete next.cornerRadiusMm;
+        }
+        return next;
+      }),
     }));
   };
 
@@ -419,6 +466,16 @@ export const CadCamStudioPanel: React.FC = () => {
   const handleRemoveOperation = (operationId: string): void => {
     setProject((previous) => removeCamOperation(previous, operationId));
     setNote(`Removed operation ${operationId}.`);
+  };
+
+  const handleMoveOperation = (operationId: string, direction: 'up' | 'down'): void => {
+    setProject((previous) => moveCamOperation(previous, operationId, direction));
+    setNote(`Moved operation ${operationId} ${direction}.`);
+  };
+
+  const handleDuplicateOperation = (operationId: string): void => {
+    setProject((previous) => duplicateCamOperation(previous, operationId));
+    setNote(`Duplicated operation ${operationId}.`);
   };
 
   const handleLoadSketch = (): void => {
@@ -458,7 +515,7 @@ export const CadCamStudioPanel: React.FC = () => {
     }
   };
 
-  const handleDownload = (kind: 'gcode' | 'setup' | 'project'): void => {
+  const handleDownload = (kind: 'gcode' | 'setup' | 'project' | 'svg' | 'dxf'): void => {
     try {
       if (kind === 'gcode') {
         if (!gcodeState.text) return;
@@ -468,6 +525,14 @@ export const CadCamStudioPanel: React.FC = () => {
         if (!setupSheet) return;
         downloadText(setupSheet, 'aeroforge-setup.md', 'text/markdown;charset=utf-8');
         setNote('Generated aeroforge-setup.md locally in this browser.');
+      } else if (kind === 'svg') {
+        const text = exportCamToolpathSvg(project, plan);
+        downloadText(text, 'aeroforge-cam-toolpath.svg', 'image/svg+xml;charset=utf-8');
+        setNote('Generated aeroforge-cam-toolpath.svg locally in this browser.');
+      } else if (kind === 'dxf') {
+        const text = exportCamToolpathDxf(project, plan);
+        downloadText(text, 'aeroforge-cam-toolpath.dxf', 'image/vnd.dxf;charset=utf-8');
+        setNote('Generated aeroforge-cam-toolpath.dxf locally in this browser.');
       } else {
         const text = serializeCamStudioProject(project);
         downloadText(text, 'aeroforge-project.json', 'application/json;charset=utf-8');
@@ -529,10 +594,16 @@ export const CadCamStudioPanel: React.FC = () => {
         <div className="ml-auto flex flex-wrap items-center gap-2">
           <span className="af-badge-info">LOCAL · OFFLINE</span>
           <span
+            data-testid="cadcam-machine-badge"
             className="text-xs px-2 py-0.5 rounded font-mono"
-            style={{ background: 'rgba(255,170,0,0.10)', border: '1px solid rgba(255,170,0,0.28)', color: '#ffd27a', fontSize: 10 }}
+            style={{
+              background: plan.machineValidation.passed ? 'rgba(0,255,136,0.10)' : 'rgba(255,59,92,0.10)',
+              border: `1px solid ${plan.machineValidation.passed ? 'rgba(0,255,136,0.28)' : 'rgba(255,59,92,0.35)'}`,
+              color: plan.machineValidation.passed ? '#00ff88' : '#ff8fa3',
+              fontSize: 10,
+            }}
           >
-            NOT MACHINE VALIDATED
+            MACHINE GATE · {plan.machineValidation.passed ? 'PASSED' : 'FAILED'} · NOT CERTIFIED
           </span>
         </div>
       </div>
@@ -542,7 +613,8 @@ export const CadCamStudioPanel: React.FC = () => {
         style={{ color: '#8ba8cc', background: 'rgba(0,212,255,0.05)', border: '1px solid rgba(0,212,255,0.12)', lineHeight: 1.55 }}
       >
         Deterministic browser 2.5-D CAD-CAM planner. Runs locally in the browser; no server or LLM is called.
-        Outputs are starting plans, not machine-validated or certified. Formats: G-code, setup sheet, project JSON.
+        Outputs are starting plans checked only against the declared machine profile; they are not machine-certified.
+        Formats: G-code, setup sheet, project JSON, toolpath SVG, and dimension-free DXF preview.
         Closed sketch rectangles, circles, and closed polylines define the part geometry; pocket clears rectangles, circles, and simple closed polylines. Stock top is Z = 0.
       </p>
 
@@ -687,10 +759,142 @@ export const CadCamStudioPanel: React.FC = () => {
                 ))}
               </select>
             </Field>
+            <Field label="Machine name">
+              <input
+                data-testid="cadcam-machine-name"
+                aria-label="Declared machine name"
+                type="text"
+                className="af-input w-full text-xs"
+                value={project.machine.name}
+                onChange={(event) => updateMachine('name', event.target.value)}
+              />
+            </Field>
+            <Field label="Declared axes">
+              <input
+                data-testid="cadcam-machine-axes"
+                aria-label="Declared machine axes"
+                type="number"
+                min={3}
+                max={5}
+                step={1}
+                className="af-input w-full text-xs"
+                value={inputNumber(project.machine.axes)}
+                onChange={(event) => updateMachine('axes', parseNumberInput(event.target.value))}
+              />
+            </Field>
+            <Field label="Max |X| travel (mm)">
+              <input
+                data-testid="cadcam-machine-travel-x"
+                aria-label="Declared machine X travel in millimetres"
+                type="number"
+                min={1}
+                step={10}
+                className="af-input w-full text-xs"
+                value={inputNumber(project.machine.travelXMm)}
+                onChange={(event) => updateMachine('travelXMm', parseNumberInput(event.target.value))}
+              />
+            </Field>
+            <Field label="Max |Y| travel (mm)">
+              <input
+                data-testid="cadcam-machine-travel-y"
+                aria-label="Declared machine Y travel in millimetres"
+                type="number"
+                min={1}
+                step={10}
+                className="af-input w-full text-xs"
+                value={inputNumber(project.machine.travelYMm)}
+                onChange={(event) => updateMachine('travelYMm', parseNumberInput(event.target.value))}
+              />
+            </Field>
+            <Field label="Max |Z| travel (mm)">
+              <input
+                data-testid="cadcam-machine-travel-z"
+                aria-label="Declared machine Z travel in millimetres"
+                type="number"
+                min={1}
+                step={5}
+                className="af-input w-full text-xs"
+                value={inputNumber(project.machine.travelZMm)}
+                onChange={(event) => updateMachine('travelZMm', parseNumberInput(event.target.value))}
+              />
+            </Field>
+            <Field label="Max feed (mm/min)">
+              <input
+                data-testid="cadcam-machine-max-feed"
+                aria-label="Declared machine maximum feed in millimetres per minute"
+                type="number"
+                min={1}
+                step={100}
+                className="af-input w-full text-xs"
+                value={inputNumber(project.machine.maxFeedMmMin)}
+                onChange={(event) => updateMachine('maxFeedMmMin', parseNumberInput(event.target.value))}
+              />
+            </Field>
+            <Field label="Max spindle (rpm)">
+              <input
+                data-testid="cadcam-machine-max-spindle"
+                aria-label="Declared machine maximum spindle speed in rpm"
+                type="number"
+                min={1}
+                step={100}
+                className="af-input w-full text-xs"
+                value={inputNumber(project.machine.maxSpindleRpm)}
+                onChange={(event) => updateMachine('maxSpindleRpm', parseNumberInput(event.target.value))}
+              />
+            </Field>
+            <Field label="Safe-Z clearance (mm)">
+              <input
+                data-testid="cadcam-machine-clearance"
+                aria-label="Declared machine minimum safe-Z clearance in millimetres"
+                type="number"
+                min={0.1}
+                step={0.5}
+                className="af-input w-full text-xs"
+                value={inputNumber(project.machine.clearanceMm)}
+                onChange={(event) => updateMachine('clearanceMm', parseNumberInput(event.target.value))}
+              />
+            </Field>
+            <label className="flex items-center gap-1.5 text-xs cursor-pointer" style={{ color: '#8ba8cc', fontSize: 10 }}>
+              <input
+                data-testid="cadcam-machine-atc"
+                type="checkbox"
+                checked={project.machine.supportsToolChange}
+                onChange={(event) => updateMachine('supportsToolChange', event.target.checked)}
+              />
+              Machine supports automatic tool change
+            </label>
           </div>
           <p className="text-xs mt-2" style={{ color: '#7688a6', fontSize: 10, lineHeight: 1.5 }}>
-            GRBL writes tool changes as comments only and cannot change tools automatically. Multi-tool plans fail validation on GRBL; use LinuxCNC or Fanuc-style for multi-tool programs. Confirm controller support before machining.
+            GRBL writes tool changes as comments only and cannot change tools automatically. Multi-tool plans fail validation on GRBL or when the declared machine does not support automatic tool change; use LinuxCNC or Fanuc-style with an ATC machine for multi-tool programs. Confirm controller support before machining.
           </p>
+          <div
+            data-testid="cadcam-machine-gate"
+            className="mt-2 rounded-md px-2.5 py-2 text-xs font-mono space-y-1"
+            style={{
+              color: plan.machineValidation.passed ? '#00ff88' : '#ff8fa3',
+              background: plan.machineValidation.passed ? 'rgba(0,255,136,0.05)' : 'rgba(255,59,92,0.06)',
+              border: `1px solid ${plan.machineValidation.passed ? 'rgba(0,255,136,0.20)' : 'rgba(255,59,92,0.28)'}`,
+              fontSize: 10,
+            }}
+          >
+            <div>
+              Machine limit gate: {plan.machineValidation.passed ? 'PASSED' : 'FAILED'} · {plan.machineValidation.usedToolCount} tool{plan.machineValidation.usedToolCount === 1 ? '' : 's'} used
+              {plan.machineValidation.maxCuttingFeedMmMin !== null ? ` · max feed ${formatMm(plan.machineValidation.maxCuttingFeedMmMin)} mm/min` : ''}
+              {plan.machineValidation.maxSpindleRpm !== null ? ` · max spindle ${Math.round(plan.machineValidation.maxSpindleRpm)} rpm` : ''}
+            </div>
+            {plan.machineValidation.checks.length > 0 && (
+              <ul className="space-y-0.5">
+                {plan.machineValidation.checks.map((check) => (
+                  <li key={check.id} data-testid={`cadcam-machine-check-${check.id}`} style={{ color: check.passed ? '#8ba8cc' : '#ff8fa3' }}>
+                    {check.passed ? 'PASS' : 'FAIL'} · {check.label}: {check.detail}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {plan.machineValidation.checks.length === 0 && plan.machineValidation.errors.length > 0 && (
+              <div>{plan.machineValidation.errors.join(' ')}</div>
+            )}
+          </div>
         </div>
 
         {/* Tools */}
@@ -721,7 +925,7 @@ export const CadCamStudioPanel: React.FC = () => {
                     className="text-xs px-1.5 py-0.5 rounded font-mono"
                     style={{ background: 'rgba(0,212,255,0.08)', color: '#8ba8cc', fontSize: 9 }}
                   >
-                    {tool.type === 'drill' ? 'DRILL' : 'END MILL'} · {tool.flutes} flute{tool.flutes === 1 ? '' : 's'}
+                    {TOOL_TYPE_LABELS[tool.type] ?? tool.type.toUpperCase()} · {tool.flutes} flute{tool.flutes === 1 ? '' : 's'}
                   </span>
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
@@ -735,6 +939,49 @@ export const CadCamStudioPanel: React.FC = () => {
                       onChange={(event) => updateTool(index, { name: event.target.value })}
                     />
                   </Field>
+                  <Field label="Type">
+                    <select
+                      data-testid={`cadcam-tool-type-${index}`}
+                      aria-label={`Tool ${index + 1} type`}
+                      className="af-input w-full text-xs"
+                      value={tool.type}
+                      onChange={(event) => {
+                        const type = event.target.value as ToolType;
+                        updateTool(index, { type });
+                      }}
+                    >
+                      {(Object.keys(TOOL_TYPE_LABELS) as ToolType[]).map((type) => (
+                        <option key={type} value={type}>{TOOL_TYPE_LABELS[type]}</option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Field label="Flutes">
+                    <input
+                      data-testid={`cadcam-tool-flutes-${index}`}
+                      aria-label={`Tool ${index + 1} flute count`}
+                      type="number"
+                      min={1}
+                      max={12}
+                      step={1}
+                      className="af-input w-full text-xs"
+                      value={inputNumber(tool.flutes)}
+                      onChange={(event) => updateTool(index, { flutes: parseNumberInput(event.target.value) })}
+                    />
+                  </Field>
+                  {tool.type === 'bull_end_mill' && (
+                    <Field label="Corner radius (mm)">
+                      <input
+                        data-testid={`cadcam-tool-corner-${index}`}
+                        aria-label={`Tool ${index + 1} corner radius in millimetres`}
+                        type="number"
+                        min={0.01}
+                        step={0.25}
+                        className="af-input w-full text-xs"
+                        value={tool.cornerRadiusMm === undefined ? '' : inputNumber(tool.cornerRadiusMm)}
+                        onChange={(event) => updateTool(index, { cornerRadiusMm: parseNumberInput(event.target.value) })}
+                      />
+                    </Field>
+                  )}
                   <Field label="Diameter (mm)">
                     <input
                       data-testid={`cadcam-tool-diameter-${index}`}
@@ -799,7 +1046,7 @@ export const CadCamStudioPanel: React.FC = () => {
           <Play size={12} style={{ color: '#00d4ff' }} />
           <span className="text-xs font-semibold" style={{ color: '#e8f4ff' }}>Operations</span>
           <span className="text-xs" style={{ color: '#7688a6', fontSize: 10 }}>
-            Facing uses the stock; profile uses the selected closed shape or the largest outer shape; pocket clears selected inner rectangles, circles, and simple closed polylines; drilling supports circles.
+            Facing uses the stock and accepts flat, ball-end, or bull-end mills with stepover limits; profile uses the selected closed shape or the largest outer shape and requires a flat end mill; pocket clears selected inner rectangles, circles, and simple closed polylines; drilling supports circles.
           </span>
           <div className="ml-auto flex flex-wrap items-center gap-1.5">
             {OPERATION_TYPES.map((type) => (
@@ -860,15 +1107,49 @@ export const CadCamStudioPanel: React.FC = () => {
                       />
                       Enabled
                     </label>
-                    <button
-                      type="button"
-                      data-testid={`cadcam-op-remove-${operation.id}`}
-                      onClick={() => handleRemoveOperation(operation.id)}
-                      className="ml-auto flex items-center gap-1 px-2 py-1 rounded text-xs"
-                      style={{ background: 'rgba(255,59,92,0.08)', border: '1px solid rgba(255,59,92,0.22)', color: '#ff8fa3', fontSize: 10 }}
-                    >
-                      <Trash2 size={11} /> Remove
-                    </button>
+                    <div className="ml-auto flex flex-wrap items-center gap-1">
+                      <button
+                        type="button"
+                        data-testid={`cadcam-op-up-${operation.id}`}
+                        aria-label={`Move operation ${operation.id} up`}
+                        disabled={project.operations.findIndex((item) => item.id === operation.id) === 0}
+                        onClick={() => handleMoveOperation(operation.id, 'up')}
+                        className="flex items-center gap-1 px-1.5 py-1 rounded text-xs disabled:opacity-35"
+                        style={{ background: 'rgba(0,212,255,0.06)', border: '1px solid rgba(0,212,255,0.18)', color: '#8ba8cc', fontSize: 10 }}
+                      >
+                        <ArrowUp size={11} />
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`cadcam-op-down-${operation.id}`}
+                        aria-label={`Move operation ${operation.id} down`}
+                        disabled={project.operations.findIndex((item) => item.id === operation.id) === project.operations.length - 1}
+                        onClick={() => handleMoveOperation(operation.id, 'down')}
+                        className="flex items-center gap-1 px-1.5 py-1 rounded text-xs disabled:opacity-35"
+                        style={{ background: 'rgba(0,212,255,0.06)', border: '1px solid rgba(0,212,255,0.18)', color: '#8ba8cc', fontSize: 10 }}
+                      >
+                        <ArrowDown size={11} />
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`cadcam-op-duplicate-${operation.id}`}
+                        aria-label={`Duplicate operation ${operation.id}`}
+                        onClick={() => handleDuplicateOperation(operation.id)}
+                        className="flex items-center gap-1 px-1.5 py-1 rounded text-xs"
+                        style={{ background: 'rgba(0,212,255,0.06)', border: '1px solid rgba(0,212,255,0.18)', color: '#00d4ff', fontSize: 10 }}
+                      >
+                        <Copy size={11} />
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`cadcam-op-remove-${operation.id}`}
+                        onClick={() => handleRemoveOperation(operation.id)}
+                        className="flex items-center gap-1 px-2 py-1 rounded text-xs"
+                        style={{ background: 'rgba(255,59,92,0.08)', border: '1px solid rgba(255,59,92,0.22)', color: '#ff8fa3', fontSize: 10 }}
+                      >
+                        <Trash2 size={11} /> Remove
+                      </button>
+                    </div>
                   </div>
                   <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
                     <Field label="Name">
@@ -1239,6 +1520,8 @@ export const CadCamStudioPanel: React.FC = () => {
                 <div>removed coverage: <span style={{ color: '#00ff88' }}>{(simulation.removedRatio * 100).toFixed(1)}%</span></div>
                 <div>grid: {simulation.cols} × {simulation.rows} cells over {formatMm(simulation.gridWidthMm)} × {formatMm(simulation.gridHeightMm)} mm</div>
                 <div>out-of-stock/depth samples: <span style={{ color: '#ffd27a' }}>{simulation.gougeCount}</span></div>
+                <div>tool types: <span style={{ color: '#00d4ff' }}>{simulation.toolTypes.length > 0 ? simulation.toolTypes.join(', ') : 'none'}</span></div>
+                <div>machine limit gate: <span style={{ color: simulation.machineGatePassed ? '#00ff88' : '#ff8fa3' }}>{simulation.machineGatePassed ? 'PASSED' : 'FAILED'}</span></div>
               </>
             ) : (
               <div>{simulationMode ? 'Simulation unavailable for the current plan.' : 'Simulation off — start simulation to compute coverage.'}</div>
@@ -1292,6 +1575,36 @@ export const CadCamStudioPanel: React.FC = () => {
           </button>
           <button
             type="button"
+            data-testid="cadcam-download-svg"
+            onClick={() => handleDownload('svg')}
+            disabled={!plan.passed || plan.operations.length === 0}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs"
+            style={{
+              background: 'rgba(0,212,255,0.08)',
+              border: '1px solid rgba(0,212,255,0.24)',
+              color: plan.passed && plan.operations.length > 0 ? '#00d4ff' : '#5b6580',
+              cursor: plan.passed && plan.operations.length > 0 ? 'pointer' : 'not-allowed',
+            }}
+          >
+            <Download size={12} /> Toolpath SVG
+          </button>
+          <button
+            type="button"
+            data-testid="cadcam-download-dxf"
+            onClick={() => handleDownload('dxf')}
+            disabled={!plan.passed || plan.operations.length === 0}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs"
+            style={{
+              background: 'rgba(0,212,255,0.08)',
+              border: '1px solid rgba(0,212,255,0.24)',
+              color: plan.passed && plan.operations.length > 0 ? '#00d4ff' : '#5b6580',
+              cursor: plan.passed && plan.operations.length > 0 ? 'pointer' : 'not-allowed',
+            }}
+          >
+            <Download size={12} /> Toolpath DXF
+          </button>
+          <button
+            type="button"
             data-testid="cadcam-download-project"
             onClick={() => handleDownload('project')}
             disabled={!projectValid}
@@ -1329,8 +1642,8 @@ export const CadCamStudioPanel: React.FC = () => {
         <div className="flex items-start gap-1.5 mt-2 text-xs" style={{ color: '#7688a6', fontSize: 9, lineHeight: 1.5 }}>
           <Info size={11} style={{ color: '#ffaa00', flexShrink: 0, marginTop: 2 }} />
           <span>
-            Verify feeds, speeds, tooling, work holding, and controller post requirements before machining. Generated files are never executed.
-            {setupSheet ? ' Setup sheet is generated from the same project and plan.' : ' Fix the project errors to enable the setup sheet.'}
+            The plan gate checks only declared machine limits and is not machine certification. Verify feeds, speeds, tooling, work holding, and controller post requirements before machining. Generated files are never executed.
+            {setupSheet ? ' Setup sheet is generated from the same project and plan.' : ' Fix the project or machine-gate errors to enable the setup sheet.'}
           </span>
         </div>
       </div>
@@ -1338,7 +1651,7 @@ export const CadCamStudioPanel: React.FC = () => {
       <div className="flex flex-wrap items-center gap-2 text-xs" style={{ color: '#7688a6', fontSize: 10 }}>
         <CheckCircle size={11} style={{ color: plan.passed && plan.operations.length > 0 ? '#00ff88' : '#7688a6' }} />
         <span>
-          Project schema: <span className="font-mono">{project.schema}</span> · post: <span className="font-mono">{project.postId}</span> · work offset: <span className="font-mono">{project.workOffset}</span> · localStorage key: <span className="font-mono">{CAM_STUDIO_STORAGE_KEY}</span>
+          Project schema: <span className="font-mono">{project.schema}</span> · machine: <span className="font-mono">{project.machine.name}</span> · post: <span className="font-mono">{project.postId}</span> · work offset: <span className="font-mono">{project.workOffset}</span> · localStorage key: <span className="font-mono">{CAM_STUDIO_STORAGE_KEY}</span>
         </span>
       </div>
     </div>

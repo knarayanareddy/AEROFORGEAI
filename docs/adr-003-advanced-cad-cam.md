@@ -45,11 +45,13 @@ The limits below are part of the decision.
 - `assembly-3d`: 2–12 uniquely named components built from the same feature
   language, optionally translated/rotated, combined into a multi-solid
   compound, with an optional assembly `name` and optional `mates`. Mates are
-  `coincident` or `distance` constraints between named components using
-  `component_point_m`/`target_point_m`, with `axis` and `offset_m` for
-  `distance`; unknown references, self-mates, and dependency cycles fail closed.
-  Deterministic topological resolution adjusts component translations only
-  (rotations are preserved; there are no angle/rotation mates). Records
+  `coincident`, `distance`, or `angle` constraints between named components.
+  Coincident/distance use `component_point_m`/`target_point_m`, with `axis`
+  and `offset_m` for `distance`; angle uses `axis` (`x`, `y`, or `z`) and
+  `angle_deg` and sets the component orientation to `R_target * R_axis(angle)`,
+  overriding its configured rotation. Unknown references, self-mates, and
+  dependency cycles fail closed. Resolution records both
+  `resolved_translation_m` and `resolved_rotation_deg`. Records
   `CADQUERY_ASSEMBLY_GENERATED` and writes an `assembly` metadata object in
   `faces.json` with the assembly name, resolved mates, overall `bounds_m` and
   `solid_count`, and per-component final `name`, `translation_m`,
@@ -63,33 +65,40 @@ The limits below are part of the decision.
 
 ### Engineering drawings
 
-- Every 3-D job generates `drawing.svg`, `drawing.dxf`, `drawing.pdf`, and
-  `drawing.json` from its STEP using OpenCASCADE hidden-line projection.
+- Every CAD job, including `wedge-2d`, generates `drawing.svg`, `drawing.dxf`,
+  `drawing.pdf`, and `drawing.json` from its STEP using OpenCASCADE hidden-line
+  projection.
 - Views: front, top, right, and isometric on an A0–A4 landscape sheet with
   border and title block. An optional request `drawing` object sets `title`,
-  `drawing_number`, `revision`, `material`, and `sheet_size` (`A0`–`A4`);
-  defaults remain `AEROFORGE <TEMPLATE>`, `AF-<TEMPLATE>`, revision `A`, material
-  `NOT SPECIFIED`, and `A3`. Unknown or invalid fields fail closed. STEP
-  length units are parsed from the file declaration and imported to millimetres
-  fail-closed; the old model-size span heuristic was removed. DXF is R2018 with
-  layers `OUTLINE`, `HIDDEN`, `DIM`, `TITLE`, `BORDER`, six native linear
-  `DIMENSION` entities on the front/top/right views, and a paper-space `Sheet`
-  layout with page setup and full-sheet viewport. PDF is a deterministic vector
-  sheet with Info metadata and no new dependency. Failed rendering or failed
-  configured DWG conversion removes all drawing outputs (SVG, DXF, PDF, DWG,
-  and JSON).
-- DWG is optional and delegated to an operator-installed, licensed external
-  converter selected through `AEROFORGE_DWG_CONVERTER`: ODA File Converter
-  (proprietary; commercial use needs an ODA licence and the binary is not
-  redistributable), GNU LibreDWG (GPLv3+; R2000 output, experimental), or the
-  legacy custom command/callable contract. No converter is bundled.
+  `drawing_number`, `revision`, `material`, `project`, `approved_by`, `notes`,
+  and `sheet_size` (`A0`–`A4`); defaults remain `AEROFORGE <TEMPLATE>`,
+  `AF-<TEMPLATE>`, revision `A`, material `NOT SPECIFIED`, project
+  `AEROFORGE`, approved by `NOT APPROVED`, notes `NONE`, and `A3`. Unknown or
+  invalid fields fail closed. STEP length units are parsed from the file
+  declaration and imported to millimetres fail-closed; the old model-size span
+  heuristic was removed. DXF is R2018 with layers `OUTLINE`, `HIDDEN`, `DIM`,
+  `TITLE`, `BORDER`, six native linear `DIMENSION` entities on the
+  front/top/right views, native diameter `DIMENSION` entities for grouped
+  full-circle callouts, and a paper-space `Sheet` layout with page setup and
+  full-sheet viewport. PDF is a deterministic vector sheet with Info metadata
+  and no new dependency. Failed rendering or failed configured DWG conversion
+  removes all drawing outputs (SVG, DXF, PDF, DWG, and JSON).
+- DWG is optional and delegated to an operator-installed external converter
+  selected through `AEROFORGE_DWG_CONVERTER`: OpenCADStudio (GPL-3.0; owner
+  states agreement; R2018 output with semantic round trip), ODA File Converter
+  (proprietary; commercial use needs an ODA licence; R2018 output with semantic
+  round trip; binary not redistributable), GNU LibreDWG (GPLv3+; R2000 output,
+  experimental; verified conversion with a documented rotation-angle readback
+  limitation), or the legacy custom command/callable contract. No converter is
+  bundled. `scripts/setup-dwg-engines.sh` installs the optional ODA and
+  LibreDWG tools under a user-owned folder.
 - With no converter configured, the manifest records a `drawing` summary with
   `dwg_supported: false` and no `drawing.dwg` exists; `export_dwg` fails
   closed. When a converter is configured and succeeds, the runner publishes
   `drawing.dwg`, records `dwg_supported: true`, and includes `dwg` in the
   drawing formats. A missing, failing, or invalid converter fails the job
-  closed. See `docs/dwg-export.md`. The 2-D wedge still exports a profile DXF,
-  not a drawing sheet.
+  closed. See `docs/dwg-export.md`. `wedge-2d` publishes both its profile
+  `wedge.dxf` and the engineering drawing sheets.
 
 ### Advanced CAM and machine validation
 
@@ -112,28 +121,35 @@ The limits below are part of the decision.
   against a machine profile. Single-tool plans omit `T/M6` so no-ATC machines
   validate them; multi-tool plans still require `supports_tool_change`.
 - Machine profiles declare axes (3–5), travel, optional `max_a_deg` and
-  `max_c_deg` rotary limits, feed, spindle, and tool-change support. Rendered
-  G-code is checked against the declared limits, including A/C rotary words,
-  G95 turning feed (`feed_mm_per_rev * spindle_rpm <= max_feed_mm_min`), current
-  spindle state, and G2/G3 arcs (`I/J/K/R`, plane/prior position, conservative
-  full-circle travel extents). `indexed_5_axis` and `contour_5_axis` require
-  exactly 5 axes and both rotary limits. Stale G-code/CAM plans are removed
-  before failed rebuilds when the stem is safe. If fixed-template machine
-  validation fails, a `passed: false` plan may be written for audit, but the job
-  fails closed and publishes no manifest. Machine validation is not collision
-  simulation, machine certification, or physical validation.
+  `max_c_deg` rotary limits, feed, spindle, tool-change support, and optional
+  `min_clearance_mm` (default 1.0), `max_tool_length_mm`, and
+  `max_rotary_speed_deg_min`. Rendered G-code is checked against the declared
+  limits, including active feed, A/C rotary words, G95 turning feed
+  (`feed_mm_per_rev * spindle_rpm <= max_feed_mm_min`), current spindle state,
+  and G2/G3 arcs (`I/J/K/R`, plane/prior position, conservative full-circle
+  travel extents). Plans also report `toolpath_checks` for rapid clearance,
+  tool reach when a maximum tool length is declared, and simultaneous rotary
+  rate when a maximum rotary speed is declared; fixed-template CAM also runs
+  rapid-clearance and tool-reach checks. `indexed_5_axis` and `contour_5_axis`
+  require exactly 5 axes and both rotary limits. Stale G-code/CAM plans are
+  removed before failed rebuilds when the stem is safe. If fixed-template
+  machine validation fails, a `passed: false` plan may be written for audit,
+  but the job fails closed and publishes no manifest. Machine validation is not
+  collision simulation, machine certification, or physical validation.
 
 ### Browser UI and audit fixes
 
-- CAD Job panel exposes all six templates; JSON feature-tree/assembly input
-  (including torus/hole and optional assembly mates); STEP file upload or
-  base64 with an upload generation token so stale file reads are ignored;
-  drawing title-block and A0–A4 inputs; and advanced CAM process,
-  process-parameters, and machine JSON inputs, including indexed 5-axis and
-  contour 5-axis. Client validators mirror torus/hole, assembly mates, A0–A4,
-  contour_5_axis, turning `finish_allowance_mm`, surface `direction`/`tool_type`,
-  and the early explicit-CAM requirement for general templates. Drawing
-  artifacts appear in the generic manifest list.
+- CAD Job panel exposes all six templates; a structured feature-tree and
+  assembly/mate editor (including torus/hole, coincident/distance/angle mates)
+  with JSON as the source of truth; STEP file upload or base64 with an upload
+  generation token so stale file reads are ignored; drawing title-block
+  (including project, approved_by, notes) and A0–A4 inputs; and advanced CAM
+  process, process-parameters, and machine JSON inputs, including indexed
+  5-axis, contour 5-axis, clearance, tool-length, and rotary-rate defaults.
+  Client validators mirror torus/hole, assembly mates, A0–A4, contour_5_axis,
+  turning `finish_allowance_mm`, surface `direction`/`tool_type`, and the early
+  explicit-CAM requirement for general templates. Drawing artifacts appear in
+  the generic manifest list.
 - Geometry selects the actual STL artifact (`flange.stl`, `part.stl`,
   `model.stl`, `imported.stl`, `assembly.stl`) instead of hard-coding `part.stl`.
 - Browser CAM checks tool type for each operation, honors profile target
@@ -149,13 +165,17 @@ The limits below are part of the decision.
   both `LWPOLYLINE` bulges and old-style `POLYLINE`/`VERTEX` bulges to `ARC`
   entities.
 
-## Independence and license boundary
+## Third-party integration and license boundary
 
-CADAM and OpenCADStudio are GPL-3.0 projects. No code, assets, binaries, or
-WASM from either project were copied into AeroForge. The new features are
-original implementations using existing locked dependencies. Any future
-bundling of OpenCADStudio (or another GPL component) requires a separate
-license decision and notice review.
+The owner states that a license agreement has been reached with the CADAM and
+OpenCADStudio maintainers and instructed that their assets and engines may be
+used. The current tree vendors CADAM's unmodified OpenSCAD WASM under
+`public/vendor/cadam/` for local browser 3-D modelling, supports an optional
+OpenCADStudio executable for real DWG conversion, and uses small MIT OR
+Apache-2.0 Solidcraft render-catalog excerpts for STL preview themes. The
+OpenCADStudio binary is not committed and no Solidcraft brand asset is used.
+Sources, hashes, notices, and limits are in `docs/asset-provenance.md`. The root
+AeroForge `LICENSE` for original repository code remains an owner decision.
 
 ## Remaining gaps and production gates
 
@@ -163,16 +183,23 @@ The following are **not** implemented or not yet proven and must not be claimed
 as complete:
 
 - Associative feature trees, editable sketches driving solids, and
-  unrestricted B-rep editing. Assembly mates are translation-only coincident
-  and distance constraints; there are no angle/rotation mates or named mate
-  solver for arbitrary geometry. The general feature language supports torus,
-  hole, revolve, sweep, loft, shell, mirror, and linear/circular patterns, but
-  it is still not a visual associative modeler or browser B-rep kernel.
-- Real ODA/LibreDWG conversion has not been run in this workspace because no
-  converter binary is installed; only fake CLI emulation tests were run. Also
-  missing: associative dimensions; editable paper-space layouts (a generated
-  `Sheet` layout with viewport now exists); GD&T; tolerance analysis; drawing
-  generation for the 2-D wedge.
+  unrestricted B-rep editing. Assembly mates now support `coincident`,
+  `distance`, and `angle` (rotation about a target-frame X/Y/Z axis); the
+  `angle` mate overrides the component's configured rotation and there is still
+  no general arbitrary-geometry mate solver or rotation axis beyond the target
+  X/Y/Z axes. The CAD Job panel has a structured feature-tree editor over the
+  validated JSON program, but it is not an associative sketch-driven modeller
+  or a browser B-rep kernel.
+- Real OpenCADStudio, ODA File Converter, and GNU LibreDWG conversion is
+  verified. OpenCADStudio and ODA round trips preserve dimensions, texts,
+  entities, layers, and layouts. LibreDWG 0.15 R2000 output preserves entities,
+  texts, layers, layouts, and dimension block labels on readback, but loses the
+  rotation angle of vertical linear dimensions; full content parity is not
+  claimed for LibreDWG. Also missing: associative dimensions; editable
+  paper-space layouts (a generated `Sheet` layout with viewport now exists);
+  GD&T; tolerance analysis; partial arc callouts. Drawing sheets now include
+  `wedge-2d`; full-circle features get automatic grouped diameter callouts and
+  native DXF diameter dimensions.
 - Arbitrary B-rep surface machining strategies, full kinematic/collision
   simulation for five-axis machining, adaptive clearing, rest machining,
   turning material-removal simulation, fixture and tool-holder collision
@@ -180,13 +207,15 @@ as complete:
   singularity-aware or collision-checked motion.
 - Full controller-specific post-processors, backlash/acceleration modeling,
   and machine certification.
-- Production readiness: full GitHub Actions CI, production PostgreSQL CAD tests
-  (not run locally because the test DSN was unset), a real Kubernetes/worker
-  cluster run, and deployed same-origin OIDC job-service verification.
+  - Production readiness: full GitHub Actions CI, a real Kubernetes/worker
+  cluster run, and deployed same-origin OIDC job-service verification. Local
+  production PostgreSQL CAD tests now pass against a disposable PostgreSQL
+  16.2 cluster; see `docs/production-postgres-verification.md`.
 - Full browser/UI verification of the new advanced templates in a deployed
   release and release approval of the static production bundle. Automated
-  checks passed on 2026-12-23; a fresh live browser check of the new fields was
-  not performed after the hardening pass.
+  checks and a local demo live browser check of the new fields passed on
+  2026-12-23; a deployed release and a live job submission from the new
+  structured editors were not exercised in that check.
 
 ## Verification snapshot (2026-12-23)
 
@@ -258,3 +287,41 @@ as complete:
 - Production PostgreSQL CAD tests compiled but were not executed; no real
   cluster run, real-converter DWG conversion, or production certification is
   claimed.
+
+## Verification snapshot — parallel agent hardening pass (2026-12-23)
+
+- Full Python integration suite: **340 tests OK (29 skipped)**. This pass added
+  tests for assembly `angle` mates and real geometry rotation, ordered
+  `feature_history` metadata, through-hole positioning, surface-only STEP
+  rejection, Gmsh solid-count mismatch, wedge drawing sheets, title-block
+  `project`/`approved_by`/`notes`, circular diameter callouts and native DXF
+  diameter dimensions, machine `min_clearance_mm`/`max_tool_length_mm`/
+  `max_rotary_speed_deg_min`, rapid-clearance/tool-reach/simultaneous-rotary
+  checks, missing active feed, indexed rotary retract ordering, STEP unit
+  injection/duplicate IDs, intent path/unit rejection, HTTP body/cursor limits,
+  deleted workdir handling, and browser CAM machine-gate/ball-bull/reorder/export
+  behavior. The shared `test_advanced_jobs.py` expectation now checks 6 linear
+  plus 3 circular native DXF dimensions (9 total) for the mated assembly.
+- Coordinator verification (2026-12-23): full Python integration suite
+  **341 tests OK (29 skipped)** after adding a bounds-pad regression test and
+  aligning the shared frontend sample geometry. Full frontend suite **621
+  passed, 4 skipped** across 48 files; `npx tsc --noEmit`, `npx eslint .`,
+  production profile check, production build, production bundle check, and
+  static headers check passed. The live demo browser check confirmed the
+  structured feature tree, assembly angle-mate axis control, drawing
+  project/approved-by/notes fields, wedge drawing settings, and machine
+  clearance/tool-length/rotary-rate sample fields with no console messages.
+  The visible `general-3d` and `assembly-3d` sample defaults were run through
+  the real CAD builder and all five advanced CAM processes; every plan passed
+  its machine and toolpath checks. Bounds matching now allows a 0.001 mm CAD
+  kernel bounding-box pad. A live job submission from the new structured
+  editors and a deployed release check were not run in this pass.
+- Not verified: a real Kubernetes cluster, deployed OIDC same-origin service,
+  physical machining, full collision/kinematic simulation, and machine
+  certification. ODA File Converter and GNU LibreDWG real conversion passed on
+  2026-12-24 (see `docs/dwg-export.md`); LibreDWG has the readback limitation
+  described there. The local production PostgreSQL durable API/worker path
+  passed **38 tests OK** on 2026-12-23 (see
+  `docs/production-postgres-verification.md`). Angular mates are limited to
+  X/Y/Z target-frame axes and override component rotation; partial-arc
+  callouts, associative dimensions, GD&T, and tolerance analysis remain open.

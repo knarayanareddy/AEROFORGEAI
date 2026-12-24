@@ -26,9 +26,12 @@ from .cam_advanced import (
     GEOMETRY_SCHEMA,
     _all_finite,
     _clean,
+    _default_machine,
     _format,
+    _milling_rapid_clearance_check,
     generate_advanced_cam,
     validate_gcode_against_machine,
+    validate_machine_profile,
 )
 
 CAM_GENERATOR_NAME = CAM_GENERATOR["name"]
@@ -605,7 +608,7 @@ def _build_plan(
             "Deterministic 2.5-D template CAM only; advanced templates use turning, 3-D surface, indexed 4-axis, or indexed 5-axis plans. No arbitrary B-rep surface strategies, rest machining, collision simulation, or post-processor tuning.",
             "Generated G-code is a starting plan. Verify tooling, work holding, feeds, speeds, and machine post requirements before machining.",
             "Wedge-2d has no CAD thickness parameter; stock thickness defaults to 6 mm and can be set with cam.stock_thickness_mm.",
-            "Machine validation checks only declared profile limits; dimensional inspection and machine certification are not claimed.",
+            "Machine validation includes declared profile limits, rapid-clearance, and configured tool-reach checks; it is not full collision simulation, dynamics, or machine certification.",
         ],
     }
     plan["checks"]["toolpath_within_stock"] = _toolpath_within_stock(plan)
@@ -680,6 +683,39 @@ def _render_gcode(plan: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _fixed_tool_reach_check(
+    plan: dict[str, Any], max_tool_length_mm: float | None
+) -> dict[str, Any]:
+    """Check fixed-template cutting depth against an optional tool overhang."""
+    depths: list[float] = []
+    for operation in plan["operations"]:
+        for path_pass in operation.get("passes", []):
+            depths.append(float(path_pass["z_mm"]))
+        for hole in operation.get("holes", []):
+            depths.append(float(hole["depth_mm"]))
+    deepest = min(depths) if depths else 0.0
+    part_top_mm = float(plan["stock"]["bounds_mm"]["z"][1])
+    required_reach = max(0.0, part_top_mm - deepest)
+    violations: list[str] = []
+    if (
+        max_tool_length_mm is not None
+        and required_reach > float(max_tool_length_mm) + 1e-6
+    ):
+        violations.append(
+            f"required tool reach {_format(required_reach)} mm exceeds "
+            f"max_tool_length_mm {_format(float(max_tool_length_mm))} mm"
+        )
+    return {
+        "checked": max_tool_length_mm is not None,
+        "passed": not violations,
+        "required_reach_mm": _clean(required_reach),
+        "max_tool_length_mm": (
+            None if max_tool_length_mm is None else _clean(float(max_tool_length_mm))
+        ),
+        "violations": violations,
+    }
+
+
 def _remove_stale_outputs(outdir: Path, stem: str) -> None:
     """Remove a previous fixed-template CAM result before a new attempt."""
     for path in (outdir / f"{stem}.gcode", outdir / "cam-plan.json"):
@@ -750,6 +786,32 @@ def generate_cam(
     )
     cam_settings = validated.get("cam") or {}
     machine = cam_settings.get("machine")
+    check_machine = (
+        validate_machine_profile(machine)
+        if machine is not None
+        else _default_machine("milling_2_5d")
+    )
+    required_clearance_z = _clean(
+        float(plan["stock"]["bounds_mm"]["z"][1])
+        + float(check_machine["min_clearance_mm"])
+    )
+    rapid_check = _milling_rapid_clearance_check(gcode_text, required_clearance_z)
+    reach_check = _fixed_tool_reach_check(
+        plan, check_machine.get("max_tool_length_mm")
+    )
+    plan["toolpath_checks"] = {
+        "rapid_clearance": rapid_check,
+        "tool_reach": reach_check,
+        "simultaneous_rotary_rate": {
+            "checked": False,
+            "passed": True,
+            "max_rotary_speed_deg_min": None,
+            "max_rate_deg_min": None,
+            "violations": [],
+        },
+    }
+    plan["checks"]["rapid_clearance"] = bool(rapid_check["passed"])
+    plan["checks"]["tool_reach"] = bool(reach_check["passed"])
     if machine is not None:
         machine_validation = validate_gcode_against_machine(gcode_text, machine)
         plan["machine"] = machine_validation["machine"]

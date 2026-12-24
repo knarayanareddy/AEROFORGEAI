@@ -117,7 +117,7 @@ jobs:
   integration-contracts:
     name: External integration contracts and Python dependency audit
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:16-alpine
@@ -141,19 +141,35 @@ jobs:
           python-version: '3.11'
           cache: pip
           cache-dependency-path: integration/requirements.lock
-      - name: Install OS libraries for CadQuery and Gmsh
+      - name: Install OS libraries for CadQuery, Gmsh, and headless DWG conversion
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libgl1 libglu1-mesa libopengl0 libxrender1 libxext6 libsm6 \
             libxft2 libfontconfig1
+          sudo apt-get install -y xvfb libglx-mesa0 libgl1-mesa-dri libegl1 libx11-xcb1 libxcb-cursor0
       - name: Install locked Python integration dependencies
         run: |
           python -m pip install -r integration/requirements.lock
           python -m pip install --no-deps --no-build-isolation -e integration
       - name: Verify CAD and mesh imports
         run: python -c "import cadquery, gmsh; print('cadquery', cadquery.__version__, '| gmsh', gmsh.__version__)"
-      - name: Test CAD, mesh, provenance, residual, API, and PostgreSQL store contracts (no external solver required)
+      - name: Install OpenCADStudio for the real DWG engine test
+        run: |
+          curl -L --fail --retry 2 -o /tmp/OpenCADStudio.AppImage \
+            https://github.com/HakanSeven12/OpenCADStudio/releases/download/v2026.52/OpenCADStudio-v2026.52-linux-x86_64.AppImage
+          echo "54dceabcd952c91dbebb3bd24a0df56ae23c7594422af32238f12c8d8f1db275  /tmp/OpenCADStudio.AppImage" | sha256sum -c -
+          chmod +x /tmp/OpenCADStudio.AppImage
+          echo "AEROFORGE_TEST_OPENCADSTUDIO=/tmp/OpenCADStudio.AppImage" >> "$GITHUB_ENV"
+      - name: Install ODA File Converter and build GNU LibreDWG for real DWG tests
+        env:
+          AEROFORGE_DWG_TOOLS_DIR: /tmp/aeroforge-dwg-tools
+          AEROFORGE_BUILD_JOBS: 2
+        run: |
+          scripts/setup-dwg-engines.sh
+          echo "AEROFORGE_TEST_ODA=/tmp/aeroforge-dwg-tools/oda/ODAFileConverter.AppImage" >> "$GITHUB_ENV"
+          echo "AEROFORGE_TEST_LIBREDWG=/tmp/aeroforge-dwg-tools/libredwg/bin/dxf2dwg" >> "$GITHUB_ENV"
+      - name: Test CAD, mesh, provenance, residual, API, PostgreSQL, and real DWG engines
         run: python -m unittest discover -s integration/tests -v
       - name: Audit complete Python dependency lock
         run: pip-audit -r integration/requirements.lock

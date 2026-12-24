@@ -35,6 +35,7 @@ import {
   type CadStudioSession,
 } from '../../lib/cadStudioAgent';
 import { CadCamStudioPanel } from './CadCamStudioPanel';
+import { OpenScadPanel } from './OpenScadPanel';
 
 export interface CadStudioHostApi {
   ready: Promise<CadStudioHostApi>;
@@ -1665,6 +1666,7 @@ export const CADStudioPanel: React.FC = () => {
         </div>
       </div>
       <CadCamStudioPanel />
+      <OpenScadPanel />
     </div>
   );
 };

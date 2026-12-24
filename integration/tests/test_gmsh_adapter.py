@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from aeroforge_integration.cad_adapter import _export_step
+from aeroforge_integration.cad_adapter import _export_step, build_cad
 from aeroforge_integration.gmsh_adapter import GEOMETRY_SCHEMA, mesh_step
 from aeroforge_integration.mesh import convert_msh22_to_su2
 
@@ -336,6 +336,64 @@ class GmshAdapterTests(unittest.TestCase):
         metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "not covered"):
             mesh_step(step_path, self.tmp / "mesh3")
+
+    def test_touching_assembly_coincident_faces_match_one_to_one(self):
+        outdir = self.tmp / "touching-assembly"
+        metadata = build_cad(
+            {
+                "template": "assembly-3d",
+                "parameters": {
+                    "name": "touching-pair",
+                    "components": [
+                        {
+                            "name": "left",
+                            "features": [
+                                {"type": "box", "length_m": 0.0145, "width_m": 0.029, "height_m": 0.006}
+                            ],
+                            "translation_m": [-0.00725, 0.0, 0.0],
+                        },
+                        {
+                            "name": "right",
+                            "features": [
+                                {"type": "box", "length_m": 0.0145, "width_m": 0.029, "height_m": 0.006}
+                            ],
+                            "translation_m": [0.00725, 0.0, 0.0],
+                        },
+                    ],
+                },
+                "cam": {
+                    "process": "surface_3d",
+                    "process_parameters": {
+                        "surface": {
+                            "x_mm": [-14.5, 0.0, 14.5],
+                            "y_mm": [-14.5, 0.0, 14.5],
+                            "z_mm": [[-3.0, 0.0, 3.0], [-3.0, 0.0, 3.0], [-3.0, 0.0, 3.0]],
+                        },
+                        "tool_diameter_mm": 2.0,
+                        "stepover_mm": 1.0,
+                        "spindle_rpm": 8000.0,
+                        "feed_mm_min": 500.0,
+                    },
+                    "machine": {
+                        "name": "touching-assembly-test",
+                        "axes": 3,
+                        "max_travel_mm": {"x": 200.0, "y": 200.0, "z": 100.0},
+                        "max_feed_mm_min": 2000.0,
+                        "max_spindle_rpm": 12000.0,
+                        "supports_tool_change": False,
+                    },
+                },
+            },
+            outdir,
+        )
+        # Two boxes share a coincident internal face, so the tag has two equal
+        # descriptors and Gmsh has two equal face entities. They must pair off
+        # instead of failing as an ambiguous match.
+        self.assertEqual(len(metadata["tags"]["body"]), 12)
+        result = mesh_step(outdir / "assembly.step", outdir, target_size_m=0.005)
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["tags"], {"body": 12})
+        self.assertGreater(result["quality"]["elements"], 0)
 
 
 if __name__ == "__main__":

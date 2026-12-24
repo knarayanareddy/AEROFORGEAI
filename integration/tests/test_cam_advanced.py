@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 from aeroforge_integration.cam_advanced import (
+    _bounds_match,
     generate_advanced_cam,
     validate_gcode_against_machine,
     validate_machine_profile,
@@ -224,6 +225,51 @@ class MachineProfileTests(unittest.TestCase):
                     validate_machine_profile(profile)
 
 
+    def test_machine_profile_normalizes_optional_safety_limits(self):
+        default = validate_machine_profile(machine())
+        self.assertEqual(default["min_clearance_mm"], 1.0)
+        self.assertIsNone(default["max_tool_length_mm"])
+        self.assertIsNone(default["max_rotary_speed_deg_min"])
+
+        configured = validate_machine_profile(
+            machine(
+                min_clearance_mm=3.5,
+                max_tool_length_mm=25.0,
+                max_rotary_speed_deg_min=5000.0,
+            )
+        )
+        self.assertEqual(configured["min_clearance_mm"], 3.5)
+        self.assertEqual(configured["max_tool_length_mm"], 25.0)
+        self.assertEqual(configured["max_rotary_speed_deg_min"], 5000.0)
+
+        explicit_none = validate_machine_profile(
+            machine(max_tool_length_mm=None, max_rotary_speed_deg_min=None)
+        )
+        self.assertIsNone(explicit_none["max_tool_length_mm"])
+        self.assertIsNone(explicit_none["max_rotary_speed_deg_min"])
+
+    def test_machine_profile_rejects_bad_safety_limits(self):
+        cases = [
+            machine(min_clearance_mm=0.0),
+            machine(min_clearance_mm=-1.0),
+            machine(min_clearance_mm=float("nan")),
+            machine(min_clearance_mm=float("inf")),
+            machine(min_clearance_mm="1"),
+            machine(max_tool_length_mm=0.0),
+            machine(max_tool_length_mm=-2.0),
+            machine(max_tool_length_mm=float("nan")),
+            machine(max_tool_length_mm=float("inf")),
+            machine(max_rotary_speed_deg_min=0.0),
+            machine(max_rotary_speed_deg_min=-30.0),
+            machine(max_rotary_speed_deg_min=float("nan")),
+            machine(max_rotary_speed_deg_min=float("inf")),
+        ]
+        for profile in cases:
+            with self.subTest(profile=profile):
+                with self.assertRaises(ValueError):
+                    validate_machine_profile(profile)
+
+
 class GcodeMachineValidationTests(unittest.TestCase):
     def test_valid_gcode_passes(self):
         result = validate_gcode_against_machine(GOOD_GCODE, machine())
@@ -356,6 +402,67 @@ M30
         self.assertRegex(
             "\n".join(missing["violations"]),
             "G95 feed.*requires a positive spindle speed",
+        )
+
+    def test_cutting_move_requires_active_feed(self):
+        missing_first_feed = GOOD_GCODE.replace(
+            "G1 Z-2.000 F300.000", "G1 Z-2.000"
+        )
+        result = validate_gcode_against_machine(missing_first_feed, machine())
+        self.assertFalse(result["passed"])
+        self.assertRegex(
+            "\n".join(result["violations"]),
+            r"line 9: cutting move requires an active feed rate F",
+        )
+
+        inherited_feed = GOOD_GCODE.replace(
+            "G1 X30.000 Y40.000 Z-2.000 F300.000",
+            "G1 X30.000 Y40.000 Z-2.000",
+        )
+        inherited = validate_gcode_against_machine(inherited_feed, machine())
+        self.assertTrue(inherited["passed"], inherited["violations"])
+
+    def test_g95_inherited_feed_rechecks_spindle_and_feed_limit(self):
+        inherited_no_spindle = """%
+G21
+G90
+G95
+S2000.000 M3
+G0 X50.000 Z10.000
+G1 X20.000 Z-10.000 F0.200
+M5
+G1 X10.000 Z-10.000
+M30
+%
+"""
+        lathe = machine(
+            name="test-lathe",
+            axes=3,
+            max_feed_mm_min=1000.0,
+            max_spindle_rpm=4000.0,
+        )
+        no_spindle = validate_gcode_against_machine(inherited_no_spindle, lathe)
+        self.assertFalse(no_spindle["passed"])
+        self.assertRegex(
+            "\n".join(no_spindle["violations"]),
+            r"G95 cutting move requires a positive spindle speed S",
+        )
+
+        inherited_too_fast = """%
+G21
+G90
+G95
+S3000.000 M3
+G1 X20.000 Z-10.000 F0.500
+G1 X10.000 Z-10.000
+M30
+%
+"""
+        too_fast = validate_gcode_against_machine(inherited_too_fast, lathe)
+        self.assertFalse(too_fast["passed"])
+        self.assertRegex(
+            "\n".join(too_fast["violations"]),
+            r"G95 feed F0.500 at S3000.000.*exceeds max_feed_mm_min",
         )
 
     def test_malformed_g2_g3_arcs_fail_closed(self):
@@ -1498,6 +1605,261 @@ class AdvancedCamGenerationTests(unittest.TestCase):
                 self.assertFalse(plan["passed"])
                 self.assertFalse(plan["checks"]["geometry_matches_request"])
                 self.assertFalse(plan["checks"]["toolpath_in_bounds"])
+
+    def test_surface_rapid_clearance_and_tool_reach_fail_closed(self):
+        passed = generate_advanced_cam(
+            VALIDATED,
+            SURFACE_METADATA,
+            self.tmp / "surface-safety-pass",
+            stem="panel",
+            process="surface_3d",
+            parameters=SURFACE_PARAMETERS,
+            machine=machine(
+                max_spindle_rpm=10000.0,
+                min_clearance_mm=1.0,
+                max_tool_length_mm=2.5,
+            ),
+        )
+        self.assertTrue(passed["passed"], passed["checks"])
+        self.assertTrue(passed["toolpath_checks"]["rapid_clearance"]["passed"])
+        self.assertEqual(passed["toolpath_checks"]["rapid_clearance"]["required_z_mm"], 3.0)
+        self.assertTrue(passed["toolpath_checks"]["tool_reach"]["passed"])
+        self.assertEqual(passed["toolpath_checks"]["tool_reach"]["required_reach_mm"], 2.0)
+
+        rapid_out = self.tmp / "surface-rapid-fail"
+        with self.assertRaisesRegex(ValueError, "CAM checks failed"):
+            generate_advanced_cam(
+                VALIDATED,
+                SURFACE_METADATA,
+                rapid_out,
+                stem="panel",
+                process="surface_3d",
+                parameters=SURFACE_PARAMETERS,
+                machine=machine(
+                    max_spindle_rpm=10000.0,
+                    min_clearance_mm=10.0,
+                ),
+            )
+        rapid_plan = json.loads(
+            (rapid_out / "cam-plan.json").read_text(encoding="utf-8")
+        )
+        self.assertFalse(rapid_plan["passed"])
+        self.assertFalse(rapid_plan["checks"]["rapid_clearance"])
+        self.assertRegex(
+            " ".join(rapid_plan["toolpath_checks"]["rapid_clearance"]["violations"]),
+            "below required clearance Z",
+        )
+
+        reach_out = self.tmp / "surface-reach-fail"
+        with self.assertRaisesRegex(ValueError, "CAM checks failed"):
+            generate_advanced_cam(
+                VALIDATED,
+                SURFACE_METADATA,
+                reach_out,
+                stem="panel",
+                process="surface_3d",
+                parameters=SURFACE_PARAMETERS,
+                machine=machine(
+                    max_spindle_rpm=10000.0,
+                    max_tool_length_mm=1.0,
+                ),
+            )
+        reach_plan = json.loads(
+            (reach_out / "cam-plan.json").read_text(encoding="utf-8")
+        )
+        self.assertFalse(reach_plan["checks"]["tool_reach"])
+        self.assertRegex(
+            " ".join(reach_plan["toolpath_checks"]["tool_reach"]["violations"]),
+            "required tool reach 2.000 mm exceeds max_tool_length_mm 1.000 mm",
+        )
+
+    def test_indexed_tool_reach_fails_when_overhang_too_short(self):
+        outdir = self.tmp / "indexed-reach-fail"
+        with self.assertRaisesRegex(ValueError, "CAM checks failed"):
+            generate_advanced_cam(
+                VALIDATED,
+                INDEXED5_METADATA,
+                outdir,
+                stem="bracket",
+                process="indexed_5_axis",
+                parameters=INDEXED5_PARAMETERS,
+                machine=machine(
+                    axes=5,
+                    max_a_deg=90.0,
+                    max_c_deg=180.0,
+                    max_spindle_rpm=5000.0,
+                    max_tool_length_mm=5.0,
+                ),
+            )
+        plan = json.loads((outdir / "cam-plan.json").read_text(encoding="utf-8"))
+        self.assertFalse(plan["checks"]["tool_reach"])
+        self.assertEqual(plan["toolpath_checks"]["tool_reach"]["required_reach_mm"], 8.0)
+        self.assertRegex(
+            " ".join(plan["toolpath_checks"]["tool_reach"]["violations"]),
+            "exceeds max_tool_length_mm",
+        )
+
+    def test_bounds_match_allows_cad_kernel_bbox_padding(self):
+        metadata = {
+            "expected_bounds_m": {
+                "x": [-0.0145001, 0.0145001],
+                "y": [-0.0145001, 0.0145001],
+                "z": [-0.0030001, 0.0030001],
+            }
+        }
+        nominal = {
+            "x": [-14.5, 14.5],
+            "y": [-14.5, 14.5],
+            "z": [-3.0, 3.0],
+        }
+        self.assertTrue(_bounds_match(nominal, metadata))
+        self.assertFalse(
+            _bounds_match({**nominal, "z": [-2.0, 2.0]}, metadata)
+        )
+
+    def test_indexed_rotary_indexing_happens_after_z_retract(self):
+        cases = [
+            (
+                "indexed_4_axis",
+                INDEXED_PARAMETERS,
+                INDEXED_METADATA,
+                machine(
+                    name="test-4axis",
+                    axes=4,
+                    max_a_deg=120.0,
+                    max_spindle_rpm=5000.0,
+                ),
+                "housing",
+            ),
+            (
+                "indexed_5_axis",
+                INDEXED5_PARAMETERS,
+                INDEXED5_METADATA,
+                machine(
+                    name="test-5axis",
+                    axes=5,
+                    max_a_deg=90.0,
+                    max_c_deg=180.0,
+                    max_spindle_rpm=5000.0,
+                ),
+                "bracket",
+            ),
+        ]
+        for process, parameters, metadata, profile, stem in cases:
+            with self.subTest(process=process):
+                outdir = self.tmp / f"retract-order-{process}"
+                plan = generate_advanced_cam(
+                    VALIDATED,
+                    metadata,
+                    outdir,
+                    stem=stem,
+                    process=process,
+                    parameters=parameters,
+                    machine=profile,
+                )
+                self.assertTrue(plan["passed"], plan["checks"])
+                lines = (outdir / f"{stem}.gcode").read_text(encoding="utf-8").splitlines()
+                saw_cut = False
+                checked_rotary_lines = 0
+                post_cut_rotary_lines = 0
+                for index, line in enumerate(lines):
+                    if line.startswith("G1 Z"):
+                        saw_cut = True
+                    if not line.startswith("G0 A"):
+                        continue
+                    self.assertGreater(index, 0)
+                    self.assertEqual(
+                        lines[index - 1],
+                        "G0 Z15.000",
+                        f"rotary line {line!r} must follow a Z retract",
+                    )
+                    checked_rotary_lines += 1
+                    if saw_cut:
+                        post_cut_rotary_lines += 1
+                self.assertGreater(checked_rotary_lines, 0)
+                self.assertGreater(post_cut_rotary_lines, 0)
+
+    def test_contour_rotary_rate_check_passes_and_fails_closed(self):
+        machine_5axis = machine(
+            name="test-5axis",
+            axes=5,
+            max_a_deg=90.0,
+            max_c_deg=180.0,
+            max_spindle_rpm=12000.0,
+            max_feed_mm_min=1000.0,
+        )
+        passed = generate_advanced_cam(
+            VALIDATED,
+            CONTOUR5_METADATA,
+            self.tmp / "contour-rate-pass",
+            stem="blade",
+            process="contour_5_axis",
+            parameters=CONTOUR5_PARAMETERS,
+            machine={**machine_5axis, "max_rotary_speed_deg_min": 4000.0},
+        )
+        self.assertTrue(passed["passed"], passed["checks"])
+        rate_report = passed["toolpath_checks"]["simultaneous_rotary_rate"]
+        self.assertTrue(rate_report["checked"])
+        self.assertTrue(rate_report["passed"])
+        self.assertGreater(rate_report["max_rate_deg_min"], 0.0)
+        self.assertTrue(passed["checks"]["simultaneous_rotary_rate"])
+
+        failed_out = self.tmp / "contour-rate-fail"
+        with self.assertRaisesRegex(ValueError, "CAM checks failed"):
+            generate_advanced_cam(
+                VALIDATED,
+                CONTOUR5_METADATA,
+                failed_out,
+                stem="blade",
+                process="contour_5_axis",
+                parameters=CONTOUR5_PARAMETERS,
+                machine={**machine_5axis, "max_rotary_speed_deg_min": 1000.0},
+            )
+        failed_plan = json.loads(
+            (failed_out / "cam-plan.json").read_text(encoding="utf-8")
+        )
+        self.assertFalse(failed_plan["checks"]["simultaneous_rotary_rate"])
+        self.assertRegex(
+            " ".join(
+                failed_plan["toolpath_checks"]["simultaneous_rotary_rate"]["violations"]
+            ),
+            "simultaneous rotary rate .* exceeds max_rotary_speed_deg_min",
+        )
+
+    def test_rotary_rate_rejects_zero_length_segment_with_rotation(self):
+        parameters = {
+            **CONTOUR5_PARAMETERS,
+            "path": [
+                {"x_mm": 10.0, "y_mm": 10.0, "z_mm": -1.0, "a_deg": 0.0, "c_deg": 0.0},
+                {"x_mm": 10.0, "y_mm": 10.0, "z_mm": -1.0, "a_deg": 30.0, "c_deg": 0.0},
+            ],
+        }
+        outdir = self.tmp / "contour-zero-length"
+        with self.assertRaisesRegex(ValueError, "CAM checks failed"):
+            generate_advanced_cam(
+                VALIDATED,
+                CONTOUR5_METADATA,
+                outdir,
+                stem="blade",
+                process="contour_5_axis",
+                parameters=parameters,
+                machine=machine(
+                    axes=5,
+                    max_a_deg=90.0,
+                    max_c_deg=180.0,
+                    max_spindle_rpm=12000.0,
+                    max_feed_mm_min=1000.0,
+                    max_rotary_speed_deg_min=5000.0,
+                ),
+            )
+        plan = json.loads((outdir / "cam-plan.json").read_text(encoding="utf-8"))
+        self.assertFalse(plan["checks"]["simultaneous_rotary_rate"])
+        self.assertRegex(
+            " ".join(
+                plan["toolpath_checks"]["simultaneous_rotary_rate"]["violations"]
+            ),
+            "zero-length linear path has 30.000 deg rotary motion",
+        )
 
 
 if __name__ == "__main__":

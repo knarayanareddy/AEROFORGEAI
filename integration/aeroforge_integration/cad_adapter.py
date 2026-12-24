@@ -112,6 +112,14 @@ def _finite_number(value: Any) -> bool:
     )
 
 
+def _finite_vector3(value: Any) -> bool:
+    return (
+        isinstance(value, (list, tuple))
+        and len(value) == 3
+        and all(_finite_number(item) for item in value)
+    )
+
+
 def _bounds_close(left: Any, right: Any) -> bool:
     if not isinstance(left, dict) or not isinstance(right, dict):
         return False
@@ -168,8 +176,22 @@ def _validate_assembly_expected(
             or not isinstance(item.get("solid_count"), int)
             or item["solid_count"] < 1
             or not isinstance(item.get("bounds_m"), dict)
+            or not _finite_vector3(item.get("translation_m"))
+            or not _finite_vector3(item.get("rotation_deg"))
         ):
             raise ValueError("assembly component metadata is invalid")
+    mates = assembly.get("mates")
+    if mates is not None:
+        if not isinstance(mates, list):
+            raise ValueError("assembly mate metadata is invalid")
+        for mate in mates:
+            if (
+                not isinstance(mate, dict)
+                or mate.get("type") not in ("coincident", "distance", "angle")
+                or not _finite_vector3(mate.get("resolved_translation_m"))
+                or not _finite_vector3(mate.get("resolved_rotation_deg"))
+            ):
+                raise ValueError("assembly mate metadata is invalid")
 
 
 def build_cad(request: dict[str, Any], outdir: Path) -> dict[str, object]:
@@ -263,6 +285,9 @@ def build_cad(request: dict[str, Any], outdir: Path) -> dict[str, object]:
         assembly = expected.get("assembly")
         if isinstance(assembly, dict):
             metadata["assembly"] = assembly
+    feature_history = expected.get("feature_history")
+    if isinstance(feature_history, list):
+        metadata["feature_history"] = feature_history
     if template == "step-import-3d":
         metadata["step_import"] = {
             "source": "base64_step_upload",

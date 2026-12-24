@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // Stage the static production release and write SHA-256 checksums.
-// Output: release/<scopeId>/{index.html,_headers,vercel.json,SHA256SUMS}
+// Output: release/<scopeId>/{index.html,_headers,vercel.json,vendor/cadam/*,SHA256SUMS}
 // Run after `npm run build:production`.
 /* global console, process */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '..');
 const outDir = resolve(root, process.env.AEROFORGE_OUT_DIR || 'dist');
@@ -17,7 +17,15 @@ if (!/^[a-z0-9][a-z0-9-]{1,63}$/.test(scope)) {
   process.exit(1);
 }
 const releaseDir = resolve(root, 'release', scope);
-const files = ['index.html', '_headers', 'vercel.json'];
+const vendorFiles = [
+  'vendor/cadam/openscad.js',
+  'vendor/cadam/openscad.wasm',
+  'vendor/cadam/openscad.d.ts',
+  'vendor/cadam/LICENSE',
+  'vendor/cadam/SOURCE-OFFER.txt',
+  'vendor/cadam/ATTRIBUTION.md',
+];
+const files = ['index.html', '_headers', 'vercel.json', ...vendorFiles];
 
 const contents = new Map();
 for (const name of files) {
@@ -53,7 +61,11 @@ const checksumLines = files.map((name) => {
 
 await rm(releaseDir, { recursive: true, force: true });
 await mkdir(releaseDir, { recursive: true });
-for (const name of files) await writeFile(resolve(releaseDir, name), contents.get(name));
+for (const name of files) {
+  const target = resolve(releaseDir, name);
+  await mkdir(dirname(target), { recursive: true });
+  await writeFile(target, contents.get(name));
+}
 await writeFile(resolve(releaseDir, 'SHA256SUMS'), `${checksumLines.join('\n')}\n`, 'utf8');
 
 console.log(`release staged: release/${scope}`);

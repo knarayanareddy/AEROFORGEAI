@@ -1,0 +1,151 @@
+{
+  "metadata": {
+    "schema_version": "0.2.0",
+    "language": "en",
+    "status": "concept_catalog",
+    "record_count": 600,
+    "family_count": 60,
+    "provenance_id": "ORIGINAL-2026-10-CATALOG",
+    "scope": "Original conceptual visual-appearance recipes. No executable shader assets, measured property datasets or engineering qualifications are supplied.",
+    "legacy_id_policy": "MAT-001 through MAT-200 retain their original semantic identities; MAT-201 through MAT-600 extend the catalog.",
+    "coordinate_policy": "Scene lengths in mm, angles in radians, Z-up. Optical-entry units must be explicitly converted to scene units.",
+    "engineering_policy": "Visual appearance remains separate from engineering composition, density, strength, thermal properties, friction, electrical performance and qualification.",
+    "lunar_policy": "Lunar surfaces and deposits are granular or geometric concepts in vacuum; no terrestrial airborne fog is encoded.",
+    "authoring_policy": "Original English descriptions and deterministic procedural authoring proposals; no commercial material library, proprietary CAD extraction or third-party artwork is included."
+  },
+  "items": [
+    {
+      "id": "MAT-001",
+      "name": "Mirror-polished stainless steel",
+      "family": "Steels and cast irons",
+      "domains": [
+        "industrial",
+        "automotive",
+        "CAD product"
+      ],
+      "description": "Clean metallic reflection with restrained polishing scratches.",
+      "use_cases": [
+        "Instruments",
+        "faucets",
+        "appliance skins"
+      ],
+      "optical_model": "Conductor microfacet substrate; separate absorbing oxide or dielectric surface layers where specified.",
+      "controls": [
+        "surface roughness",
+        "finish direction",
+        "exposed metal coverage",
+        "scratch density",
+        "polishing direction"
+      ],
+      "scale_policy": "Store scene lengths in mm and angles in radians. Preserve physical feature size across part resizing. Keep scratches below the part feature scale.",
+      "authoring_method": "Original deterministic procedural recipe with versioned seed; optional in-house reference capture for later calibration. No third-party asset is included.",
+      "capability_requirements": [
+        "CAP-017",
+        "CAP-018",
+        "CAP-033",
+        "CAP-040",
+        "CAP-057",
+        "CAP-089",
+        "CAP-092",
+        "CAP-020",
+        "CAP-039"
+      ],
+      "priority": "P0",
+      "cost": "Low",
+      "validation": [
+        "Broad white and dark cards should remain readable in reflection.",
+        "Check on a flat coupon, a curved part and an exposed edge under fixed neutral illumination; this is a proposed check, not a completed validation."
+      ],
+      "provenance_id": "ORIGINAL-2026-10-CATALOG",
+      "status": "concept"
+    },
+    {
+      "id": "MAT-021",
+      "name": "Polished electrolytic-copper appearance",
+      "family": "Copper and other metals",
+      "domains": [
+        "industrial",
+        "electronics",
+        "CAD product"
+      ],
+      "description": "Warm metallic reflection with fine polishing marks.",
+      "use_cases": [
+        "Busbars",
+        "contacts",
+        "decorative parts"
+      ],
+      "optical_model": "Conductor microfacet response with independent absorbing patina and clearcoat layers when specified.",
+      "controls": [
+        "conductor response",
+        "surface roughness",
+        "layer coverage",
+        "polish",
+        "early tarnish"
+      ],
+      "scale_policy": "Store scene lengths in mm and angles in radians. Preserve physical feature size across part resizing. Keep scratch structure below the visible part features.",
+      "authoring_method": "Original deterministic procedural recipe with versioned seed; optional in-house reference capture for later calibration. No third-party asset is included.",
+      "capability_requirements": [
+        "CAP-017",
+        "CAP-018",
+        "CAP-033",
+        "CAP-040",
+        "CAP-057",
+        "CAP-089",
+        "CAP-092",
+        "CAP-020",
+        "CAP-021",
+        "CAP-039"
+      ],
+      "priority": "P1",
+      "cost": "Low",
+      "validation": [
+        "Compare neutral and warm illumination without clipping red highlights.",
+        "Check on a flat coupon, a curved part and an exposed edge under fixed neutral illumination; this is a proposed check, not a completed validation."
+      ],
+      "provenance_id": "ORIGINAL-2026-10-CATALOG",
+      "status": "concept"
+    },
+    {
+      "id": "MAT-041",
+      "name": "Smooth injection-moulded ABS",
+      "family": "Opaque engineering polymers",
+      "domains": [
+        "industrial",
+        "electronics",
+        "CAD product"
+      ],
+      "description": "Closed polymer skin carries soft reflected highlights.",
+      "use_cases": [
+        "Electronic cases",
+        "covers"
+      ],
+      "optical_model": "Opaque dielectric microfacet surface with process-specific texture; engineering properties remain separate.",
+      "controls": [
+        "surface colour",
+        "roughness",
+        "mould texture",
+        "mould finish",
+        "parting-line mask"
+      ],
+      "scale_policy": "Store scene lengths in mm and angles in radians. Preserve physical feature size across part resizing. Tie visible mould boundaries to the intended part tooling.",
+      "authoring_method": "Original deterministic procedural recipe with versioned seed; optional in-house reference capture for later calibration. No third-party asset is included.",
+      "capability_requirements": [
+        "CAP-017",
+        "CAP-018",
+        "CAP-033",
+        "CAP-040",
+        "CAP-057",
+        "CAP-089",
+        "CAP-092"
+      ],
+      "priority": "P0",
+      "cost": "Low",
+      "validation": [
+        "A mould line should not appear randomly across unrelated faces.",
+        "Check on a flat coupon, a curved part and an exposed edge under fixed neutral illumination; this is a proposed check, not a completed validation."
+      ],
+      "provenance_id": "ORIGINAL-2026-10-CATALOG",
+      "status": "concept"
+    }
+  ]
+}

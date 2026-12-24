@@ -478,6 +478,58 @@ class CadAdapterTests(unittest.TestCase):
                 self.assertFalse((outdir / "faces.json").exists())
                 self.assertFalse((outdir / "assembly.step").exists())
 
+    def test_build_cad_rejects_invalid_mate_metadata(self):
+        request = {
+            "template": "assembly-3d",
+            "parameters": {
+                "components": [
+                    {
+                        "name": "left",
+                        "features": [
+                            {"type": "box", "length_m": 0.04, "width_m": 0.03, "height_m": 0.01}
+                        ],
+                    },
+                    {
+                        "name": "right",
+                        "features": [
+                            {"type": "box", "length_m": 0.04, "width_m": 0.03, "height_m": 0.01}
+                        ],
+                        "translation_m": [0.08, 0.0, 0.0],
+                    },
+                ],
+                "mates": [
+                    {
+                        "type": "angle",
+                        "component": "right",
+                        "target": "left",
+                        "axis": "z",
+                        "angle_deg": 90.0,
+                    }
+                ],
+            },
+            "cam": GENERAL_CAM,
+        }
+        validated = validate_cad_request(request)
+        shape, expected = build_cad_shape(validated)
+        self.assertEqual(
+            expected["assembly"]["mates"][0]["resolved_rotation_deg"],
+            [0.0, 0.0, 90.0],
+        )
+        candidate = copy.deepcopy(expected)
+        candidate["assembly"]["mates"][0]["resolved_rotation_deg"] = [
+            0.0,
+            0.0,
+            float("nan"),
+        ]
+        outdir = self.tmp / "assembly-bad-mate"
+        with mock.patch.object(
+            cad_adapter, "build_cad_shape", return_value=(shape, candidate)
+        ):
+            with self.assertRaisesRegex(ValueError, "mate metadata"):
+                build_cad(request, outdir)
+        self.assertFalse((outdir / "faces.json").exists())
+        self.assertFalse((outdir / "assembly.step").exists())
+
     def test_invalid_request_is_rejected_before_export(self):
         outdir = self.tmp / "invalid"
         with self.assertRaisesRegex(ValueError, "theta_deg"):

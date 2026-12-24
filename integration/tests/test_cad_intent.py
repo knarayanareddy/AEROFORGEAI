@@ -184,6 +184,53 @@ class CadIntentParserTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, expected, msg=prompt):
                     parse_cad_prompt(prompt)
 
+    def test_more_natural_dimension_forms_and_count_syntax(self):
+        for prompt in (
+            "bracket 120 by 80 by 6 mm with 8 mm holes",
+            "bracket 120 x 80 x 6 mm with 8 mm holes",
+        ):
+            with self.subTest(prompt=prompt):
+                result = parse_cad_prompt(prompt)
+                params = result["request"]["parameters"]
+                self.assertAlmostEqual(params["length_m"], 0.12)
+                self.assertAlmostEqual(params["width_m"], 0.08)
+                self.assertAlmostEqual(params["thickness_m"], 0.006)
+                self.assertAlmostEqual(params["hole_diameter_m"], 0.008)
+                self.assertIn("by" if "by" in prompt else "x 80", result["evidence"]["length_m"])
+                self.assertIn("hole_inset_m", result["defaults"])
+
+        flange = parse_cad_prompt(
+            "flange 120 mm outer diameter, 8 mm thick, 40 mm bore, "
+            "90 mm bolt circle, 8 mm bolt hole diameter, 6x 8mm bolt holes"
+        )
+        self.assertEqual(flange["request"]["parameters"]["bolt_hole_count"], 6)
+        self.assertIn("6x 8mm bolt holes", flange["evidence"]["bolt_hole_count"])
+
+    def test_cross_pattern_conflicts_and_unsupported_angle_units_fail_closed(self):
+        cases = (
+            (
+                "bracket length 120 mm, 150 mm long, width 80 mm, thickness 6 mm",
+                "conflicting",
+            ),
+            (
+                "flange 120 mm outer diameter, 8 mm thick, thickness 10 mm",
+                "conflicting",
+            ),
+            ("wedge slope 12%", "degrees"),
+            ("wedge 0.2 rad", "degrees"),
+            ("wedge theta 6 grad", "degrees"),
+            (
+                "bracket 120 mm long 80 mm wide 6 mm thick file:///etc/passwd",
+                "disallowed",
+            ),
+            ("flange 120 mm outer diameter 8 mm thick ../secret", "disallowed"),
+            ("bracket 120mm long 80mm wide 6mm thick /etc/passwd", "disallowed"),
+        )
+        for prompt, expected in cases:
+            with self.subTest(prompt=prompt):
+                with self.assertRaisesRegex(ValueError, expected):
+                    parse_cad_prompt(prompt)
+
     def test_non_string_prompt_rejected(self):
         with self.assertRaisesRegex(ValueError, "string"):
             parse_cad_prompt(None)  # type: ignore[arg-type]

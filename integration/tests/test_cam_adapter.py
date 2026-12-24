@@ -463,6 +463,87 @@ class CamAdapterTests(unittest.TestCase):
         self.assertFalse((wedge_out / "wedge.gcode").exists())
         self.assertFalse((wedge_out / "cam-plan.json").exists())
 
+    def test_fixed_template_cam_includes_rapid_clearance_and_tool_reach_checks(self):
+        outdir = self.tmp / "wedge-safety-checks"
+        plan = generate_cam(WEDGE_REQUEST, wedge_metadata(), outdir)
+        self.assertTrue(plan["passed"], plan["checks"])
+        self.assertTrue(plan["toolpath_checks"]["rapid_clearance"]["passed"])
+        self.assertEqual(
+            plan["toolpath_checks"]["rapid_clearance"]["required_z_mm"], 1.0
+        )
+        self.assertTrue(plan["toolpath_checks"]["tool_reach"]["passed"])
+        self.assertEqual(plan["toolpath_checks"]["tool_reach"]["required_reach_mm"], 6.5)
+        self.assertFalse(plan["toolpath_checks"]["simultaneous_rotary_rate"]["checked"])
+
+    def test_fixed_template_machine_clearance_and_tool_reach_fail_closed(self):
+        base_machine = {
+            "name": "bench-mill",
+            "axes": 3,
+            "max_travel_mm": {"x": 200.0, "y": 200.0, "z": 100.0},
+            "max_feed_mm_min": 5000.0,
+            "max_spindle_rpm": 20000.0,
+            "supports_tool_change": True,
+        }
+        rapid_out = self.tmp / "bracket-clearance-fail"
+        with self.assertRaisesRegex(ValueError, "CAM checks failed"):
+            generate_cam(
+                {
+                    **BRACKET_REQUEST,
+                    "cam": {"machine": {**base_machine, "min_clearance_mm": 12.0}},
+                },
+                bracket_metadata(),
+                rapid_out,
+            )
+        rapid_plan = json.loads(
+            (rapid_out / "cam-plan.json").read_text(encoding="utf-8")
+        )
+        self.assertFalse(rapid_plan["passed"])
+        self.assertFalse(rapid_plan["checks"]["rapid_clearance"])
+        self.assertRegex(
+            " ".join(rapid_plan["toolpath_checks"]["rapid_clearance"]["violations"]),
+            "below required clearance Z",
+        )
+
+        reach_out = self.tmp / "bracket-reach-fail"
+        with self.assertRaisesRegex(ValueError, "CAM checks failed"):
+            generate_cam(
+                {
+                    **BRACKET_REQUEST,
+                    "cam": {"machine": {**base_machine, "max_tool_length_mm": 5.0}},
+                },
+                bracket_metadata(),
+                reach_out,
+            )
+        reach_plan = json.loads(
+            (reach_out / "cam-plan.json").read_text(encoding="utf-8")
+        )
+        self.assertFalse(reach_plan["checks"]["tool_reach"])
+        self.assertGreater(
+            reach_plan["toolpath_checks"]["tool_reach"]["required_reach_mm"], 5.0
+        )
+        self.assertRegex(
+            " ".join(reach_plan["toolpath_checks"]["tool_reach"]["violations"]),
+            "exceeds max_tool_length_mm",
+        )
+
+        passing_out = self.tmp / "bracket-safety-pass"
+        passing = generate_cam(
+            {
+                **BRACKET_REQUEST,
+                "cam": {
+                    "machine": {
+                        **base_machine,
+                        "min_clearance_mm": 2.0,
+                        "max_tool_length_mm": 7.0,
+                    }
+                },
+            },
+            bracket_metadata(),
+            passing_out,
+        )
+        self.assertTrue(passing["passed"], passing["checks"])
+        self.assertTrue(passing["toolpath_checks"]["tool_reach"]["checked"])
+
 
 if __name__ == "__main__":
     unittest.main()

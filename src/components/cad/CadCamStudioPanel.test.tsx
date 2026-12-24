@@ -21,10 +21,29 @@ describe('CAD-CAM Studio panel', () => {
       'cadcam-post',
       'cadcam-safe-z',
       'cadcam-work-offset',
+      'cadcam-machine-name',
+      'cadcam-machine-axes',
+      'cadcam-machine-travel-x',
+      'cadcam-machine-travel-y',
+      'cadcam-machine-travel-z',
+      'cadcam-machine-max-feed',
+      'cadcam-machine-max-spindle',
+      'cadcam-machine-clearance',
+      'cadcam-machine-atc',
+      'cadcam-machine-badge',
+      'cadcam-machine-gate',
+      'cadcam-machine-check-axes',
+      'cadcam-machine-check-travel',
+      'cadcam-machine-check-feed',
+      'cadcam-machine-check-spindle',
+      'cadcam-machine-check-tool_change',
+      'cadcam-machine-check-clearance',
       'cadcam-tool-0',
       'cadcam-tool-1',
       'cadcam-tool-2',
       'cadcam-tool-name-0',
+      'cadcam-tool-type-0',
+      'cadcam-tool-flutes-0',
       'cadcam-tool-diameter-0',
       'cadcam-tool-feed-0',
       'cadcam-tool-plunge-0',
@@ -43,6 +62,8 @@ describe('CAD-CAM Studio panel', () => {
       'cadcam-gcode',
       'cadcam-download-gcode',
       'cadcam-download-setup',
+      'cadcam-download-svg',
+      'cadcam-download-dxf',
       'cadcam-download-project',
       'cadcam-import-project',
     ]) {
@@ -50,17 +71,21 @@ describe('CAD-CAM Studio panel', () => {
     }
   });
 
-  it('states the local scope and does not claim machine validation', () => {
+  it('states the local scope and declared machine-limit gate honestly', () => {
     expect(text).toContain('CAD-CAM Studio');
     expect(text).toContain('Deterministic browser 2.5-D CAD-CAM planner');
     expect(text).toContain('Runs locally in the browser; no server or LLM is called');
-    expect(text).toContain('Outputs are starting plans, not machine-validated or certified');
-    expect(text).toContain('Formats: G-code, setup sheet, project JSON');
-    expect(text).toContain('NOT MACHINE VALIDATED');
+    expect(text).toContain('Outputs are starting plans checked only against the declared machine profile; they are not machine-certified');
+    expect(text).toContain('Formats: G-code, setup sheet, project JSON, toolpath SVG, and dimension-free DXF preview');
+    expect(text).toContain('MACHINE GATE · PASSED · NOT CERTIFIED');
+    expect(text).toContain('Machine limit gate: PASSED');
+    expect(text).toContain('Safe Z 10.000 mm meets declared clearance 1.000 mm');
+    expect(text).toContain('Machine supports automatic tool change');
     expect(text).toContain('not a voxel cut model or holder-collision check');
     expect(text).toContain('pocket clears rectangles, circles, and simple closed polylines');
     expect(text).toContain('Multi-tool plans fail validation on GRBL');
     expect(text).toContain('The plan fails when the cutting tool edge leaves the stock XY bounds');
+    expect(text).toContain('The plan gate checks only declared machine limits and is not machine certification');
   });
 
   it('starts empty with honest placeholders and default stock values', () => {
@@ -75,6 +100,12 @@ describe('CAD-CAM Studio panel', () => {
     expect(html).toContain('value="130"');
     expect(html).toContain('value="90"');
     expect(html).toContain('value="6"');
+    expect(html).toContain('value="Generic 3-axis mill"');
+    expect(html).toContain('value="300"');
+    expect(html).toContain('value="200"');
+    expect(html).toContain('value="120"');
+    expect(html).toContain('value="5000"');
+    expect(html).toContain('value="24000"');
   });
 
   it('shows post options, work offsets, and default tools', () => {
@@ -87,6 +118,11 @@ describe('CAD-CAM Studio panel', () => {
     expect(html).toContain('value="6 mm end mill"');
     expect(html).toContain('value="3 mm end mill"');
     expect(html).toContain('value="8 mm drill"');
+    for (const toolType of ['end_mill', 'ball_end_mill', 'bull_end_mill', 'drill']) {
+      expect(html).toContain(`value="${toolType}"`);
+    }
+    expect(html).toContain('BALL END MILL');
+    expect(html).toContain('BULL END MILL');
     expect(text).toContain('3 tools');
     expect(text).toContain('sketch: 0 entities · 0 closed targets');
     expect(html).toContain('aeroforge.cadcam.studio.v1');

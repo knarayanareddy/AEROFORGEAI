@@ -46,7 +46,9 @@ export function buildHeaders(html) {
   }
   const csp = [
     "default-src 'none'",
-    `script-src 'self' ${scriptHashes.join(' ')}`,
+    // 'wasm-unsafe-eval' permits the same-origin vendored OpenSCAD WebAssembly
+    // runtime to compile; it does not enable JavaScript eval or remote scripts.
+    `script-src 'self' 'wasm-unsafe-eval' ${scriptHashes.join(' ')}`,
     `style-src ${styleHashes.join(' ')}`,
     // React style attributes are inline style attributes; hashes do not cover them.
     "style-src-attr 'unsafe-inline'",
