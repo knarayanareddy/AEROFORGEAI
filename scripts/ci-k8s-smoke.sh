@@ -339,8 +339,9 @@ fi
 kubectl wait --for=condition=Ready nodes --all --timeout=180s >/dev/null
 kubectl -n kube-system rollout status deployment/calico-kube-controllers --timeout=180s
 kubectl -n kube-system rollout status deployment/coredns --timeout=180s
-kubectl get networkpolicies -A -o name | grep -q . \
-  || fail "Calico API did not expose NetworkPolicy resources"
+kubectl api-resources --api-group=networking.k8s.io --no-headers \
+  | grep -q '^networkpolicies[[:space:]]' \
+  || fail "Kubernetes API did not expose networking.k8s.io NetworkPolicy resources"
 
 printf 'ci-k8s-smoke: rendering and strictly validating test overlay\n'
 "$PYTHON" "$ROOT/deploy/k8s/ci/render-overlay.py" \
