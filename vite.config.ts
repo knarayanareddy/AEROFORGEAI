@@ -4,6 +4,7 @@ import { fileURLToPath } from "url";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vitest/config";
+import { loadEnv } from "vite";
 import type { Connect, Plugin, ProxyOptions } from "vite";
 import { viteSingleFile } from "vite-plugin-singlefile";
 import {
@@ -16,6 +17,16 @@ import {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// Bind dev/preview to loopback by default. Extra hostnames (for example a tunnel)
+// must be opted in explicitly through VITE_ALLOWED_HOSTS.
+const envMode = process.env.NODE_ENV === "production" ? "production" : "development";
+const fileEnv = loadEnv(envMode, __dirname, "VITE_");
+const extraAllowedHosts = (process.env.VITE_ALLOWED_HOSTS ?? fileEnv.VITE_ALLOWED_HOSTS ?? "")
+  .split(",")
+  .map((host) => host.trim())
+  .filter(Boolean);
+const allowedHosts = Array.from(new Set(["localhost", "127.0.0.1", "::1", ...extraAllowedHosts]));
 
 // Serve the optional, gitignored OpenCADStudio web build from /app/ and
 // /opencadstudio/ in dev and preview. Missing assets fail with a hint instead
@@ -168,13 +179,13 @@ export default defineConfig({
     },
   },
   server: {
-    host: true,
-    allowedHosts: true,
+    host: "127.0.0.1",
+    allowedHosts,
     proxy: apiProxy,
   },
   preview: {
-    host: true,
-    allowedHosts: true,
+    host: "127.0.0.1",
+    allowedHosts,
     proxy: apiProxy,
   },
   test: {
