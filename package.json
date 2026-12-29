@@ -5,7 +5,7 @@
   "type": "module",
   "description": "AeroForge AI — validated offline wedge verification cockpit with fail-closed integration foundations",
   "engines": {
-    "node": ">=20"
+    "node": "^20.19.0 || >=22.12.0"
   },
   "scripts": {
     "dev": "vite",

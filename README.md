@@ -24,12 +24,17 @@ Export-control thresholds shown in the demonstration are invented placeholders. 
 
 ## Quickstart
 
-Requirements: Node.js 20 or newer.
+Requirements: Node.js 20.19+ or 22.12+ (Node 22 LTS recommended).
 
 ```bash
 npm ci
 npm run dev
 ```
+
+The dev and preview servers bind to `127.0.0.1` by default and only accept
+loopback Host headers. To use a tunnel or custom hostname, set a comma-separated
+allowlist such as `VITE_ALLOWED_HOSTS=tunnel.example.com` in `.env.local` or the
+environment.
 
 Production-scope build and preview:
 
