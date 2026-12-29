@@ -170,13 +170,15 @@ jobs:
           echo "54dceabcd952c91dbebb3bd24a0df56ae23c7594422af32238f12c8d8f1db275  /tmp/OpenCADStudio.AppImage" | sha256sum -c -
           chmod +x /tmp/OpenCADStudio.AppImage
           echo "AEROFORGE_TEST_OPENCADSTUDIO=/tmp/OpenCADStudio.AppImage" >> "$GITHUB_ENV"
-      - name: Install ODA File Converter and build GNU LibreDWG for real DWG tests
+      # ODA is optional and its upstream download URL is mutable; local runs can
+      # fetch and checksum-verify it with scripts/setup-dwg-engines.sh. CI builds
+      # LibreDWG and skips the ODA-only test when AEROFORGE_TEST_ODA is unset.
+      - name: Build GNU LibreDWG for real DWG tests
         env:
           AEROFORGE_DWG_TOOLS_DIR: /tmp/aeroforge-dwg-tools
           AEROFORGE_BUILD_JOBS: 2
         run: |
-          scripts/setup-dwg-engines.sh
-          echo "AEROFORGE_TEST_ODA=/tmp/aeroforge-dwg-tools/oda/ODAFileConverter.AppImage" >> "$GITHUB_ENV"
+          scripts/setup-dwg-engines.sh --libredwg-only
           echo "AEROFORGE_TEST_LIBREDWG=/tmp/aeroforge-dwg-tools/libredwg/bin/dxf2dwg" >> "$GITHUB_ENV"
       - name: Test CAD, mesh, provenance, residual, API, PostgreSQL, and real DWG engines
         run: python -m unittest discover -s integration/tests -v
